@@ -210,7 +210,7 @@ the board and steering stay together.
   validated it, ran all writers and a verify task, and finished with
   `VERDICT: PASS`.
 - A team-built context engine under `tools/context_engine` passed its gate and
-  review: 12/12 Python tests, `GATE PASS`, `VERDICT: PASS`.
+  review: 16/16 Python tests, `GATE PASS`, `VERDICT: PASS`.
 - A writer that stayed in its own Node test harness was stopped by the
   owned-file stall guard: it nudged the writer, got a partial report, and the
   run completed.

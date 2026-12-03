@@ -15,12 +15,12 @@ tools, not an IDE.
 ## Current release
 
 - Public repo: `https://github.com/bradl3y21/portside`
-- Latest release: **v0.5.0** —
-  `https://github.com/bradl3y21/portside/releases/tag/v0.5.0`
+- Latest release: **v0.5.1** —
+  `https://github.com/bradl3y21/portside/releases/tag/v0.5.1`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `bc3d7b4`; public commit: `96886c9`.
+- Source commit: `25972e8`; public commit: TBD.
 - `cargo test`: **248 passed, 5 ignored, 0 failed**.
-- Context engine: **12 Python tests passed**.
+- Context engine: **16 Python tests passed**.
 - Binary: **14,200,320 bytes (13.54 MiB)** of a **30 MB** budget.
 
 ## Run
@@ -78,10 +78,14 @@ opens the Browser / Files / Network split pane.
   healthy (HTTP 503 `Loading model`). Both are now guarded; the runner waits for
   the active port and falls back on a failed Edge0 load.
 - A `project` team built a real context engine under `tools/context_engine`:
-  12/12 Python tests, `GATE PASS`, `VERDICT: PASS`. It stores blobs by hash,
+  16/16 Python tests, `GATE PASS`, `VERDICT: PASS`. It stores blobs by hash,
   budget-selects context items, renders a compact team board, persists JSONL and
   summarizes deterministically.
-- `cargo test`: **248 passed, 5 ignored, 0 failed**; context engine: **12 Python
+- Audit hardening: pinned items cannot exceed the budget, digests are validated
+  against path traversal, a long first line is marked truncated, board entries
+  are newest-first within a priority, and the rendered board budget counts its
+  separators.
+- `cargo test`: **248 passed, 5 ignored, 0 failed**; context engine: **16 Python
   tests passed** (2026-12-03).
 
 ## Previous session: parallel readers, Edge0 routing, replanning and worktrees
@@ -159,7 +163,7 @@ opens the Browser / Files / Network split pane.
 
 - Binary: **14,200,320 bytes (13.54 MiB)** of a **30 MB** budget.
 - `cargo test`: **248 passed, 5 ignored, 0 failed** (2026-12-03).
-- Context engine: **12 Python tests passed** (2026-12-03).
+- Context engine: **16 Python tests passed** (2026-12-03).
 
 ## Private publishing
 

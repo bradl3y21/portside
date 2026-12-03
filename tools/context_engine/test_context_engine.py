@@ -42,6 +42,13 @@ class BlobTests(unittest.TestCase):
             with self.assertRaises(KeyError):
                 BlobStore(root).get("0" * 64)
 
+    def test_invalid_digest_is_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = BlobStore(root)
+            self.assertFalse(store.has("../escape"))
+            with self.assertRaises(ValueError):
+                store.get("../escape")
+
 
 class SelectionTests(unittest.TestCase):
     def items(self):
@@ -102,6 +109,22 @@ class BoardTests(unittest.TestCase):
     def test_empty_board(self):
         self.assertEqual(render_board([]), "(no board context)")
 
+    def test_newest_first_within_the_same_priority(self):
+        entries = [
+            TeamBoardEntry("old", "a", "research", "old", created=1),
+            TeamBoardEntry("new", "b", "research", "new", created=9),
+        ]
+        text = render_board(entries, max_tokens=50)
+        self.assertLess(text.index("new"), text.index("old"))
+
+    def test_rendered_text_stays_within_budget_including_separators(self):
+        entries = [
+            TeamBoardEntry(f"t{i}", "a", "research", "a", created=i)
+            for i in range(10)
+        ]
+        text = render_board(entries, max_tokens=40)
+        self.assertLessEqual(token_estimate(text), 40)
+
 
 class StoreTests(unittest.TestCase):
     def test_round_trip_and_compact(self):
@@ -133,6 +156,11 @@ class SummaryTests(unittest.TestCase):
         self.assertIn("# Heading", out)
         self.assertLessEqual(len(out), 43)
         self.assertTrue(out.endswith("..."))
+
+    def test_long_first_line_is_marked_truncated(self):
+        out = summarize_text("z" * 100, 20)
+        self.assertTrue(out.endswith("..."))
+        self.assertLessEqual(len(out), 20)
 
 
 if __name__ == "__main__":

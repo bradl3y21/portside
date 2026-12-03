@@ -16,7 +16,7 @@ Contents:
 - `context_engine.py` — content-addressed blob store, token-budgeted context
   selection, compact team-board rendering, JSONL persistence and deterministic
   extractive summaries.
-- `test_context_engine.py` — 12 acceptance tests.
+- `test_context_engine.py` - 16 acceptance tests.
 - `SPEC.md` — the contract the team implemented.
 
 This is a Python prototype for the app's context layer. The Rust runtime still

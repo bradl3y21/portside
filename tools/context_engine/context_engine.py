@@ -10,8 +10,7 @@ import hashlib
 import json
 import math
 import os
-from dataclasses import dataclass, field, asdict
-from typing import Optional
+from dataclasses import dataclass, asdict
 
 
 def token_estimate(text: str) -> int:
@@ -27,6 +26,8 @@ class BlobStore:
         os.makedirs(root, exist_ok=True)
 
     def _path(self, digest: str) -> str:
+        if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+            raise ValueError("invalid sha256 digest")
         return os.path.join(self.root, digest)
 
     def put(self, data: bytes) -> str:
@@ -47,7 +48,10 @@ class BlobStore:
             return fh.read()
 
     def has(self, digest: str) -> bool:
-        return os.path.exists(self._path(digest))
+        try:
+            return os.path.exists(self._path(digest))
+        except ValueError:
+            return False
 
     def size(self, digest: str) -> int:
         path = self._path(digest)
@@ -147,10 +151,12 @@ def render_board(entries, task=None, dependencies=(), max_tokens=240) -> str:
 
     def sort_key(entry):
         if entry.task in dep_set:
-            return 0
-        if any(f in task_files for f in entry.files):
-            return 1
-        return 2
+            priority = 0
+        elif any(f in task_files for f in entry.files):
+            priority = 1
+        else:
+            priority = 2
+        return (priority, -entry.created)
 
     ordered = sorted(entries, key=sort_key)
 
@@ -173,7 +179,13 @@ def render_board(entries, task=None, dependencies=(), max_tokens=240) -> str:
 
     if not blocks:
         return "(no board context)"
-    return "\n\n".join(blocks)
+    joined = "\n\n".join(blocks)
+    while blocks and token_estimate(joined) > max_tokens:
+        blocks.pop()
+        joined = "\n\n".join(blocks)
+    if not blocks:
+        return "(no board context)"
+    return joined
 
 
 class ContextStore:
@@ -295,7 +307,9 @@ def summarize_text(text: str, max_chars: int = 240) -> str:
                 prefix = result[: max_chars - 3]
                 return prefix + "..."
             # Even the first line doesn't fit.
-            return collected[0][:max_chars] if max_chars > 3 else collected[0][:1] + "..."
+            if max_chars > 3:
+                return collected[0][: max_chars - 3] + "..."
+            return collected[0][:max_chars]
 
         result = line if not result else result + "\n" + line
 
