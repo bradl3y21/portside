@@ -144,7 +144,12 @@ const TOOL_RESULTS_KEEP: usize = 4;
 /// actual value; this is the safety ceiling even if a settings file is edited
 /// by hand.
 const SUBAGENT_MAX_PARALLEL: usize = 8;
-const SUBAGENT_MAX_ROUNDS: u32 = 6;
+/// Subagents are long-running by design. The round cap is effectively
+/// unlimited; runaway work is stopped by the wall-clock and repeated-call
+/// guards below, plus the user's Stop button.
+const SUBAGENT_MAX_ROUNDS: u32 = u32::MAX;
+const SUBAGENT_MAX_SECS: u64 = 4 * 60 * 60;
+const SUBAGENT_REPEAT_LIMIT: u32 = 8;
 const PROGRESS_STALL_ROUNDS: u32 = 16;
 const AUTO_CONTINUE_MAX: u32 = 32;
 const SUBAGENT_SYSTEM: &str = "You are an explore subagent for Portside. You have a fresh context \
@@ -4003,6 +4008,7 @@ fn run_subagent(
     session: &Arc<Mutex<HashSet<String>>>,
     cancel: &Arc<AtomicBool>,
     web_on: bool,
+    vision: bool,
     profile: ModelProfile,
     docs_index: Option<&docs::DocsIndex>,
     child_id: Option<&str>,
@@ -4133,7 +4139,7 @@ fn run_subagent(
         tools
     };
     let mut images = Vec::new();
-    if review {
+    if review && vision {
         if let Some(list) = args.get("images").and_then(|v| v.as_array()) {
             use base64::Engine as _;
             for item in list.iter().take(2) {
@@ -4189,14 +4195,15 @@ fn run_subagent(
     let max_rounds = custom
         .as_ref()
         .and_then(|agent| agent.steps)
-        .unwrap_or(if general {
-            12
-        } else if review {
-            4
-        } else {
-            SUBAGENT_MAX_ROUNDS
-        });
+        .unwrap_or(SUBAGENT_MAX_ROUNDS);
+    let began = Instant::now();
+    let mut last_call_sig = String::new();
+    let mut repeated_calls = 0u32;
     for _round in 0..max_rounds {
+        if began.elapsed() > Duration::from_secs(SUBAGENT_MAX_SECS) {
+            save_child_transcript(project, chat, child_id, &msgs);
+            return "subagent failed: stopped by the 4 hour safety limit".into();
+        }
         if cancel.load(Ordering::Relaxed) {
             save_child_transcript(project, chat, child_id, &msgs);
             return "subagent cancelled".into();
@@ -4240,6 +4247,23 @@ fn run_subagent(
             }
             save_child_transcript(project, chat, child_id, &msgs);
             return finish_subagent_report(report, worktree.as_deref());
+        }
+        let call_signature = calls
+            .iter()
+            .map(|c| format!("{}:{}", c.name, c.arguments))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if call_signature == last_call_sig {
+            repeated_calls += 1;
+        } else {
+            last_call_sig = call_signature;
+            repeated_calls = 0;
+        }
+        if repeated_calls >= SUBAGENT_REPEAT_LIMIT {
+            save_child_transcript(project, chat, child_id, &msgs);
+            return format!(
+                "subagent failed: repeated the same tool call {repeated_calls} times; stopping the runaway loop"
+            );
         }
         last_text = clean;
         let calls_json = Value::Array(
@@ -4505,6 +4529,7 @@ fn run_blocking_subagent(
     session: &Arc<Mutex<HashSet<String>>>,
     cancel: &Arc<AtomicBool>,
     web_on: bool,
+    vision: bool,
     profile: ModelProfile,
 ) -> String {
     let agent = args
@@ -4564,6 +4589,7 @@ fn run_blocking_subagent(
             session,
             cancel,
             web_on,
+            vision,
             profile,
             None,
             Some(&id),
@@ -4679,6 +4705,7 @@ fn run_team(
     cancel: Arc<AtomicBool>,
     steer: Arc<Mutex<Vec<String>>>,
     web_on: bool,
+    vision: bool,
     profile: ModelProfile,
     max_parallel: usize,
 ) -> String {
@@ -4809,6 +4836,7 @@ fn run_team(
                         &session,
                         &cancel,
                         web_on,
+                        vision,
                         profile,
                     )
                 }))
@@ -4865,6 +4893,7 @@ fn spawn_background_subagent(
     chat: String,
     session: Arc<Mutex<HashSet<String>>>,
     web_on: bool,
+    vision: bool,
     profile: ModelProfile,
     max_parallel: usize,
 ) -> String {
@@ -4943,6 +4972,7 @@ fn spawn_background_subagent(
                 &session,
                 &cancel,
                 web_on,
+                vision,
                 profile,
                 None,
                 Some(&thread_id),
@@ -9634,6 +9664,7 @@ fn spawn_agent(
                                                 cancel.clone(),
                                                 steer.clone(),
                                                 web_on,
+                                                vision,
                                                 profile,
                                                 subagent_parallel,
                                             )
@@ -9649,6 +9680,7 @@ fn spawn_agent(
                                                 chat.clone(),
                                                 session.clone(),
                                                 web_on,
+                                                vision,
                                                 profile,
                                                 subagent_parallel,
                                             )
@@ -9665,6 +9697,7 @@ fn spawn_agent(
                                                 session,
                                                 &cancel,
                                                 web_on,
+                                                vision,
                                                 profile,
                                             )
                                         }
@@ -10548,7 +10581,7 @@ impl App {
             detail: String::new(),
             ready: false,
             low_vram: false,
-            vision: true,
+            vision: false,
             engine: String::new(),
             s_model: String::new(),
             origin: String::new(),
@@ -10912,7 +10945,7 @@ impl App {
         self.launching = false;
         self.ready = true;
         self.responded = true;
-        self.vision = !self.is_edge0;
+        self.vision = self.is_edge0;
         self.origin = "using".into();
         self.status = format!("using :{}", self.port);
         self.detail = "existing server".into();
@@ -14817,7 +14850,7 @@ impl App {
                     if self.child.is_none() && !self.external {
                         self.adopted = true;
                     }
-                    self.vision = h.images.unwrap_or(!self.is_edge0);
+                    self.vision = h.images.unwrap_or(false);
                     if h.max_context > 0 {
                         let configured = self.settings.ctx.trim().parse().unwrap_or(0);
                         let adopted = self.adopted || self.external;

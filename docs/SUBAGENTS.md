@@ -73,8 +73,10 @@ The child gets:
 - `read` and `grep` inside the workspace;
 - `web_search`, `web_fetch` and `research` when web tools are on;
 - no `write`, `edit`, `shell`, `run_gate`, `todo` or nested `task`;
-- six rounds and a 4k answer cap (a 4k thinking budget when the parent profile
-  supports thinking).
+- no practical round cap for default subagents; custom agents may still set
+  `steps`. Runaway work is stopped by a 4 hour wall-clock safety limit and a
+  repeated-tool-call guard, plus Stop. The answer cap is 4k (a 4k thinking
+  budget when the parent profile supports thinking).
 
 Only the child's final text is inserted as the `task` tool result. The child's
 reads and tool outputs never enter the parent transcript.
