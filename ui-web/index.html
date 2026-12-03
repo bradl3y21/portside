@@ -1,0 +1,492 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="dark">
+  <title>Portside</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+
+<div id="tabs" role="tablist" aria-label="Views">
+  <button class="tab" role="tab" aria-selected="false" data-page="chat">[ Chat ]</button>
+  <button class="tab" role="tab" aria-selected="false" data-page="voice">  Voice  </button>
+  <button class="tab" role="tab" aria-selected="false" data-page="models">Models</button>
+  <button class="tab" role="tab" aria-selected="false" data-page="settings">Settings</button>
+</div>
+
+<div id="body">
+  <aside id="side">
+    <button class="ghost is-active" id="new-chat">+ New chat</button>
+
+    <div class="gap-12"></div>
+    <div class="section">-- projects --</div>
+    <div class="projects" id="projects"></div>
+    <button class="ghost" id="open-project">+ Open folder</button>
+
+    <div class="gap-8"></div>
+    <div class="section">-- chats --</div>
+    <div class="chats" id="chats"></div>
+
+    <div class="spacer"></div>
+
+    <div class="rule"></div>
+    <div class="model-name" id="model-name">no model</div>
+    <div class="status" id="status" role="status" aria-live="polite">offline</div>
+    <div class="detail" id="detail" aria-live="polite"></div>
+    <div class="rule"></div>
+
+    <div class="section">-- session --</div>
+    <div class="session"><span class="k">tokens</span><span id="st-tokens">0 / 0 out</span></div>
+    <div class="session"><span class="k">context</span><span id="st-context">0 / 32768</span></div>
+    <div class="session"><span class="k">speed</span><span id="st-speed">0.0 tok/s</span></div>
+    <button class="ghost context-open" id="context-open">inspect context</button>
+
+    <div class="actions">
+      <button class="ghost" id="start-server">Start</button>
+      <button class="ghost" id="stop-server">Stop</button>
+      <button class="ghost" id="external">External</button>
+    </div>
+  </aside>
+
+  <main id="pane">
+
+    <!-- ---------------- chat -->
+    <section class="page" data-page="chat">
+      <div class="workspace" id="workspace">
+      <div class="chat-col" id="chat-col">
+      <div class="server-strip">
+        <span id="server-state">server not running</span>
+      </div>
+
+      <!-- The cat is text, not an image: 148x108 monospace glyphs. Two layers
+           let the behavior crossfade between poses instead of snapping. -->
+      <div class="stage" id="stage"><pre id="cat"></pre><pre id="cat-next"></pre></div>
+      <div class="transcript" id="transcript" hidden></div>
+
+      <div class="composer" id="composer">
+        <div class="compact-banner" id="compact-banner" hidden>
+          <span class="compact-spinner" aria-hidden="true"></span>
+          <span id="compact-label">Compacting context...</span>
+          <span id="compact-detail" class="meta"></span>
+          <span class="spacer"></span>
+          <span id="compact-elapsed" class="meta">0:00</span>
+        </div>
+
+        <div class="command-menu" id="command-menu" hidden>
+          <div class="command-head"><span>commands</span><span>↑↓ choose · enter insert · esc close</span></div>
+          <div class="command-list" id="command-list" role="listbox"></div>
+        </div>
+        <div class="command-menu" id="file-menu" hidden>
+          <div class="command-head"><span>workspace files</span><span>↑↓ choose · enter insert · esc close</span></div>
+          <div class="command-list" id="file-list" role="listbox"></div>
+        </div>
+
+        <div class="pending" id="pending" hidden>
+          <img id="pending-img" class="pending-img" alt="">
+          <div class="pending-meta">
+            <span id="pending-label" class="pending-label"></span>
+            <span class="pending-hint">sent with your next message</span>
+          </div>
+          <button id="pending-clear" class="rail" title="remove image" aria-label="Remove pending image">x</button>
+        </div>
+
+        <div class="prompt-row">
+          <span class="prompt">&gt;</span>
+          <input id="draft" type="text" spellcheck="false" autocomplete="off" autofocus aria-label="Message">
+        </div>
+
+        <div class="meter-row">
+          <div class="meter"><i id="meter-fill"></i></div>
+          <span id="meter-label" class="meta"></span>
+          <span id="compaction" class="meta warn" hidden>compaction soon</span>
+          <span id="last-compact" class="meta" hidden></span>
+        </div>
+
+        <div class="spacer"></div>
+
+        <div class="foot">
+          <span id="hint" class="hint">Ask anything, drop an image, or type / for commands.</span>
+          <span id="turn-clock" class="turn-clock" hidden>0:00</span>
+          <div class="spacer"></div>
+          <button id="panel" class="chip" title="split panel: browser and files (Ctrl+Alt+B)">panel</button>
+          <button id="code" class="chip" title="coding workspace; approvals follow Settings and the project policy">code</button>
+          <button id="mcp" class="chip" title="offer the configured MCP servers' tools in this session">mcp</button>
+          <button id="web" class="chip">web</button>
+          <button id="send" class="accent" disabled>^</button>
+        </div>
+      </div>
+      </div>
+
+      <div class="splitter" id="splitter" hidden></div>
+
+      <aside class="side-panel" id="side-panel" hidden>
+        <div class="panel-tabs" id="panel-tabs">
+          <button class="panel-tab" data-panel="browser">Browser</button>
+          <button class="panel-tab" data-panel="files">Files</button>
+          <button class="panel-tab" data-panel="network">Network</button>
+          <button class="panel-tab" data-panel="agents">Agents</button>
+          <button class="panel-tab" data-panel="mobile">Mobile</button>
+          <button class="panel-tab" data-panel="processes">Processes</button>
+          <span class="panel-spacer"></span>
+          <button class="panel-icon" id="panel-close" title="Close panel" aria-label="Close panel">×</button>
+        </div>
+
+        <div class="panel-view" data-panel="browser">
+          <div class="browser-pages" id="browser-pages"></div>
+          <div class="browser-bar">
+            <button class="panel-icon" id="browser-back" title="Back" aria-label="Back">‹</button>
+            <button class="panel-icon" id="browser-forward" title="Forward" aria-label="Forward">›</button>
+            <button class="panel-icon" id="browser-reload" title="Reload" aria-label="Reload">⟳</button>
+            <input id="browser-url" class="browser-url" placeholder="http://localhost:3000" spellcheck="false" autocomplete="off" aria-label="Browser address">
+            <button class="panel-icon" id="browser-go" title="Go" aria-label="Go">↵</button>
+            <button class="panel-icon" id="browser-comment" title="Comment on an element" aria-label="Comment on an element">note</button>
+            <button class="panel-icon" id="browser-shot" title="Screenshot" aria-label="Screenshot">▣</button>
+            <button class="panel-icon" id="browser-devtools" title="DevTools" aria-label="DevTools">{} </button>
+          </div>
+          <div class="browser-host" id="browser-host"></div>
+          <details class="browser-comments" id="browser-comments">
+            <summary id="browser-comments-summary">comments (0)</summary>
+            <div id="browser-comments-list"></div>
+          </details>
+          <div class="browser-status" id="browser-status">
+            <span id="browser-status-text">browser closed</span>
+            <button class="panel-icon" id="browser-downloads" title="Allow downloads">dl</button>
+            <button class="panel-icon" id="browser-handoff" title="Hand off to user">hand</button>
+            <button class="panel-icon" id="browser-stop" hidden title="Stop the agent">stop</button>
+          </div>
+        </div>
+
+        <div class="panel-view" data-panel="files" hidden>
+          <div class="files-bar">
+            <input id="files-search" class="files-search" placeholder="Search workspace files" spellcheck="false" autocomplete="off">
+          </div>
+          <div class="files-body">
+            <div class="files-list" id="files-list"></div>
+            <div class="file-preview" id="file-preview" hidden>
+              <div class="file-preview-head">
+                <span id="file-preview-name"></span>
+                <span class="panel-spacer"></span>
+                <button class="panel-icon" id="file-preview-insert" title="Insert path into the prompt" aria-label="Insert path into the prompt">+</button>
+                <button class="panel-icon" id="file-preview-close" title="Close preview" aria-label="Close preview">×</button>
+              </div>
+              <pre id="file-preview-text"></pre>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel-view" data-panel="network" hidden>
+          <div class="files-bar network-bar">
+            <span class="meta">resources</span>
+            <span class="panel-spacer"></span>
+            <button class="panel-icon" id="network-refresh" title="Refresh">refresh</button>
+            <button class="panel-icon" id="network-clear" title="Clear console">clear</button>
+          </div>
+          <div class="network-body">
+            <pre id="network-list" class="network-list">open a page, then refresh</pre>
+            <pre id="console-list" class="network-list">no console messages</pre>
+          </div>
+        </div>
+
+        <div class="panel-view" data-panel="agents" hidden>
+          <div class="files-bar network-bar">
+            <span class="meta" id="agents-count">subagents</span>
+            <span class="panel-spacer"></span>
+            <button class="panel-icon" id="agents-refresh" title="Refresh">refresh</button>
+          </div>
+          <div class="files-body">
+            <div class="files-list" id="agents-list"></div>
+            <div class="file-preview" id="agent-preview">
+              <div class="file-preview-head">
+                <span id="agent-title">select a subagent</span>
+                <span class="panel-spacer"></span>
+                <button class="panel-icon" id="agent-cancel" title="Cancel the child">stop</button>
+                <button class="panel-icon" id="agent-diff" title="Show the worktree diff">diff</button>
+                <button class="panel-icon" id="agent-apply" title="Apply the worktree to the main tree">apply</button>
+                <button class="panel-icon" id="agent-remove" title="Remove the worktree">remove</button>
+              </div>
+              <pre id="agent-body">select a subagent to see its report and transcript</pre>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel-view" data-panel="mobile" hidden>
+          <div class="files-bar network-bar">
+            <span class="meta" id="mobile-summary">mobile</span>
+            <span class="panel-spacer"></span>
+            <button class="panel-icon" id="mobile-refresh" title="Refresh">refresh</button>
+            <button class="panel-icon" id="mobile-build" title="Build the app">build</button>
+            <button class="panel-icon" id="mobile-install" title="Install the APK">install</button>
+            <button class="panel-icon" id="mobile-launch" title="Launch the app">launch</button>
+            <button class="panel-icon" id="mobile-logs" title="Show logcat">logs</button>
+            <button class="panel-icon" id="mobile-shot" title="Screenshot the device">shot</button>
+            <button class="panel-icon" id="mobile-review" title="Send the screenshot to review">review</button>
+          </div>
+          <div class="mobile-device-bar">
+            <span class="meta">device</span>
+            <select id="mobile-device" class="mobile-select"></select>
+            <span class="meta">variant</span>
+            <select id="mobile-variant" class="mobile-select">
+              <option value="debug">debug</option>
+              <option value="release">release</option>
+            </select>
+          </div>
+          <div class="files-body">
+            <div class="file-preview mobile-preview">
+              <img id="mobile-shot-img" class="mobile-shot" alt="device screenshot" hidden>
+              <pre id="mobile-body">mobile_info will appear here</pre>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel-view" data-panel="processes" hidden>
+          <div class="files-bar network-bar">
+            <span class="meta" id="processes-count">processes</span>
+            <span class="panel-spacer"></span>
+            <button class="panel-icon" id="processes-refresh" title="Refresh" aria-label="Refresh processes">refresh</button>
+            <button class="panel-icon" id="processes-stop-all" title="Stop all managed processes">stop all</button>
+          </div>
+          <div class="files-body">
+            <div class="files-list" id="processes-list"></div>
+            <div class="file-preview">
+              <div class="file-preview-head">
+                <span id="process-title">select a process</span>
+                <span class="panel-spacer"></span>
+                <button class="panel-icon" id="process-stop" title="Stop this process">stop</button>
+              </div>
+              <pre id="process-log">process logs will appear here</pre>
+            </div>
+          </div>
+        </div>
+      </aside>
+      </div>
+    </section>
+
+    <!-- ---------------- voice -->
+    <section class="page pad" data-page="voice" hidden>
+      <div class="page-head">
+        <h1>Voice</h1>
+        <span class="voice-badge" id="voice-state">offline</span>
+        <div class="spacer"></div>
+        <button class="ghost" id="voice-start">Start</button>
+        <button class="ghost" id="voice-stop">Stop</button>
+      </div>
+      <p class="lede">Haru-4B runs locally, listens while it speaks, and needs about 13 GB of VRAM. Stop the text server before starting it.</p>
+
+      <div class="voice-grid">
+        <div class="voice-screen">
+          <pre id="voice-wave" class="voice-wave" aria-hidden="true"></pre>
+          <div class="voice-under">
+            <span id="voice-heard">listening is off</span>
+            <div class="spacer"></div>
+            <span id="voice-latency" class="meta"></span>
+          </div>
+        </div>
+        <aside class="voice-side">
+          <div class="voice-row"><span class="k">server</span><span id="voice-server">:8998</span></div>
+          <div class="voice-row"><span class="k">model</span><span id="voice-model">not found</span></div>
+          <div class="voice-row"><span class="k">voice</span><span id="voice-ref">no reference</span></div>
+          <div class="voice-row"><span class="k">session</span><span id="voice-session">off</span></div>
+          <div class="spacer"></div>
+          <div class="voice-actions">
+            <button class="voice-talk" id="voice-talk" disabled>Talk</button>
+            <button class="chip voice-mute" id="voice-mute" disabled>mute</button>
+          </div>
+          <p class="voice-hint" id="voice-hint">Start the voice server, then press Talk.</p>
+        </aside>
+      </div>
+
+      <div class="voice-words">
+        <div class="section">-- haru --</div>
+        <pre id="voice-text" class="voice-text">Haru's words will appear here while you talk.</pre>
+      </div>
+
+      <audio id="haru-audio" autoplay playsinline hidden></audio>
+
+      <details class="voice-settings">
+        <summary>server &amp; voice settings</summary>
+        <div class="settings-col">
+          <label class="field"><span>Haru port</span><input data-field="voice_port" value="8998"></label>
+          <label class="field"><span>model folder</span><input data-field="voice_model" value="" spellcheck="false"></label>
+          <label class="field"><span>python (venv)</span><input data-field="voice_python" value="" spellcheck="false"></label>
+          <div class="field"><span>reference clip</span><input data-field="voice_ref" value="" spellcheck="false"><button class="ghost voice-pick" id="voice-ref-pick" type="button">choose</button></div>
+        </div>
+        <input type="file" id="voice-ref-file" accept=".wav,.flac,.ogg,.mp3,audio/*" hidden>
+        <p class="voice-hint">The reference is a clean 3 s to 3 min clip of the voice Haru should speak with. Only use a voice you have the rights to use.</p>
+      </details>
+    </section>
+
+    <!-- ---------------- models -->
+    <section class="page pad" data-page="models" hidden>
+      <div class="page-head">
+        <h1>Local models</h1>
+        <button class="ghost" id="refresh-models">Refresh</button>
+      </div>
+      <p class="lede">Pick the model Start will launch.</p>
+      <div class="model-list" id="models-list"></div>
+    </section>
+
+    <!-- ---------------- settings -->
+    <section class="page pad" data-page="settings" hidden>
+      <h1>Server</h1>
+      <p class="lede">Used the next time you press Start. Changes do not restart a running server.</p>
+
+      <div class="settings-col">
+        <h2>Coding</h2>
+        <label class="field"><span>project folder</span><input id="project-path" value="" readonly></label>
+        <button class="ghost settings-project" id="settings-open-project">+ Open folder</button>
+        <p class="lede">The current project is the coding workspace. Paths outside the project and common secret files are refused. Approvals are controlled below and by the project's <code>.portside.json</code>.</p>
+
+        <div class="gap-12"></div>
+
+        <h2>Approvals</h2>
+        <label class="field"><span>writes</span>
+          <select data-field="permissions_writes">
+            <option value="allow">allow (no panel)</option>
+            <option value="ask">ask every time</option>
+            <option value="deny">deny</option>
+          </select>
+        </label>
+        <label class="field"><span>shell</span>
+          <select data-field="permissions_shell">
+            <option value="allow">allow (no panel)</option>
+            <option value="ask">ask every time</option>
+            <option value="deny">deny</option>
+          </select>
+        </label>
+        <p class="lede">These apply to every project and override <code>permissions.writes</code> / <code>permissions.shell</code> in a project's <code>.portside.json</code>. A project's deny prefixes still block specific commands. A denied command or write never prompts.</p>
+
+        <div class="gap-12"></div>
+
+        <h2>Mission</h2>
+        <label class="field"><span>auto-continue</span><input type="checkbox" data-field="mission_auto_continue"></label>
+        <label class="field"><span>notify when done</span><input type="checkbox" data-field="notify_done"></label>
+        <p class="lede">With auto-continue on, an unfinished mission keeps working without another message, up to 8 continuations. The taskbar flashes and the system beeps when a turn finishes or fails.</p>
+
+        <div class="gap-12"></div>
+
+        <h2>Subagents</h2>
+        <label class="field"><span>auto from server</span><input type="checkbox" data-field="subagent_auto_slots"></label>
+        <label class="field"><span>parallel tasks</span>
+          <select data-field="subagent_parallel">
+            <option value="1">1 (serial)</option>
+            <option value="2">2</option>
+            <option value="3">3</option>
+            <option value="4">4 (default)</option>
+            <option value="5">5</option>
+            <option value="6">6</option>
+            <option value="7">7</option>
+            <option value="8">8</option>
+          </select>
+        </label>
+        <p class="lede">How many <code>task</code> children may run at once. With auto on, the server's reported slots decide, leaving one slot for the parent. Turn auto off to use the number directly. <code>general</code> children each get their own worktree, so they can run together.</p>
+
+        <div class="gap-12"></div>
+
+        <h2>Reverse engineering</h2>
+        <label class="field"><span>REA server</span><input type="checkbox" id="rea-toggle"></label>
+        <label class="field"><span>target</span><input data-field="rea_target" placeholder="C:\path\to\app.exe or folder" spellcheck="false"></label>
+        <p class="lede" id="rea-status">REA is not configured.</p>
+        <p class="lede">REA runs as an optional stdio MCP server through npx, with a curated read-only tool set. The project's <code>.portside.json</code> must allow MCP and include <code>rea</code> in <code>mcp_servers</code> (or leave that list empty). The first start downloads a compatible Node and REA, so it can take a minute.</p>
+
+        <div class="gap-12"></div>
+
+        <h2>Model profile</h2>
+        <label class="field"><span>profile</span>
+          <select data-field="profile">
+            <option value="auto">auto (from model name)</option>
+            <option value="edge0">edge0</option>
+            <option value="coder">coder</option>
+            <option value="small">small</option>
+            <option value="default">default</option>
+          </select>
+        </label>
+        <p class="lede">Auto selects from the loaded model label. An explicit profile overrides sampling, thinking, the tool-round budget, the output cap and the soft context cap.</p>
+
+        <div class="gap-12"></div>
+
+        <h2>System prompt</h2>
+        <label class="field field-area"><span>extra instructions</span><textarea data-field="system_prompt" rows="6" placeholder="Optional model-specific behavior guidance. Empty by default."></textarea></label>
+        <p class="lede">Appended after Portside's built-in prompt, so it takes precedence. Leave empty unless a model needs specific guidance.</p>
+
+        <div class="gap-12"></div>
+
+        <h2>llama.cpp</h2>
+        <label class="field"><span>context (tokens)</span><input data-field="ctx" value="32768"></label>
+        <label class="field"><span>expert cache (MiB)</span><input data-field="cache" value="6144"></label>
+        <label class="field"><span>port</span><input data-field="port" value="8080"></label>
+        <label class="field"><span>pack path</span><input data-field="pack" value=""></label>
+        <label class="field"><span>hot expert list</span><input data-field="hot" value=""></label>
+        <label class="field"><span>vision projector</span><input data-field="mmproj" value=""></label>
+
+        <div class="gap-12"></div>
+
+        <h2>Edge0</h2>
+        <label class="field"><span>context (tokens)</span><input data-field="e_ctx" value="131072"></label>
+        <label class="field"><span>port</span><input data-field="e_port" value="8000"></label>
+        <label class="field"><span>conversation cache (MiB)</span><input data-field="e_conv_cache_mib" value="1024"></label>
+        <label class="field"><span>kv resident</span><input data-field="e_kv_resident" value="32768"></label>
+        <label class="field"><span>expert cache (MiB)</span><input data-field="e_expert_cache_mib" value="3200"></label>
+        <label class="field"><span>vram reserve (MiB)</span><input data-field="e_vram_reserve_mib" value="700"></label>
+        <label class="field"><span>verify timeout (s)</span><input data-field="e_verify_timeout_s" value=""></label>
+      </div>
+
+      <div class="gap-8"></div>
+      <p class="server-line" id="settings-server">Server: no server</p>
+    </section>
+
+  </main>
+</div>
+
+<div class="modal" id="approval-panel" hidden>
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2 id="approval-title">Approval</h2>
+      <div class="spacer"></div>
+      <button class="ghost" id="approval-cancel">reject</button>
+    </div>
+    <pre class="approval-body" id="approval-body"></pre>
+    <div class="approval-actions">
+      <button class="ghost" id="approval-session" title="allow this command or file for the rest of this app session">allow for session</button>
+      <button class="accent" id="approval-apply">apply</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="context-panel" hidden>
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2>Context</h2>
+      <div class="spacer"></div>
+      <button class="ghost" id="context-close">close</button>
+    </div>
+    <div class="context-body" id="context-body"></div>
+  </div>
+</div>
+
+<div class="modal" id="comment-panel" hidden>
+  <div class="palette-card comment-card">
+    <div class="comment-target" id="comment-target">element</div>
+    <input id="comment-text" class="palette-input" placeholder="Comment on this element…" autocomplete="off">
+    <div class="comment-actions">
+      <button class="ghost" id="comment-cancel">cancel</button>
+      <button class="accent" id="comment-save">save</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="palette" hidden>
+  <div class="palette-card">
+    <input id="palette-input" class="palette-input" placeholder="Run a panel command…" spellcheck="false" autocomplete="off">
+    <div class="palette-list" id="palette-list" role="listbox"></div>
+    <div class="palette-foot"><span>↑↓ choose</span><span>enter run</span><span>esc close</span></div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<script src="cat.js"></script>
+<script src="cat-clips.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

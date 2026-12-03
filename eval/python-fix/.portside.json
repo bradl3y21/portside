@@ -1,0 +1,15 @@
+{
+  "gate": {
+    "command": "python test_calc.py",
+    "pass": "PASS",
+    "fail": ["FAIL", "Traceback (most recent call last)"],
+    "timeout": 60
+  },
+  "permissions": {
+    "shell": "ask",
+    "writes": "ask",
+    "allow": ["python test_calc.py", "dir", "type "],
+    "deny": ["rd /s", "del /s", "rm -rf", "format ", "shutdown"]
+  },
+  "instructions": "Small Python fixture. Fix calc.add so the gate passes; do not edit the test."
+}

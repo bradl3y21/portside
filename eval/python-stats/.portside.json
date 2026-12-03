@@ -1,0 +1,15 @@
+{
+  "gate": {
+    "command": "python test_stats.py",
+    "pass": "PASS",
+    "fail": ["FAIL", "Traceback (most recent call last)"],
+    "timeout": 60
+  },
+  "permissions": {
+    "shell": "ask",
+    "writes": "ask",
+    "allow": ["python test_stats.py", "dir", "type "],
+    "deny": ["rd /s", "del /s", "rm -rf", "format ", "shutdown"]
+  },
+  "instructions": "Small Python fixture. Fix stats.mean so the gate passes; do not edit the test."
+}

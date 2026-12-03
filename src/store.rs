@@ -1,0 +1,529 @@
+//! Chat sessions on disk: one JSON file per conversation.
+//!
+//! Images live inline as base64 so a saved transcript is self-contained; the
+//! GUI writes them to a temp file when it needs a thumbnail after a reload.
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::chat::{Msg, TodoItem};
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Session {
+    pub id: String,
+    pub title: String,
+    pub updated: u64,
+    pub msgs: Vec<Msg>,
+    /// Empty means a legacy flat chat, shown only during migration.
+    #[serde(default)]
+    pub project: String,
+}
+
+pub fn dir(project: &str) -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
+    let d = if project.trim().is_empty() {
+        Path::new(&base).join("llm-client").join("chats")
+    } else {
+        Path::new(&base)
+            .join("llm-client")
+            .join("projects")
+            .join(project)
+            .join("chats")
+    };
+    let _ = fs::create_dir_all(&d);
+    d
+}
+
+use std::path::Path;
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn new_id() -> String {
+    format!("chat-{}", now())
+}
+
+/// A deterministic, no-LLM checkpoint for one chat. It lives beside the chat
+/// data, not in the workspace, so writing it never needs approval.
+pub fn checkpoint_path(project: &str, chat_id: &str) -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
+    let d = if project.trim().is_empty() {
+        Path::new(&base).join("llm-client").join("checkpoints")
+    } else {
+        Path::new(&base)
+            .join("llm-client")
+            .join("projects")
+            .join(project)
+            .join("checkpoints")
+    };
+    let _ = fs::create_dir_all(&d);
+    d.join(format!("{chat_id}.md"))
+}
+
+/// The model-maintained task list for one chat. It lives beside the chats so a
+/// restart does not lose the plan.
+pub fn todos_path(project: &str, chat_id: &str) -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
+    let d = if project.trim().is_empty() {
+        Path::new(&base).join("llm-client").join("todos")
+    } else {
+        Path::new(&base)
+            .join("llm-client")
+            .join("projects")
+            .join(project)
+            .join("todos")
+    };
+    let _ = fs::create_dir_all(&d);
+    d.join(format!("{chat_id}.json"))
+}
+
+pub fn load_todos(project: &str, chat_id: &str) -> Vec<TodoItem> {
+    if chat_id.trim().is_empty() {
+        return Vec::new();
+    }
+    let Ok(raw) = fs::read_to_string(todos_path(project, chat_id)) else {
+        return Vec::new();
+    };
+    serde_json::from_str(raw.trim_start_matches('\u{feff}')).unwrap_or_default()
+}
+
+pub fn save_todos(project: &str, chat_id: &str, todos: &[TodoItem]) -> Result<(), String> {
+    if chat_id.trim().is_empty() {
+        return Ok(());
+    }
+    let raw = serde_json::to_string_pretty(todos).map_err(|e| e.to_string())?;
+    fs::write(todos_path(project, chat_id), raw).map_err(|e| e.to_string())
+}
+
+/// The durable mission for one chat: the goal, plan, acceptance criteria and
+/// evidence that must survive compaction and restarts.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Feature {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub passes: bool,
+    #[serde(default)]
+    pub evidence: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Mission {
+    pub goal: String,
+    pub steps: Vec<TodoItem>,
+    pub acceptance: Vec<String>,
+    pub evidence: Vec<String>,
+    #[serde(default)]
+    pub features: Vec<Feature>,
+    #[serde(default)]
+    pub progress: String,
+    #[serde(default)]
+    pub baseline: String,
+    #[serde(default)]
+    pub updated: u64,
+}
+
+pub fn mission_path(project: &str, chat_id: &str) -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
+    let d = if project.trim().is_empty() {
+        Path::new(&base).join("llm-client").join("missions")
+    } else {
+        Path::new(&base)
+            .join("llm-client")
+            .join("projects")
+            .join(project)
+            .join("missions")
+    };
+    let _ = fs::create_dir_all(&d);
+    d.join(format!("{chat_id}.json"))
+}
+
+pub fn load_mission(project: &str, chat_id: &str) -> Mission {
+    if chat_id.trim().is_empty() {
+        return Mission::default();
+    }
+    let Ok(raw) = fs::read_to_string(mission_path(project, chat_id)) else {
+        return Mission::default();
+    };
+    serde_json::from_str(raw.trim_start_matches('\u{feff}')).unwrap_or_default()
+}
+
+pub fn save_mission(project: &str, chat_id: &str, mission: &Mission) -> Result<(), String> {
+    if chat_id.trim().is_empty() {
+        return Ok(());
+    }
+    let raw = serde_json::to_string_pretty(mission).map_err(|e| e.to_string())?;
+    fs::write(mission_path(project, chat_id), raw).map_err(|e| e.to_string())
+}
+
+/// The last compaction result for one chat, kept beside the chat so a failure
+/// is still visible after a reload. It is an audit record, not history.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CompactionRecord {
+    pub status: String,
+    pub before: usize,
+    pub after: usize,
+    pub duration_ms: u64,
+    pub detail: String,
+    pub summary: String,
+    pub written: u64,
+}
+
+pub fn compaction_path(project: &str, chat_id: &str) -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
+    let d = if project.trim().is_empty() {
+        Path::new(&base).join("llm-client").join("compaction")
+    } else {
+        Path::new(&base)
+            .join("llm-client")
+            .join("projects")
+            .join(project)
+            .join("compaction")
+    };
+    let _ = fs::create_dir_all(&d);
+    d.join(format!("{chat_id}.json"))
+}
+
+pub fn load_compaction(project: &str, chat_id: &str) -> Option<CompactionRecord> {
+    if chat_id.trim().is_empty() {
+        return None;
+    }
+    let body = fs::read_to_string(compaction_path(project, chat_id)).ok()?;
+    serde_json::from_str(body.trim_start_matches('\u{feff}')).ok()
+}
+
+pub fn save_compaction(
+    project: &str,
+    chat_id: &str,
+    record: &CompactionRecord,
+) -> Result<(), String> {
+    if chat_id.trim().is_empty() {
+        return Err("no chat id".into());
+    }
+    let path = compaction_path(project, chat_id);
+    let body = serde_json::to_string(record).map_err(|e| e.to_string())?;
+    fs::write(&path, body).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UndoEdit {
+    /// Stable id so a turn revert can remove the matching entry from the
+    /// session undo list.
+    #[serde(default)]
+    pub id: String,
+    pub path: String,
+    pub old: String,
+    pub applied_hash: String,
+    #[serde(default)]
+    pub created: bool,
+    #[serde(default)]
+    pub snapshot: Option<PathBuf>,
+}
+
+/// One user turn. The history position is captured before the user message is
+/// appended; the applied edits are appended as the turn writes files. The edits
+/// are self-contained so a revert does not depend on the 20-entry session undo
+/// list surviving a restart.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TurnRecord {
+    pub turn: usize,
+    pub user: String,
+    pub history_before: usize,
+    #[serde(default)]
+    pub undo_before: usize,
+    pub created: u64,
+    #[serde(default)]
+    pub edits: Vec<UndoEdit>,
+    #[serde(default)]
+    pub used_memories: Vec<String>,
+}
+
+pub fn turns_path(project: &str, chat_id: &str) -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
+    let d = if project.trim().is_empty() {
+        Path::new(&base).join("llm-client").join("turns")
+    } else {
+        Path::new(&base)
+            .join("llm-client")
+            .join("projects")
+            .join(project)
+            .join("turns")
+    };
+    let _ = fs::create_dir_all(&d);
+    d.join(format!("{chat_id}.json"))
+}
+
+pub fn load_turns(project: &str, chat_id: &str) -> Vec<TurnRecord> {
+    if chat_id.trim().is_empty() {
+        return Vec::new();
+    }
+    fs::read_to_string(turns_path(project, chat_id))
+        .ok()
+        .and_then(|body| serde_json::from_str(body.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_turns(project: &str, chat_id: &str, turns: &[TurnRecord]) -> Result<(), String> {
+    if chat_id.trim().is_empty() {
+        return Err("no chat id".into());
+    }
+    let path = turns_path(project, chat_id);
+    let body = serde_json::to_string(turns).map_err(|e| e.to_string())?;
+    fs::write(&path, body).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// One file restored by a turn revert. `content` is the post-turn state to
+/// redo; `post_hash` is the file hash after the revert (empty when the turn
+/// created the file and it is now absent).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RedoFile {
+    pub path: String,
+    pub content: String,
+    #[serde(default)]
+    pub created: bool,
+    #[serde(default)]
+    pub post_hash: String,
+}
+
+/// The single redo slot for a chat. It captures the history suffix, the turn
+/// records, the touched files and the memory digests a revert removed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RedoRecord {
+    pub chat_id: String,
+    pub history_before: usize,
+    #[serde(default)]
+    pub history: Vec<Msg>,
+    #[serde(default)]
+    pub turns: Vec<TurnRecord>,
+    #[serde(default)]
+    pub files: Vec<RedoFile>,
+    #[serde(default)]
+    pub memories: Vec<serde_json::Value>,
+    pub created: u64,
+}
+
+pub fn redo_path(project: &str, chat_id: &str) -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
+    let d = if project.trim().is_empty() {
+        Path::new(&base).join("llm-client").join("redo")
+    } else {
+        Path::new(&base)
+            .join("llm-client")
+            .join("projects")
+            .join(project)
+            .join("redo")
+    };
+    let _ = fs::create_dir_all(&d);
+    d.join(format!("{chat_id}.json"))
+}
+
+pub fn load_redo(project: &str, chat_id: &str) -> Option<RedoRecord> {
+    if chat_id.trim().is_empty() {
+        return None;
+    }
+    fs::read_to_string(redo_path(project, chat_id))
+        .ok()
+        .and_then(|body| serde_json::from_str(body.trim_start_matches('\u{feff}')).ok())
+}
+
+pub fn save_redo(project: &str, record: &RedoRecord) -> Result<(), String> {
+    if record.chat_id.trim().is_empty() {
+        return Err("no chat id".into());
+    }
+    let path = redo_path(project, &record.chat_id);
+    let body = serde_json::to_string(record).map_err(|e| e.to_string())?;
+    fs::write(&path, body).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub fn remove_redo(project: &str, chat_id: &str) {
+    if !chat_id.trim().is_empty() {
+        let _ = fs::remove_file(redo_path(project, chat_id));
+    }
+}
+
+pub fn save(s: &Session) -> Result<(), String> {
+    let path = dir(&s.project).join(format!("{}.json", s.id));
+    let body = serde_json::to_string(s).map_err(|e| e.to_string())?;
+    fs::write(&path, body).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub fn load(project: &str, id: &str) -> Result<Session, String> {
+    let path = dir(project).join(format!("{id}.json"));
+    let body = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_str(&body).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Newest first.
+pub fn list(project: &str) -> Vec<Session> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(dir(project)) else { return out };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(body) = fs::read_to_string(&p) {
+            if let Ok(s) = serde_json::from_str::<Session>(&body) {
+                out.push(s);
+            }
+        }
+    }
+    out.sort_by(|a, b| b.updated.cmp(&a.updated));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redo_record_round_trips() {
+        let project = format!("redo-test-{}", std::process::id());
+        let record = RedoRecord {
+            chat_id: "chat-1".into(),
+            history_before: 1,
+            history: vec![Msg::user("task")],
+            turns: vec![TurnRecord {
+                turn: 0,
+                user: "task".into(),
+                history_before: 1,
+                undo_before: 0,
+                created: 1,
+                edits: Vec::new(),
+                used_memories: Vec::new(),
+            }],
+            files: vec![RedoFile {
+                path: "a.py".into(),
+                content: "new".into(),
+                created: false,
+                post_hash: "h".into(),
+            }],
+            memories: vec![serde_json::json!({"id": "mem-1"})],
+            created: 1,
+        };
+        save_redo(&project, &record).unwrap();
+        let loaded = load_redo(&project, "chat-1").unwrap();
+        assert_eq!(loaded.history.len(), 1);
+        assert_eq!(loaded.turns.len(), 1);
+        assert_eq!(loaded.files[0].path, "a.py");
+        assert_eq!(loaded.memories[0]["id"], "mem-1");
+        remove_redo(&project, "chat-1");
+        assert!(load_redo(&project, "chat-1").is_none());
+    }
+
+    #[test]
+    fn turn_records_round_trip() {
+        let project = format!("turn-test-{}", std::process::id());
+        let turns = vec![TurnRecord {
+            turn: 0,
+            user: "make an addon".into(),
+            history_before: 1,
+            undo_before: 0,
+            created: 1,
+            edits: Vec::new(),
+            used_memories: Vec::new(),
+        }];
+        save_turns(&project, "chat-1", &turns).unwrap();
+        let loaded = load_turns(&project, "chat-1");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].user, "make an addon");
+        assert_eq!(loaded[0].history_before, 1);
+        let _ = fs::remove_file(turns_path(&project, "chat-1"));
+    }
+
+    #[test]
+    fn compaction_record_round_trips() {
+        let project = format!("compaction-test-{}", std::process::id());
+        let record = CompactionRecord {
+            status: "failed".into(),
+            before: 152,
+            after: 152,
+            duration_ms: 4200,
+            detail: "model returned no usable summary".into(),
+            summary: String::new(),
+            written: 1,
+        };
+        save_compaction(&project, "chat-1", &record).unwrap();
+        let loaded = load_compaction(&project, "chat-1").unwrap();
+        assert_eq!(loaded.status, "failed");
+        assert_eq!(loaded.before, 152);
+        assert_eq!(loaded.duration_ms, 4200);
+        assert!(loaded.detail.contains("no usable summary"));
+        let _ = fs::remove_file(compaction_path(&project, "chat-1"));
+    }
+
+    #[test]
+    fn mission_round_trips() {
+        let project = format!("mission-test-{}", std::process::id());
+        let mission = Mission {
+            goal: "ship the gate".into(),
+            steps: vec![TodoItem {
+                text: "run the test".into(),
+                status: "in_progress".into(),
+            }],
+            acceptance: vec!["cargo test".into()],
+            evidence: vec!["GATE PASS".into()],
+            features: vec![Feature {
+                id: "F1".into(),
+                text: "gate passes".into(),
+                passes: true,
+                evidence: "GATE PASS".into(),
+            }],
+            progress: "gate green".into(),
+            baseline: "abc123".into(),
+            updated: now(),
+        };
+        save_mission(&project, "chat-1", &mission).unwrap();
+        let loaded = load_mission(&project, "chat-1");
+        assert_eq!(loaded.goal, "ship the gate");
+        assert_eq!(loaded.evidence, ["GATE PASS"]);
+        let _ = fs::remove_file(mission_path(&project, "chat-1"));
+    }
+
+    #[test]
+    fn todo_list_round_trips() {
+        let project = format!("todo-test-{}", std::process::id());
+        let todos = vec![
+            TodoItem {
+                text: "inspect the failure".into(),
+                status: "in_progress".into(),
+            },
+            TodoItem {
+                text: "edit the test".into(),
+                status: "pending".into(),
+            },
+        ];
+        save_todos(&project, "chat-1", &todos).unwrap();
+        let loaded = load_todos(&project, "chat-1");
+        assert_eq!(loaded, todos);
+        let _ = fs::remove_file(todos_path(&project, "chat-1"));
+    }
+}
+
+/// First user line, trimmed to something that fits the sidebar.
+pub fn title_of(msgs: &[Msg]) -> String {
+    let first = msgs
+        .iter()
+        .find(|m| m.role == "user" && !m.context)
+        .map(|m| m.content.trim().to_string())
+        .unwrap_or_default();
+    let first = first
+        .strip_prefix("/search ")
+        .map(|s| format!("search: {s}"))
+        .unwrap_or(first);
+    let line = first.lines().next().unwrap_or("").trim();
+    if line.is_empty() {
+        "new chat".to_string()
+    } else if line.chars().count() > 48 {
+        format!("{}...", line.chars().take(45).collect::<String>())
+    } else {
+        line.to_string()
+    }
+}

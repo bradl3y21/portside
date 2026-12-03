@@ -1,0 +1,12 @@
+﻿target/
+*.log
+*.dmp
+tmp/
+__pycache__/
+*.pyc
+eval/runs/
+server-145b.json
+launch_145b.py
+launch_edge0_infer.py
+.opencode/
+dist/

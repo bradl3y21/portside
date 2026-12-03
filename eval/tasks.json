@@ -1,0 +1,18 @@
+{
+  "tasks": {
+    "python-fix": {
+      "fixture": "eval/python-fix",
+      "prompt_file": "eval/python-fix/TASK.md",
+      "timeout_secs": 600,
+      "gate": "python test_calc.py",
+      "hidden": ["python", "eval/hidden/python_fix.py", "{run}"]
+    },
+    "python-stats": {
+      "fixture": "eval/python-stats",
+      "prompt_file": "eval/python-stats/TASK.md",
+      "timeout_secs": 600,
+      "gate": "python test_stats.py",
+      "hidden": ["python", "eval/hidden/python_stats.py", "{run}"]
+    }
+  }
+}

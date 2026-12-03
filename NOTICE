@@ -1,0 +1,31 @@
+﻿Portside
+========
+
+Copyright 2026 the Portside contributors.
+
+This product includes software developed by third parties:
+
+Edge0 / Strata
+  - The Edge0 engine and the edge0-strata fork are used as the local model
+    runtime. Edge0 is Apache-2.0; edge0-strata is MIT.
+  - https://github.com/Edge0-AI/Edge0
+  - Copyright (c) 2026 Edge0 contributors and the Strata contributors.
+
+llama.cpp and GGML
+  - llama.cpp and the GGML tensor library are MIT licensed.
+  - https://github.com/ggml-org/llama.cpp
+  - Copyright (c) 2023-2026 The ggml authors.
+
+cpp-httplib
+  - MIT licensed; used by the Edge0 local server.
+  - Copyright (c) 2017 yhirose.
+
+Rust dependencies
+  - The client uses crates listed in Cargo.lock under their own licenses
+    (predominantly MIT and Apache-2.0). Run `cargo metadata` or
+    `cargo license` to produce the full dependency notice for a release.
+
+Documentation packs
+  - Generated knowledge packs are not part of this repository and are not
+    redistributed with it. See docs/PACK-LICENSES.md before publishing any
+    pack.
