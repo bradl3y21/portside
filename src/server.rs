@@ -759,8 +759,22 @@ pub fn launch(
     if let Some(dir) = exe.parent() {
         path_dirs.push(dir.to_path_buf());
     }
-    if let Ok(d) = std::env::var("LLM_CUDA_DIR") {
-        path_dirs.push(PathBuf::from(d));
+    for key in ["PORTSIDE_CUDA_DIR", "LLM_CUDA_DIR", "CUDA_PATH"] {
+        if let Ok(d) = std::env::var(key) {
+            let root = PathBuf::from(d);
+            path_dirs.push(root.join("bin").join("x64"));
+            path_dirs.push(root.join("bin"));
+        }
+    }
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        for rel in [
+            r"llama.cpp\b12210",
+            r"llama.cpp\cuda\toolkit13\bin\x64",
+            r"llama.cpp\cuda\toolkit13\bin",
+            r"llama.cpp\cuda\toolkit\bin",
+        ] {
+            path_dirs.push(Path::new(&home).join(rel));
+        }
     }
     for cand in [
         r"C:\llama.cpp\b12210",

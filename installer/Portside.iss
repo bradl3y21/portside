@@ -57,6 +57,8 @@ Source: "..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\PUBLISHING.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\docs\PACK-LICENSES.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "..\docs\SCREENSHOTS.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "..\docs\screenshots\*.png"; DestDir: "{app}\docs\screenshots"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\Portside"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\Portside.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\bin\llm-client.exe"
