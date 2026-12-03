@@ -1041,7 +1041,7 @@ mod tests {
 
     #[test]
     fn set_rea_preserves_other_servers_and_toggles() {
-        let dir = std::env::temp_dir().join(format!("portside-mcp-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("portside-mcp-set-rea-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("mcp.json");
@@ -1073,7 +1073,7 @@ mod tests {
 
     #[test]
     fn image_paths_parses_saved_marker() {
-        let dir = std::env::temp_dir().join(format!("portside-mcp-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("portside-mcp-image-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("mcp-23540-1.png");

@@ -34,7 +34,7 @@ Full details, silent-install switches and troubleshooting: `docs/INSTALL.md`.
 
 More screenshots: [browser, tools/MCP and projects](docs/SCREENSHOTS.md).
 
-Status: active. CLI, supervisor, WebView2 shell, projects, the coding console, embedded browser/split panel, subagent panel, custom commands/agents, Android device loop, LSP tools, managed background processes and harness evals work. Current state and roadmap: `docs/ROADMAP.md`. OpenCode V2 parity plan: `docs/OPENCODE-PARITY.md`. Claude Code parity: hierarchical `CLAUDE.md` memory with `@imports`, plus `.claude/commands` and `.claude/agents`; plan: `docs/CLAUDE-CODE-PARITY.md`. Commands/agents: `docs/COMMANDS-AGENTS.md`.
+Status: active. CLI, supervisor, WebView2 shell, projects, the coding console, embedded browser/split panel, subagent panel, custom commands/agents, Android device loop, LSP tools, managed background processes and harness evals work. Current state and roadmap: `docs/ROADMAP.md`. OpenCode V2 parity plan: `docs/OPENCODE-PARITY.md`. Claude Code parity: hierarchical `CLAUDE.md` memory with `@imports`, `.claude/commands` and `.claude/agents`, plus `PreToolUse`/`PostToolUse` command hooks; plan: `docs/CLAUDE-CODE-PARITY.md`; hooks: `docs/HOOKS.md`. Commands/agents: `docs/COMMANDS-AGENTS.md`.
 
 Repositories:
 
@@ -346,7 +346,7 @@ child inherits valid stdio.
 
 Measured: 12.60 MB release exe; the shell process idles at ~24 MB (WebView2 runs
 its own processes on top), 29.6 tok/s streaming, 3.0 s to first token on a cold
-prompt. `cargo test`: 186 passed, 5 ignored, 0 warnings.
+prompt. `cargo test`: 191 passed, 5 ignored, 0 warnings.
 
 Known gaps: the model list is scanned once at startup, so a model downloaded
 mid-session needs a restart to show up. Current gaps and the roadmap are in

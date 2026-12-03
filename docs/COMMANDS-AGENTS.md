@@ -158,7 +158,7 @@ cannot be granted. Custom subagents remain read-only.
 
 ## Verification
 
-- `cargo test`: **186 passed, 5 ignored**.
+- `cargo test`: **191 passed, 5 ignored**.
 - Live mock: `/echo hello world` submitted `ECHO: hello world`.
 - Live mock: `/agents` listed `planner` and `reviewer`; `/agent planner` then
   `AGENTPING` returned `PLANNER_SEEN`.

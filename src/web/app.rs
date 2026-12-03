@@ -5573,6 +5573,40 @@ fn run_tool(
     session: &Arc<Mutex<HashSet<String>>>,
     docs_index: Option<&docs::DocsIndex>,
 ) -> String {
+    let root = workspace
+        .map(|ws| ws.root().to_path_buf())
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
+    let pre = crate::hooks::pre_tool_use(&root, name, args);
+    if let Some(reason) = pre.block {
+        return reason;
+    }
+    let mut out = run_tool_inner(
+        proxy, name, args, sources, torrents, workspace, gate, permissions, project, session,
+        docs_index,
+    );
+    if let Some(context) = pre.context {
+        if !context.trim().is_empty() {
+            out.push_str("\n\n[hook] ");
+            out.push_str(context.trim());
+        }
+    }
+    crate::hooks::post_tool_use(&root, name, args, &out)
+}
+
+fn run_tool_inner(
+    proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
+    name: &str,
+    args: &Value,
+    sources: &mut Vec<(String, String)>,
+    torrents: &mut Vec<String>,
+    workspace: Option<&Workspace>,
+    gate: Option<&GateConfig>,
+    permissions: &Permissions,
+    project: &str,
+    session: &Arc<Mutex<HashSet<String>>>,
+    docs_index: Option<&docs::DocsIndex>,
+) -> String {
     if name == "mcp_tool_search" || name == "mcp_tool_enable" {
         if project_config::mcp_policy(permissions) != Policy::Allow {
             return "MCP is disabled: set permissions.mcp to \"allow\" in the project's \

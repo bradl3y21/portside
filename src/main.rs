@@ -11,6 +11,7 @@ mod docs;
 mod edge0;
 mod gguf;
 mod hf;
+mod hooks;
 mod instructions;
 mod lsp;
 mod mcp;

@@ -1,6 +1,6 @@
 # Claude Code parity target
 
-Status: **Phase 1 implemented**, 2026-12-03.
+Status: **Phase 1 + Phase 2 PreToolUse/PostToolUse implemented**, 2026-12-03.
 
 Claude Code is the second reference harness after OpenCode V2. Portside is not
 trying to clone the terminal UI; it is pulling the parts that make Claude Code
@@ -106,7 +106,7 @@ Sources:
 | Commands | `.claude/commands`, `$ARGUMENTS`, `$1..$9`, `!` blocks, `allowed-tools` | `.opencode`/`.portside` commands + `$ARGUMENTS`, `$1..$9`, `!` blocks; now `.claude/commands` and `argument-hint` / `allowed-tools` parsing | **Phase 1** |
 | Subagents | `.claude/agents`, tools, permissionMode, memory, auto-delegation | Markdown agents, modes, model/steps/hidden/permissions; now `.claude/agents` defaults to `subagent` and parses `tools`, `permissionMode`, `memory` | **Phase 1** |
 | Skills | `.claude/skills`, progressive disclosure, preloading | `.portside`/`.claude`/`.agents` skills, progressive disclosure, `skill` tool | **near parity** |
-| Hooks | Full lifecycle, command/HTTP/MCP/prompt/agent hooks | Not implemented | **gap: Phase 2** |
+| Hooks | Full lifecycle, command/HTTP/MCP/prompt/agent hooks | `PreToolUse`/`PostToolUse` command hooks with JSON stdin, exit code 2 and permission decisions; remaining events and hook types next | **Phase 2 partial** |
 | Settings | Layered JSON, permissions allow/deny/ask | `settings.json` + `.portside.json`, client/project permission modes, deny prefixes, command scanner | **partial** |
 | Headless | `-p`, JSON/stream-JSON, SDK | CLI chat and `serve`, no single-shot JSON mode | **gap: Phase 3** |
 | Checkpoints | Automatic snapshots, `/rewind` | Per-turn rollback/redo, checkpoints, git view | **partial** |
@@ -144,23 +144,38 @@ Acceptance tests added in `src/instructions.rs`, `src/commands.rs` and
   permission mode and memory.
 - Existing `AGENTS.md`, OpenCode and `.portside` behavior still loads.
 
-## Phase 2 - hooks (next)
+## Phase 2 - hooks
 
-Implement command hooks from `.claude/settings.json`,
-`.claude/settings.local.json` and `~/.claude/settings.json`:
+Implemented:
 
-1. `PreToolUse` and `PostToolUse` first, matching on tool name.
-2. Parse event JSON from stdin; support exit code 2, `permissionDecision` deny,
-   `decision` block, `reason` and `additionalContext`.
-3. Add `UserPromptSubmit`, `Stop` and `PreCompact` after the tool path is
-   covered.
-4. Keep hooks **off unless configured** and never inject their bodies into the
-   prompt. Hook output only enters the turn when it fires.
-5. Add a settings/permissions merge so `permissions.deny` and hook denies agree.
+1. `PreToolUse` and `PostToolUse` command hooks from
+   `.claude/settings.json`, `.claude/settings.local.json` and
+   `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`).
+2. Event JSON on stdin; exit code 2 blocks; `permissionDecision` deny/ask,
+   `decision` block, `reason` and `additionalContext` are honored.
+3. Tool-name matchers: `*`, exact, `A|B`, `A,B` and `prefix.*` (for example
+   `mcp__.*`).
+4. Hooks stay **off unless configured** and never enter the prompt. Hook output
+   enters the turn only when a hook fires. Global hooks and
+   `.claude/settings.local.json` are trusted; committed project
+   `.claude/settings.json` hooks need `.portside/trust-hooks` (or
+   `PORTSIDE_TRUST_PROJECT_HOOKS=1`).
+5. Both events run through a wrapper around the real `run_tool`, so GUI,
+   subagents and text tool calls use the same gate.
 
-Acceptance: a `PreToolUse` hook matching `Bash` blocks a command with exit code
-2; a `PostToolUse` hook formats after `Edit`; a fixed prompt's idle
-`prompt_tokens` does not change when no hooks are configured.
+Still next:
+
+- `UserPromptSubmit`, `Stop`, `PreCompact`, `SessionStart` and the remaining
+  lifecycle events.
+- HTTP, MCP tool, prompt and agent hook types.
+- Hook timeouts and `${CLAUDE_PROJECT_DIR}` placeholder expansion.
+- Merge `permissions.allow/deny/ask` from Claude settings into the existing
+  Portside permission model.
+
+Acceptance (verified): a `PreToolUse` hook matching `Bash` blocks a command by
+exit code 2 and by JSON `permissionDecision: deny`; a `PostToolUse` hook adds
+`additionalContext` after `Edit`; a non-matching matcher leaves the tool alone;
+no hook configuration adds zero prompt tokens.
 
 ## Phase 3 - headless JSON
 
