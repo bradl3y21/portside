@@ -103,6 +103,10 @@ fn default_idle_secs() -> u64 {
     60 * 60
 }
 
+fn default_planned() -> bool {
+    true
+}
+
 impl Default for TeamBudget {
     fn default() -> Self {
         Self {
@@ -185,6 +189,10 @@ pub struct TeamRun {
     pub budget: TeamBudget,
     #[serde(default)]
     pub tasks: Vec<TeamTask>,
+    /// False until the planner has produced a task graph. Preset runs start
+    /// planned; a project run starts with one read-only planner task.
+    #[serde(default = "default_planned")]
+    pub planned: bool,
     #[serde(default)]
     pub board: Vec<BoardEntry>,
     #[serde(default)]
@@ -215,8 +223,13 @@ impl TeamRun {
     pub fn new(project: &str, chat: &str, goal: &str, preset: &str, workspace: &str) -> Self {
         let now = store::now();
         let preset = match preset {
-            "app" | "review" => preset,
+            "app" | "review" | "project" => preset,
             _ => "web",
+        };
+        let (tasks, planned) = if preset == "project" {
+            (vec![plan_task(goal)], false)
+        } else {
+            (preset_tasks(goal, preset), true)
         };
         Self {
             id: new_id(preset),
@@ -229,7 +242,8 @@ impl TeamRun {
             created: now,
             updated: now,
             budget: TeamBudget::default(),
-            tasks: preset_tasks(goal, preset),
+            tasks,
+            planned,
             board: Vec::new(),
             gate: String::new(),
             gate_pending: false,
@@ -650,6 +664,46 @@ impl TeamRun {
         Ok(id)
     }
 
+    /// Replace a planner-only run with a concrete task graph. If the plan is
+    /// empty or invalid the caller falls back to the preset. A review task is
+    /// always present, so the run cannot finish without a verdict.
+    pub fn apply_plan(&mut self, tasks: Vec<TeamTask>) -> Result<(), String> {
+        if tasks.is_empty() {
+            return Err("the planner returned no tasks".into());
+        }
+        let mut candidate = self.clone();
+        let mut ids: HashSet<String> = candidate.tasks.iter().map(|task| task.id.clone()).collect();
+        for task in &tasks {
+            if !ids.insert(task.id.clone()) {
+                return Err(format!("planner task id {} is duplicated", task.id));
+            }
+        }
+        for task in tasks {
+            candidate.add_task(task)?;
+        }
+        if !candidate.tasks.iter().any(|task| task.phase == Phase::Review) {
+            let writers: Vec<String> = candidate
+                .tasks
+                .iter()
+                .filter(|task| task.is_writer())
+                .map(|task| task.id.clone())
+                .collect();
+            let goal = candidate.goal.clone();
+            candidate.add_review_task(&writers, &goal)?;
+        }
+        candidate.validate()?;
+        candidate.planned = true;
+        candidate.updated = store::now();
+        *self = candidate;
+        Ok(())
+    }
+
+    /// The safe path when the planner is unavailable or its JSON is invalid.
+    pub fn apply_fallback_plan(&mut self) -> Result<(), String> {
+        let tasks = preset_tasks(&self.goal, "web");
+        self.apply_plan(tasks)
+    }
+
     /// Validate ids, dependencies, cycles and the task ceiling. The planner
     /// output is untrusted; a bad graph must fall back, not run.
     pub fn validate(&self) -> Result<(), String> {
@@ -791,6 +845,255 @@ fn visit<'a>(
     visiting.remove(id);
     visited.insert(id);
     Ok(())
+}
+
+/// The first task of a project run. It is read-only and returns a JSON task
+/// graph; the host validates it before adding work.
+pub fn plan_task(goal: &str) -> TeamTask {
+    TeamTask {
+        id: "plan".into(),
+        title: "plan the project".into(),
+        phase: Phase::Research,
+        agent: "explore".into(),
+        prompt: planner_prompt(goal),
+        depends_on: Vec::new(),
+        files: Vec::new(),
+        acceptance: vec![
+            "Return a JSON object with a tasks array".into(),
+            "Use ids t1..tN and dependency ids from the same plan".into(),
+            "End with a review task that depends on every writer".into(),
+        ],
+        status: TaskStatus::Pending,
+        attempts: 0,
+        owner: "planner".into(),
+        report: String::new(),
+        evidence: Vec::new(),
+        started: 0,
+        finished: 0,
+    }
+}
+
+pub fn planner_prompt(goal: &str) -> String {
+    format!(
+        "You are the planner for a long-horizon Portside team. Inspect the workspace first, then \
+         return ONE compact JSON object and nothing else.\n\nGoal: {goal}\n\nJSON shape:\n\
+         {{\"tasks\":[{{\"id\":\"t1\",\"title\":\"short title\",\"phase\":\"research|implement|review|verify|fix\",\"agent\":\"explore|general|review\",\"depends_on\":[\"t0\"],\"files\":[\"path\"]}}]}}\n\nRules:\n\
+         - Return 4 to 12 tasks. Use unique ids t1..tN; never use \"plan\" as a task id.\n\
+         - depends_on may only name ids in this plan, and must not form a cycle.\n\
+         - Use explore for read-only research, general for writes, review for the final verdict.\n\
+         - Writers must name the files they own and must not overlap another writer.\n\
+         - The final review task must depend on every writer.\n\
+         - Do NOT include prompt, acceptance, owner or prose fields; the host writes them.\n\
+         - Keep titles under 80 characters. If the JSON would get long, use fewer tasks.\n\
+         - Never truncate the JSON; an incomplete object is rejected.\n\
+         - Do not edit files."
+    )
+}
+
+/// Parse the planner report. Prose around the object is tolerated; an invalid
+/// or empty object returns no tasks so the caller can use the preset fallback.
+pub fn parse_plan(report: &str, goal: &str) -> Vec<TeamTask> {
+    let Some(raw) = extract_json_object(report) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(list) = value.get("tasks").and_then(|tasks| tasks.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut ids = HashSet::new();
+    for item in list.iter().take(MAX_TASKS.min(24)) {
+        let Some(id) = item.get("id").and_then(|id| id.as_str()).map(str::trim) else {
+            continue;
+        };
+        if id.is_empty() || id == "plan" || !ids.insert(id.to_string()) {
+            continue;
+        }
+        let title = item
+            .get("title")
+            .and_then(|title| title.as_str())
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .unwrap_or(id);
+        let phase = match item
+            .get("phase")
+            .and_then(|phase| phase.as_str())
+            .unwrap_or("implement")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "research" | "plan" => Phase::Research,
+            "review" => Phase::Review,
+            "verify" | "test" => Phase::Verify,
+            "fix" => Phase::Fix,
+            _ => Phase::Implement,
+        };
+        let agent = match phase {
+            Phase::Research | Phase::Verify => "explore".to_string(),
+            Phase::Review => "review".to_string(),
+            Phase::Implement | Phase::Fix => item
+                .get("agent")
+                .and_then(|agent| agent.as_str())
+                .map(str::trim)
+                .filter(|agent| !agent.is_empty())
+                .unwrap_or("general")
+                .to_string(),
+        };
+        let strings = |key: &str| -> Vec<String> {
+            item.get(key)
+                .and_then(|value| value.as_array())
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|value| value.as_str())
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let depends_on = strings("depends_on");
+        let files = strings("files");
+        let mut acceptance = strings("acceptance");
+        if acceptance.is_empty() {
+            acceptance = default_acceptance(phase);
+        }
+        let owner = item
+            .get("owner")
+            .and_then(|owner| owner.as_str())
+            .map(str::trim)
+            .filter(|owner| !owner.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| default_owner(phase).to_string());
+        let prompt = item
+            .get("prompt")
+            .and_then(|prompt| prompt.as_str())
+            .map(str::trim)
+            .filter(|prompt| !prompt.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| synthesized_prompt(phase, title, goal, &files));
+        out.push(TeamTask {
+            id: id.to_string(),
+            title: title.to_string(),
+            phase,
+            agent,
+            prompt,
+            depends_on,
+            files,
+            acceptance,
+            status: TaskStatus::Pending,
+            attempts: 0,
+            owner,
+            report: String::new(),
+            evidence: Vec::new(),
+            started: 0,
+            finished: 0,
+        });
+    }
+    out
+}
+
+fn default_owner(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Research => "architect",
+        Phase::Implement => "implementer",
+        Phase::Review => "reviewer",
+        Phase::Verify => "verifier",
+        Phase::Fix => "fixer",
+    }
+}
+
+fn default_acceptance(phase: Phase) -> Vec<String> {
+    match phase {
+        Phase::Research => vec![
+            "Return exact file paths and findings".into(),
+            "Do not edit files".into(),
+        ],
+        Phase::Implement => vec![
+            "The change is implemented in the owned files".into(),
+            "The narrowest check was run".into(),
+            "Report files changed and evidence".into(),
+        ],
+        Phase::Review => vec![
+            "Return VERDICT: PASS, VERDICT: FAIL or VERDICT: UNKNOWN".into(),
+            "Cite files and lines for every finding".into(),
+        ],
+        Phase::Verify => vec![
+            "Return exact paths, commands and results".into(),
+            "Do not edit files".into(),
+        ],
+        Phase::Fix => vec![
+            "The reported failure is fixed".into(),
+            "The narrowest check was run".into(),
+        ],
+    }
+}
+
+fn synthesized_prompt(phase: Phase, title: &str, goal: &str, files: &[String]) -> String {
+    let owned = if files.is_empty() {
+        String::new()
+    } else {
+        format!(" Own only these files: {}.", files.join(", "))
+    };
+    match phase {
+        Phase::Research => format!(
+            "Research {title} for this team goal: {goal}. Inspect the workspace and return exact \
+             paths, findings and a plan. Do not edit."
+        ),
+        Phase::Implement => format!(
+            "Implement {title} for this team goal: {goal}.{owned} Run the narrowest check and \
+             report the files changed, commands and evidence."
+        ),
+        Phase::Review => format!(
+            "Review {title} for this team goal: {goal}. Check correctness, acceptance, \
+             accessibility and security risks. Do not edit. Return exactly one report that starts \
+             with VERDICT: PASS, VERDICT: FAIL or VERDICT: UNKNOWN, then findings."
+        ),
+        Phase::Verify => format!(
+            "Verify {title} for this team goal: {goal}. Inspect the result, run the narrowest \
+             check when available, and report exact paths, commands and results. Do not edit."
+        ),
+        Phase::Fix => format!(
+            "Fix {title} for this team goal: {goal}.{owned} Run the narrowest check and report the \
+             files changed and evidence."
+        ),
+    }
+}
+
+/// Return the first balanced JSON object, ignoring braces inside strings.
+fn extract_json_object(text: &str) -> Option<&str> {
+    let start = text.find('{')?;
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escape = false;
+    for (index, byte) in text.bytes().enumerate().skip(start) {
+        let ch = byte as char;
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&text[start..=index]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 pub fn preset_tasks(goal: &str, preset: &str) -> Vec<TeamTask> {
@@ -1191,6 +1494,66 @@ mod tests {
         run.mark_running("frontend");
         run.finish_task("frontend", "page", vec![]);
         assert_eq!(run.next_batch(4), vec!["review"]);
+    }
+
+    #[test]
+    fn project_preset_starts_with_a_planner_task() {
+        let run = sample("build an app", "project");
+        assert!(!run.planned);
+        assert_eq!(run.tasks.len(), 1);
+        assert_eq!(run.tasks[0].id, "plan");
+        assert_eq!(run.tasks[0].phase, Phase::Research);
+        assert_eq!(run.next_batch(4), vec!["plan"]);
+    }
+
+    #[test]
+    fn parse_plan_reads_a_json_plan_with_prose_around_it() {
+        let plan = r#"Here is the plan:
+{"tasks":[
+ {"id":"t1","title":"inspect","phase":"research","agent":"explore","owner":"architect","prompt":"inspect the repo","acceptance":["exact paths"]},
+ {"id":"t2","title":"build","phase":"implement","agent":"general","owner":"builder","prompt":"build the page","depends_on":["t1"],"files":["index.html"]},
+ {"id":"t3","title":"review","phase":"review","agent":"review","owner":"reviewer","prompt":"review it","depends_on":["t2"]}
+]}"#;
+        let tasks = parse_plan(plan, "build an app");
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[1].depends_on, vec!["t1"]);
+        assert_eq!(tasks[1].files, vec!["index.html"]);
+        assert_eq!(tasks[2].phase, Phase::Review);
+        assert!(tasks[2].prompt.contains("review"));
+    }
+
+    #[test]
+    fn planned_read_only_tasks_cannot_write() {
+        let plan = r#"{"tasks":[
+          {"id":"t1","title":"verify","phase":"verify","agent":"general"},
+          {"id":"t2","title":"research","phase":"research","agent":"general"}
+        ]}"#;
+        let tasks = parse_plan(plan, "goal");
+        assert_eq!(tasks[0].agent, "explore");
+        assert_eq!(tasks[1].agent, "explore");
+    }
+
+    #[test]
+    fn apply_plan_adds_a_review_when_the_planner_omits_one() {
+        let plan = r#"{"tasks":[
+          {"id":"t1","title":"build","phase":"implement","agent":"general","prompt":"build","files":["index.html"]}
+        ]}"#;
+        let mut run = sample("build an app", "project");
+        run.apply_plan(parse_plan(plan, "build an app")).unwrap();
+        assert!(run.planned);
+        assert!(run.validate().is_ok());
+        assert!(run.tasks.iter().any(|task| task.phase == Phase::Review));
+        assert!(run.next_batch(4).iter().any(|id| id == "t1"));
+    }
+
+    #[test]
+    fn fallback_plan_replaces_a_missing_planner_result() {
+        let mut run = sample("build an app", "project");
+        run.apply_fallback_plan().unwrap();
+        assert!(run.planned);
+        assert!(run.validate().is_ok());
+        assert!(run.tasks.iter().any(|task| task.id == "research"));
+        assert!(run.tasks.iter().any(|task| task.phase == Phase::Review));
     }
 
     #[test]

@@ -45,6 +45,11 @@ one report. It is not enough for a multi-day project:
 - The runner executes the preset task graph (`web`, `app`, `review`), passes
   dependency reports and the board into each task, serializes writers, runs the
   project gate before review, and keeps the existing subagent guards.
+- The `project` preset starts with a read-only planner. The planner returns a
+  compact JSON graph (ids, titles, phases, dependencies, owned files); the host
+  validates it, synthesizes the prompts and acceptance checks, forces read-only
+  phases to explore/review agents, and falls back to the `web` preset when the
+  JSON is invalid or truncated. The planner gets an 8192-token output budget.
 - A review `VERDICT: FAIL` adds a fix task and a follow-up review. `UNKNOWN`
   adds a read-only verification task and another review. The cycle/task budgets
   bound this loop. A reviewer that returns no text gets an explicit UNKNOWN,
@@ -231,16 +236,18 @@ and renders durable state; it does not depend on a model turn being open.
    pause/resume/stop, save after each transition.
 3. **Done** — `team_start`, `team_status`, `team_pause`, `team_resume`,
    `team_stop`, `team_steer`; run strip, task board and controls in the Team tab.
-4. **Done** — gate before review, supervisor FAIL/UNKNOWN loop, fix and verify
+4. **Done** - gate before review, supervisor FAIL/UNKNOWN loop, fix and verify
    tasks; live PASS and interrupted-resume runs.
-5. **Open** — per-writer worktrees with explicit merge/apply; only after the
+5. **Done** - `project` planner: compact JSON graph, host validation and prompt
+   synthesis, read-only agent enforcement, and preset fallback. Live 8-task run
+   ended in `VERDICT: PASS`.
+6. **Open** - per-writer worktrees with explicit merge/apply; only after the
    shared-workspace path is stable.
 
 ## Next
 
-- **Planner expansion**: turn the architect report or a planner prompt into a
-  validated JSON task graph, so one run can cover a multi-day roadmap rather
-  than one preset cycle. The host keeps the preset fallback.
+- **Planner refinement**: replan after a milestone, grow the graph beyond one
+  planner pass, and check file ownership across tasks.
 - **Parallel read-only batches**: the durable runner currently walks a batch
   sequentially. Parallel research is safe because those agents cannot write.
 - **Per-child model/profile**: a mixed team (Edge0 planner/reviewer, Tiel

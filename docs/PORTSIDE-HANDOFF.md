@@ -14,12 +14,12 @@ tools, not an IDE.
 ## Current release
 
 - Public repo: `https://github.com/bradl3y21/portside`
-- Latest release: **v0.2.0** —
-  `https://github.com/bradl3y21/portside/releases/tag/v0.2.0`
+- Latest release: **v0.3.0** —
+  `https://github.com/bradl3y21/portside/releases/tag/v0.3.0`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `110cb32`; public commit: `00b4bc2`.
-- `cargo test`: **233 passed, 5 ignored, 0 failed**.
-- Binary: **14,078,976 bytes (13.43 MiB)** of a **30 MB** budget.
+- Source commit: `d24c4dd`; public commit: TBD.
+- `cargo test`: **239 passed, 5 ignored, 0 failed**.
+- Binary: **14,100,480 bytes (13.45 MiB)** of a **30 MB** budget.
 
 ## Run
 
@@ -69,14 +69,20 @@ opens the Browser / Files / Network split pane.
 - A review `FAIL` adds a fix task and a follow-up review; `UNKNOWN` adds a
   verification task and another review. Cycles, tasks and attempts are bounded.
   A reviewer that returns no text becomes an explicit `UNKNOWN`, never a pass.
+- A new `project` preset starts with a read-only planner. The planner returns a
+  compact JSON graph (ids, titles, phases, dependencies, owned files); the host
+  validates it, synthesizes prompts/acceptance, forces read-only phases to
+  explore/review agents, and falls back to the `web` preset if the JSON is
+  invalid or truncated. The planner gets an 8192-token output budget.
+- Verified live on Tiel: a project run planned 8 tasks, executed all writers and
+  a verify task, and finished with `VERDICT: PASS`; the earlier one-shot web
+  run passed, a run killed mid-review resumed (`resume_count: 1`) and passed,
+  and a review-preset run turned `FAIL` into `fix-3` and passed the follow-up
+  `review-4` (`cycles: 2`).
 - The Team tab now shows the run strip, current task, task board and gate/review
   line, with pause/resume/stop/steer. The existing member cards, diff and apply
   remain.
-- Verified live on Tiel: a web run finished `VERDICT: PASS`; a second run was
-  killed during review, restarted, auto-resumed (`resume_count: 1`) and finished
-  `PASS`; a review-preset run returned `FAIL`, added `fix-3`, and the follow-up
-  `review-4` passed (`cycles: 2`).
-- `cargo test`: **233 passed, 5 ignored, 0 failed** (2026-12-03).
+- `cargo test`: **239 passed, 5 ignored, 0 failed** (2026-12-03).
 
 ## Previous session: reviewer and subagent loop repair
 
@@ -101,8 +107,8 @@ opens the Browser / Files / Network split pane.
 
 ## Size and tests
 
-- Binary: **14,078,976 bytes (13.43 MiB)** of a **30 MB** budget.
-- `cargo test`: **233 passed, 5 ignored, 0 failed** (2026-12-03).
+- Binary: **14,100,480 bytes (13.45 MiB)** of a **30 MB** budget.
+- `cargo test`: **239 passed, 5 ignored, 0 failed** (2026-12-03).
 
 ## Private publishing
 
@@ -245,8 +251,9 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
 - Teams: `/team <goal>` runs the phase-based tool path; the Team tab starts a
   durable `TeamRun` with a persisted task graph, shared board, gate and review
   supervisor, pause/resume/stop/steer and restart resume. Presets are `web`,
-  `app` and `review`. Team interaction stays in the Team tab. See
-  `docs/TEAMS.md` and `docs/TEAM-ORCHESTRATOR.md`.
+  `app`, `review` and `project` (a planner generates the graph). Team
+  interaction stays in the Team tab. See `docs/TEAMS.md` and
+  `docs/TEAM-ORCHESTRATOR.md`.
 - MCP: stdio and streamable HTTP servers from `mcp.json` (headers/session IDs,
   JSON or SSE responses), `mcp__<server>__<tool>` in both chat and code,
   deny-by-src policy, and the composer `mcp` chip.
@@ -327,9 +334,10 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
    launch and auto-resumes when the Team tab polls and the server is healthy,
    but a Windows reboot or a long sleep needs the app relaunched. There is no
    login-task auto-start yet.
-6. **No planner expansion yet.** The graph is the preset plus supervisor
-   fix/verify tasks. A multi-day feature roadmap needs a validated planner that
-   adds tasks; the host preset remains the fallback.
+6. **The project planner is compact and single-model.** It returns 4-12 tasks;
+   a very large roadmap needs a later replanning cycle. Invalid or truncated
+   JSON falls back to the `web` preset, and the planner uses the same model/port
+   as the workers.
 7. **Read-only batches are sequential in the durable runner.** They are safe to
    parallelize and are the next throughput improvement; writers stay serialized.
 8. **The old client crash is unreproduced.** No dump was found. If it recurs,
@@ -338,9 +346,9 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
 
 ## Next, in order
 
-1. **Planner expansion**: turn a planner prompt (or the architect report) into a
-   validated JSON task graph, with the preset as fallback. This is what lets one
-   run cover a multi-day roadmap instead of one preset cycle.
+1. **Planner refinement**: replan after a milestone, grow the graph beyond one
+   planner pass, and check file ownership across tasks. The `project` preset is
+   live and verified.
 2. **Parallel read-only batches** in the durable runner; writers stay serialized.
 3. **Per-child model/profile**: Edge0 as planner/reviewer and Tiel as workers
    needs a second server port and a runner-side selector.

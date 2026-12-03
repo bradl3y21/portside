@@ -37,6 +37,7 @@ The sidebar shows team chats as a team marker plus the title. Opening a team cha
 | `web` | architect (explore), implementer (general), frontend (general), reviewer (review) |
 | `app` | architect, implementer, backend, tester, reviewer |
 | `review` | architect (explore), reviewer (review) |
+| `project` | planner (explore) -> a validated task graph -> gate -> reviewer |
 
 The host builds the role prompts, so the model only supplies a one-line goal.
 Members share a live team board of earlier reports. Every member appears in the
@@ -59,6 +60,13 @@ The `review` preset is research followed by review. `web` and `app` run research
 implementation and a final review. Empty phases are skipped. After the team
 returns, the lead still inspects the result, runs the gate and asks for its own
 independent review.
+
+The `project` preset starts with one read-only planner task. The planner returns
+a JSON task graph (1-24 tasks, dependencies, files, acceptance checks). The host
+validates it, adds the tasks and ensures a final review exists; if the JSON is
+invalid or the planner fails, the host falls back to the `web` preset graph.
+This is the multi-day path: the graph can describe a roadmap larger than one
+sitting, and the supervisor adds fix/verify tasks from failed reviews.
 
 ## Durable team runs (v1)
 
@@ -137,4 +145,9 @@ the board and steering stay together.
 - That run was then killed during review, the app was restarted, and the run
   recovered the interrupted task (`resume_count: 1`) and finished with
   `VERDICT: PASS` once the server was healthy.
-- `cargo test`: **233 passed, 5 ignored, 0 failed** (2026-12-03).
+- A review-preset run returned `VERDICT: FAIL`, added `fix-3`, and the follow-up
+  `review-4` passed (`cycles: 2`).
+- A `project` run on Tiel planned 8 tasks in one compact JSON graph; the host
+  validated it, ran all writers and a verify task, and finished with
+  `VERDICT: PASS`.
+- `cargo test`: **239 passed, 5 ignored, 0 failed** (2026-12-03).

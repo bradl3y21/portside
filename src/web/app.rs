@@ -4188,6 +4188,11 @@ fn run_subagent(
         .and_then(|v| v.as_str())
         .unwrap_or("explore")
         .trim();
+    let max_tokens = args
+        .get("max_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(4096)
+        .clamp(512, 16_384) as u32;
     let docs_available = docs::DocsIndex::has_packs();
     let shared = args
         .get("shared")
@@ -4370,7 +4375,7 @@ fn run_subagent(
             port,
             &view,
             profile.temperature,
-            Some(4096),
+            Some(max_tokens),
             round_tools,
             turn_no_think,
             turn_think_budget,
@@ -5275,6 +5280,23 @@ fn team_runner(ctx: TeamRunContext, run_id: String, control: TeamControl) {
         let Some(mut run) = team::load(&ctx.project, &run_id) else {
             break;
         };
+        // A project run starts with one planner task. Expand it before the
+        // normal status checks so a planner that blocked still falls back to
+        // the preset instead of ending the whole run.
+        if !run.planned {
+            let plan_state = run.task("plan").map(|task| (task.status, task.report.clone()));
+            if let Some((status, report)) = plan_state {
+                if matches!(
+                    status,
+                    team::TaskStatus::Done
+                        | team::TaskStatus::Blocked
+                        | team::TaskStatus::Failed
+                ) {
+                    team_expand_plan(&mut run, &report);
+                    let _ = team::save(&run);
+                }
+            }
+        }
         if control.state.load(Ordering::Relaxed) == TEAM_PAUSE {
             if run.status == team::RunStatus::Running {
                 run.pause("paused by user");
@@ -5380,6 +5402,12 @@ fn team_runner(ctx: TeamRunContext, run_id: String, control: TeamControl) {
                 out.starts_with("subagent failed") || out.starts_with("team member failed");
             if failed {
                 run.fail_task(&task_id, &out);
+                if task.id == "plan" {
+                    let plan_state = run.task("plan").map(|task| (task.status, task.report.clone()));
+                    if let Some((team::TaskStatus::Blocked, report)) = plan_state {
+                        team_expand_plan(&mut run, &report);
+                    }
+                }
             } else {
                 run.finish_task(
                     &task_id,
@@ -5412,6 +5440,35 @@ fn team_runner(ctx: TeamRunContext, run_id: String, control: TeamControl) {
             map.remove(&run_id);
         }
     }
+}
+
+fn team_expand_plan(run: &mut team::TeamRun, report: &str) -> bool {
+    if run.planned {
+        return true;
+    }
+    let parsed = team::parse_plan(report, &run.goal);
+    let mut applied = false;
+    if !parsed.is_empty() {
+        applied = run.apply_plan(parsed).is_ok();
+    }
+    if !applied {
+        applied = run.apply_fallback_plan().is_ok();
+    }
+    if !applied {
+        run.block("the planner failed and the preset fallback could not be applied");
+        return false;
+    }
+    if let Some(plan) = run.task_mut("plan") {
+        if plan.status != team::TaskStatus::Done {
+            plan.status = team::TaskStatus::Done;
+            plan.finished = store::now();
+            plan.evidence
+                .push("planner unavailable; preset fallback used".into());
+        }
+    }
+    run.status = team::RunStatus::Running;
+    run.last_error.clear();
+    true
 }
 
 fn team_gate_step(ctx: &TeamRunContext, run: &mut team::TeamRun) -> bool {
@@ -5600,7 +5657,8 @@ fn team_task_args(run: &team::TeamRun, task: &team::TeamTask) -> Value {
         "description": format!("team: {}", task.owner),
         "prompt": prompt,
         "shared": task.is_writer(),
-        "background": false
+        "background": false,
+        "max_tokens": if task.id == "plan" { 8192 } else { 4096 }
     })
 }
 
@@ -16709,6 +16767,30 @@ mod context_tests {
         );
         assert_eq!(run.status, team::RunStatus::Running);
         assert!(run.next_batch(4).iter().any(|id| id.starts_with("fix")));
+        assert!(run.validate().is_ok());
+    }
+
+    #[test]
+    fn a_project_plan_expands_or_falls_back() {
+        let plan = r#"{"tasks":[
+          {"id":"t1","title":"build","phase":"implement","agent":"general","prompt":"build","files":["index.html"]},
+          {"id":"t2","title":"review","phase":"review","agent":"review","prompt":"review","depends_on":["t1"]}
+        ]}"#;
+        let mut run = team::TeamRun::new("p-team", "c-team", "goal", "project", "C:\\work");
+        run.mark_running("plan");
+        run.finish_task("plan", plan, vec![]);
+        assert!(team_expand_plan(&mut run, plan));
+        assert!(run.planned);
+        assert!(run.tasks.iter().any(|task| task.id == "t1"));
+        assert!(run.validate().is_ok());
+
+        let mut run = team::TeamRun::new("p-team", "c-team", "goal", "project", "C:\\work");
+        run.mark_running("plan");
+        run.finish_task("plan", "not json at all", vec![]);
+        assert!(team_expand_plan(&mut run, "not json at all"));
+        assert!(run.planned);
+        assert!(run.tasks.iter().any(|task| task.id == "research"));
+        assert!(run.tasks.iter().any(|task| task.phase == team::Phase::Review));
         assert!(run.validate().is_ok());
     }
 
