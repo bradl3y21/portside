@@ -74,7 +74,7 @@ fn usage() {
          \x20                              [--port N] [--system TEXT] [--temperature F] [--web|--no-web]\n\
          \n\
          GUI\n\
-         \x20 llm-client web [--page N] [--autostart] [--ask TEXT]   WebView2 shell\n\
+         \x20 llm-client web [--page N] [--autostart] [--ask TEXT] [--chat ID]   WebView2 shell\n\
          \n\
          Default models dir: %LLM_MODELS_DIR% or %USERPROFILE%\\models\n\
          Server exe: %LLM_SERVER_EXE% or a known build path\n"
@@ -89,6 +89,7 @@ struct Opts {
     show_reasoning: bool,
     autostart: bool,
     ask: Option<String>,
+    chat: Option<String>,
     page: i32,
     pos: Vec<String>,
     rev: String,
@@ -136,6 +137,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         show_reasoning: true,
         autostart: false,
         ask: None,
+        chat: None,
         page: 0,
         pos: Vec::new(),
         rev: "main".into(),
@@ -314,6 +316,10 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             }
             "--ask" => {
                 o.ask = Some(val(1)?);
+                i += 2;
+            }
+            "--chat" => {
+                o.chat = Some(val(1)?);
                 i += 2;
             }
             "--no-reasoning" => {
@@ -863,6 +869,7 @@ fn main() -> ExitCode {
             opts.pos.first().map(PathBuf::from),
             opts.autostart,
             opts.ask.clone(),
+            opts.chat.clone(),
             opts.page,
             opts.pack.clone(),
             opts.hot_file.clone(),

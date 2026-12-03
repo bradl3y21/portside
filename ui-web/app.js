@@ -2026,13 +2026,30 @@
     }
 
     for (const c of state.chats) {
+      const row = document.createElement("div");
+      row.className = "chat-row";
+
       const b = document.createElement("button");
       b.className = "ghost";
       if (c.id === state.chatId) b.classList.add("is-active");
       b.textContent = c.title;
       b.title = c.title;
       b.addEventListener("click", () => openChat(c.id));
-      box.append(b);
+
+      const pop = document.createElement("button");
+      pop.className = "ghost chat-window";
+      pop.textContent = "↗";
+      pop.title = "Open this chat in a separate window";
+      pop.setAttribute("aria-label", `Open ${c.title} in a separate window`);
+      pop.addEventListener("click", (event) => {
+        event.stopPropagation();
+        ipc("open_chat_window", { id: c.id })
+          .then((d) => setStatus(d.status, d.detail || ""))
+          .catch(showError);
+      });
+
+      row.append(b, pop);
+      box.append(row);
     }
   }
 

@@ -12952,6 +12952,33 @@ impl App {
                 })
             }
 
+            "open_chat_window" => {
+                let id = args
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .ok_or("open_chat_window needs an id")?;
+                let chat = store::load(&self.project, id)?;
+                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                let mut cmd = Command::new(exe);
+                cmd.arg("web").arg("--chat").arg(&chat.id);
+                cmd.env("PORTSIDE_PROJECT", &self.settings.workspace);
+                cmd.env("PORTSIDE_PORT", self.port.to_string());
+                cmd.env("PORTSIDE_EDGE0", if self.is_edge0 { "1" } else { "0" });
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
+                let child = cmd
+                    .spawn()
+                    .map_err(|e| format!("open chat window: {e}"))?;
+                Ok(self.note_reply(
+                    format!("opened chat window for {}", chat.title),
+                    "chat window",
+                    format!("pid {}", child.id()),
+                ))
+            }
+
             "open_chat" => {
                 let id = args
                     .get("id")

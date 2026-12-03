@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="dark">
+  <title>Portside Chat</title>
+  <link rel="stylesheet" href="chat.css">
+</head>
+<body>
+  <header class="bar">
+    <div class="brand" aria-hidden="true">▚</div>
+    <div class="heading">
+      <div class="title" id="chat-title">Portside Chat</div>
+      <div class="sub"><span id="project"></span><span id="model"></span><span id="meter"></span></div>
+    </div>
+    <div class="state" id="status" role="status" aria-live="polite">offline</div>
+    <button class="ghost" id="new-chat" title="Start a new chat in this window">+ New</button>
+  </header>
+
+  <main id="transcript" aria-live="polite"></main>
+
+  <div class="activity" id="activity" hidden></div>
+
+  <section class="approval" id="approval" hidden>
+    <div class="approval-card">
+      <div class="approval-title" id="approval-title">Approval</div>
+      <pre class="approval-body" id="approval-body"></pre>
+      <div class="approval-actions">
+        <button class="ghost" id="approval-deny">Deny</button>
+        <button class="ghost" id="approval-session">Allow for session</button>
+        <button class="primary" id="approval-allow">Allow once</button>
+      </div>
+    </div>
+  </section>
+
+  <footer class="composer">
+    <textarea id="draft" rows="1" placeholder="Message Portside…" spellcheck="false"></textarea>
+    <div class="composer-actions">
+      <button class="ghost" id="stop" hidden>Stop</button>
+      <button class="primary" id="send">Send</button>
+    </div>
+    <div class="hint" id="hint">Enter sends · Shift+Enter newline</div>
+  </footer>
+
+  <script src="chat-window.js"></script>
+</body>
+</html>

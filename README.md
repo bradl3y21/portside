@@ -177,6 +177,11 @@ and a streaming chat pane. Four tabs: **Chat**, **Voice**, **Models** and
   The browser is an embedded WebView2 with multiple tabs, agent `browser_*`
   tools, element comments and a user handoff. Files searches the workspace and
   previews a file. `Ctrl+K` opens the panel command palette.
+- **Chat windows** (the ↗ button on a chat row) open a chat-only window with
+  its own process: transcript, composer, tool cards, approvals and stop. It
+  connects to the already-running local server and shares the project and chat
+  files, without copying the full app shell. Open one per chat to work on
+  several conversations at once. Details: `docs/CHAT-WINDOWS.md`.
 - **Shortcuts:** `Ctrl+K` palette, `Ctrl+N` new chat, `Ctrl+L` focus composer,
   `Ctrl+1..4` Chat/Voice/Models/Settings, `Ctrl+Alt+B/F/N/A/M/P` side panels,
   `Esc` closes the palette, toast or side panel.

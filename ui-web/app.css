@@ -653,6 +653,28 @@ body.is-resizing {
   scrollbar-width: none;
 }
 
+.chat-row {
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+}
+
+.chat-row > .ghost:first-child {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chat-window {
+  flex: 0 0 30px;
+  padding: 0;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.chat-window:hover { color: var(--accent); }
+
 .chats::-webkit-scrollbar { width: 0; height: 0; }
 
 .model-name {

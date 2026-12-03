@@ -344,6 +344,7 @@ pub fn run(
     _model_flag: Option<PathBuf>,
     autostart: bool,
     ask: Option<String>,
+    chat: Option<String>,
     page: i32,
     _pack_flag: Option<PathBuf>,
     _hot_flag: Option<PathBuf>,
@@ -352,12 +353,21 @@ pub fn run(
     install_panic_log();
     app_log("web start");
 
-    let (win_w, win_h) = initial_size();
-    let page = match page {
-        1 => "models",
-        2 => "settings",
-        3 => "voice",
-        _ => "chat",
+    let chat_only = chat.is_some();
+    let (win_w, win_h) = if chat_only {
+        (760.0, 860.0)
+    } else {
+        initial_size()
+    };
+    let page = if chat_only {
+        "chat.html"
+    } else {
+        match page {
+            1 => "models",
+            2 => "settings",
+            3 => "voice",
+            _ => "chat",
+        }
     };
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
@@ -396,7 +406,30 @@ pub fn run(
             }
         }
     }
+    if let Ok(port) = std::env::var("PORTSIDE_PORT") {
+        if let Ok(port) = port.trim().parse::<u16>() {
+            app.port = port;
+        }
+    }
+    if std::env::var("PORTSIDE_EDGE0").ok().as_deref() == Some("1") {
+        app.is_edge0 = true;
+    }
     app.set_health_channel(health_tx);
+    let chat_title = if let Some(id) = chat.as_deref() {        match app.handle("open_chat", &serde_json::json!({ "id": id }), &proxy) {
+            Ok(_) => app
+                .chats
+                .iter()
+                .find(|chat| chat.id == id)
+                .map(|chat| chat.title.clone())
+                .unwrap_or_else(|| "chat".into()),
+            Err(err) => {
+                app.status = format!("open chat failed: {err}");
+                "Portside chat".into()
+            }
+        }
+    } else {
+        String::new()
+    };
 
     // Test hook for the tool loop: lets a review run exercise the web path
     // without a mouse click on the toggle.
@@ -421,11 +454,22 @@ pub fn run(
     )
     .ok();
     let window = WindowBuilder::new()
-        .with_title("Portside")
+        .with_title(if chat_only {
+            if chat_title.is_empty() {
+                "Portside Chat".to_string()
+            } else {
+                format!("Portside - {chat_title}")
+            }
+        } else {
+            "Portside".to_string()
+        })
         .with_theme(Some(Theme::Dark))
         .with_window_icon(icon)
         .with_inner_size(LogicalSize::new(win_w, win_h))
-        .with_min_inner_size(LogicalSize::new(860.0, 560.0))
+        .with_min_inner_size(LogicalSize::new(
+            if chat_only { 520.0 } else { 860.0 },
+            if chat_only { 480.0 } else { 560.0 },
+        ))
         .build(&event_loop)?;
 
     let ipc_proxy = proxy.clone();
@@ -467,7 +511,11 @@ pub fn run(
             }
             true
         })
-        .with_url(format!("portside://localhost/#{page}"))
+        .with_url(if chat_only {
+            "portside://localhost/chat.html".to_string()
+        } else {
+            format!("portside://localhost/#{page}")
+        })
         .build(&window)?;
 
     // `--ask` types into the real composer and clicks Send, so it exercises the
