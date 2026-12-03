@@ -4905,8 +4905,8 @@ fn team_run_json(run: &team::TeamRun) -> Value {
                 "owner": task.owner,
                 "status": team::task_status_name(task.status),
                 "attempts": task.attempts,
-                "budget_secs": task.budget().0,
-                "budget_tokens": task.budget().1,
+                "budget_secs": team_task_budget(run, task).0,
+                "budget_tokens": team_task_budget(run, task).1,
                 "depends_on": task.depends_on,
                 "files": task.files,
                 "acceptance": task.acceptance,
@@ -4932,6 +4932,19 @@ fn team_run_json(run: &team::TeamRun) -> Value {
             })
         })
         .collect();
+    let final_summary = if !run.final_summary.is_empty() {
+        run.final_summary.clone()
+    } else if matches!(
+        run.status,
+        team::RunStatus::Done
+            | team::RunStatus::Blocked
+            | team::RunStatus::Failed
+            | team::RunStatus::Stopped
+    ) {
+        run.completion_summary("")
+    } else {
+        String::new()
+    };
     json!({
         "id": run.id,
         "chat": run.chat,
@@ -4939,6 +4952,7 @@ fn team_run_json(run: &team::TeamRun) -> Value {
         "preset": run.preset,
         "status": team::run_status_name(run.status),
         "summary": run.summary(),
+        "final_summary": final_summary,
         "created": run.created,
         "updated": run.updated,
         "gate": truncate_for_model(&run.gate, 6000),
@@ -4947,6 +4961,7 @@ fn team_run_json(run: &team::TeamRun) -> Value {
         "isolate_writers": run.isolate_writers,
         "plan_with_edge0": run.plan_with_edge0,
         "edge_planned": run.edge_planned,
+        "long_run": run.long_run,
         "review": truncate_for_model(&run.review, 8000),
         "steering": run.steering,
         "last_error": run.last_error,
@@ -5819,6 +5834,12 @@ fn team_runner(mut ctx: TeamRunContext, run_id: String, control: TeamControl) {
                         let _ = team::save(&run);
                         continue;
                     }
+                    let changed = ctx
+                        .workspace
+                        .as_ref()
+                        .map(|ws| git_summary(ws.root()))
+                        .unwrap_or_default();
+                    run.final_summary = run.completion_summary(&changed);
                     run.complete(&run.review.clone());
                     let _ = team::save(&run);
                     notify_team(&ctx, &run_id, "done", "team finished with a passing review");
@@ -6181,6 +6202,20 @@ fn team_endpoint(
     (main_port, main_profile)
 }
 
+fn team_task_budget(run: &team::TeamRun, task: &team::TeamTask) -> (u64, u32) {
+    let (mut secs, mut tokens) = task.budget();
+    if task.id == "plan" && run.plan_with_edge0 {
+        // Edge0's thinking pass is slow; give the one Edge0 planner a longer
+        // window than a normal research task.
+        secs = if run.long_run { 3600 } else { 1800 };
+        tokens = if run.long_run { 48_000 } else { 24_000 };
+    } else if run.long_run {
+        secs = secs.saturating_mul(4);
+        tokens = tokens.saturating_mul(4);
+    }
+    (secs, tokens)
+}
+
 fn team_task_args(run: &team::TeamRun, task: &team::TeamTask) -> Value {
     let mut prompt = format!(
         "Team goal: {}\n\nYour task: {} ({})\nOwner: {}\n\n",
@@ -6216,13 +6251,7 @@ fn team_task_args(run: &team::TeamRun, task: &team::TeamTask) -> Value {
         prompt.push_str("\n\n");
     }
     prompt.push_str(&task.prompt);
-    let (mut budget_secs, mut budget_tokens) = task.budget();
-    if task.id == "plan" && run.plan_with_edge0 {
-        // Edge0's thinking pass is slow; give the one Edge0 planner a longer
-        // window than a normal research task.
-        budget_secs = 1800;
-        budget_tokens = 24_000;
-    }
+    let (budget_secs, budget_tokens) = team_task_budget(run, task);
     json!({
         "agent": task.agent,
         "description": format!("team: {}", task.owner),
@@ -15327,6 +15356,10 @@ impl App {
                     .get("edge_plan")
                     .and_then(|x| x.as_bool())
                     .unwrap_or(false);
+                let long_run = args
+                    .get("long_run")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
                 if let Some(active) = team::active(&self.project)
                     .into_iter()
                     .max_by_key(|run| run.updated)
@@ -15381,6 +15414,15 @@ impl App {
                         "isolated worktrees need a clean git tree; using shared writers".into();
                 }
                 run.start();
+                run.long_run = long_run;
+                if long_run {
+                    run.budget.max_idle_secs = 6 * 60 * 60;
+                    run.budget.max_replans = run.budget.max_replans.max(5);
+                    run.budget.max_wall_secs = run
+                        .budget
+                        .max_wall_secs
+                        .max(14 * 24 * 60 * 60);
+                }
                 let ctx = self.team_context(proxy.clone())?;
                 run.plan_with_edge0 = edge_plan && preset == "project" && ctx.can_handoff;
                 if edge_plan && !run.plan_with_edge0 {
@@ -15409,12 +15451,32 @@ impl App {
                     .filter(|value| !value.is_empty());
                 let run = match id {
                     Some(id) => team::load(&self.project, id),
-                    None => team::for_chat(&self.project, &self.chat_id).or_else(|| {
-                        team::active(&self.project).into_iter().max_by_key(|run| run.updated)
-                    }),
+                    None => team::for_chat(&self.project, &self.chat_id)
+                        .or_else(|| {
+                            team::active(&self.project)
+                                .into_iter()
+                                .max_by_key(|run| run.updated)
+                        })
+                        .or_else(|| {
+                            team::list(&self.project)
+                                .into_iter()
+                                .max_by_key(|run| run.updated)
+                        }),
                 };
                 let mut run = run;
                 if let Some(current) = run.as_mut() {
+                    if matches!(
+                        current.status,
+                        team::RunStatus::Done
+                            | team::RunStatus::Blocked
+                            | team::RunStatus::Failed
+                            | team::RunStatus::Stopped
+                    ) && current.final_summary.is_empty()
+                    {
+                        let changed = git_summary(Path::new(&current.workspace));
+                        current.final_summary = current.completion_summary(&changed);
+                        let _ = team::save(current);
+                    }
                     let live = team_controls().lock().unwrap().contains_key(&current.id);
                     if !live
                         && matches!(
@@ -17544,6 +17606,33 @@ mod context_tests {
         let second = empty_answer_nudge(false, true, 2);
         assert!(second.contains("Do not call"));
         assert!(empty_answer_nudge(true, false, 1).starts_with("Do not call"));
+    }
+
+    #[test]
+    fn a_finished_run_exposes_a_completion_summary() {
+        let mut run = team::TeamRun::new("p-team", "c-team", "goal", "web", "C:\\work");
+        run.status = team::RunStatus::Done;
+        run.gate = "GATE PASS (exit 0, 10 ms)".into();
+        run.review = "VERDICT: PASS".into();
+        let value = team_run_json(&run);
+        let summary = value.get("final_summary").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(summary.starts_with("TEAM DONE"), "{summary}");
+        assert!(summary.contains("GATE PASS"), "{summary}");
+    }
+
+    #[test]
+    fn long_run_multiplies_task_budgets() {
+        let mut run = team::TeamRun::new("p-team", "c-team", "goal", "web", "C:\\work");
+        let writer = run.tasks.iter().find(|task| task.id == "implement").unwrap();
+        assert_eq!(team_task_budget(&run, writer), (1200, 30_000));
+        run.long_run = true;
+        assert_eq!(team_task_budget(&run, writer), (4800, 120_000));
+
+        let mut project = team::TeamRun::new("p-team", "c-team", "goal", "project", "C:\\work");
+        project.plan_with_edge0 = true;
+        project.long_run = true;
+        let plan = &project.tasks[0];
+        assert_eq!(team_task_budget(&project, plan), (3600, 48_000));
     }
 
     #[test]

@@ -876,6 +876,17 @@ pub fn run(
                         }),
                     ),
                 );
+                eval(
+                    &webview,
+                    event_js(
+                        "model",
+                        &serde_json::json!({
+                            "name": app.model_name,
+                            "port": app.port,
+                            "edge0": app.is_edge0,
+                        }),
+                    ),
+                );
             }
 
             Event::UserEvent(UserEvent::Files(paths)) => {

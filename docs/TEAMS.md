@@ -211,6 +211,10 @@ the board and steering stay together.
   `VERDICT: PASS`.
 - A team-built context engine under `tools/context_engine` passed its gate and
   review: 16/16 Python tests, `GATE PASS`, `VERDICT: PASS`.
+- A second long-run project team built the v2 context engine: 23/23 Python
+  tests, 10/10 tasks, 1 replan, `GATE PASS`, `VERDICT: PASS`. The Team tab now
+  shows a durable completion summary with goal, tasks, gate/review, changed
+  files and task reports; the last finished run survives a restart.
 - A writer that stayed in its own Node test harness was stopped by the
   owned-file stall guard: it nudged the writer, got a partial report, and the
   run completed.
@@ -222,5 +226,6 @@ the board and steering stay together.
   harness, which is recorded as a remaining task-level guard risk.
 - Parallel-batch policy, Edge0 planner/reviewer routing, milestone replanning
   and worktree apply/commit each have deterministic tests.
-- `cargo test`: **248 passed, 5 ignored, 0 failed**; context engine: **12
-  Python tests passed** (2026-12-03).
+- `cargo test`: **251 passed, 5 ignored, 0 failed**; shipped context engine:
+  **16 Python tests passed**; v2 run project: **23/23** (awaiting audit/port)
+  (2026-12-03).

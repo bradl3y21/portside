@@ -15,13 +15,13 @@ tools, not an IDE.
 ## Current release
 
 - Public repo: `https://github.com/bradl3y21/portside`
-- Latest release: **v0.5.1** —
-  `https://github.com/bradl3y21/portside/releases/tag/v0.5.1`
+- Latest release: **v0.5.2** —
+  `https://github.com/bradl3y21/portside/releases/tag/v0.5.2`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `25972e8`; public commit: `75a1fc2`.
-- `cargo test`: **248 passed, 5 ignored, 0 failed**.
-- Context engine: **16 Python tests passed**.
-- Binary: **14,200,320 bytes (13.54 MiB)** of a **30 MB** budget.
+- Source commit: `6e6a1d6`; public commit: TBD.
+- `cargo test`: **251 passed, 5 ignored, 0 failed**.
+- Context engine: **16 Python tests passed** (v2 project: 23/23, not yet merged).
+- Binary: **14,212,608 bytes (13.55 MiB)** of a **30 MB** budget.
 
 ## Run
 
@@ -85,8 +85,23 @@ opens the Browser / Files / Network split pane.
   against path traversal, a long first line is marked truncated, board entries
   are newest-first within a priority, and the rendered board budget counts its
   separators.
-- `cargo test`: **248 passed, 5 ignored, 0 failed**; context engine: **16 Python
-  tests passed** (2026-12-03).
+- Long-run budgets: the `long run` checkbox multiplies task time/tokens by 4,
+  extends idle to 6 hours and the team wall clock to 14 days, and gives the
+  Edge0 planner 60 minutes.
+- The Team tab now shows a durable completion summary: goal, tasks done, replans,
+  gate, review, changed files, duration and each task's first report line. A
+  done/blocked toast fires, and the last finished run is returned after a
+  restart even if no run is active.
+- The Edge0 handoff now updates the sidebar model label and port, so Tiel's name
+  no longer sits next to Edge0's `:8000`.
+- A second `project` run built the v2 context engine: **23/23 Python tests**,
+  10/10 tasks, 1 replan, `GATE PASS`, `VERDICT: PASS`, 172 insertions in
+  `context_engine.py`. It adds blob-backed storage, GC, thread-safe appends,
+  query/tag relevance and explicit task-file board relevance. It is still in the
+  run project; the shipped `tools/context_engine` remains the 16-test v1 until
+  the v2 output is audited and ported.
+- `cargo test`: **251 passed, 5 ignored, 0 failed**; shipped context engine: **16
+  Python tests passed** (2026-12-03).
 
 ## Previous session: parallel readers, Edge0 routing, replanning and worktrees
 
@@ -161,9 +176,10 @@ opens the Browser / Files / Network split pane.
 
 ## Size and tests
 
-- Binary: **14,200,320 bytes (13.54 MiB)** of a **30 MB** budget.
-- `cargo test`: **248 passed, 5 ignored, 0 failed** (2026-12-03).
-- Context engine: **16 Python tests passed** (2026-12-03).
+- Binary: **14,212,608 bytes (13.55 MiB)** of a **30 MB** budget.
+- `cargo test`: **251 passed, 5 ignored, 0 failed** (2026-12-03).
+- Context engine: **16 Python tests passed**; the v2 run project passed **23/23**
+  and is awaiting audit/port.
 
 ## Private publishing
 

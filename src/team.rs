@@ -233,6 +233,10 @@ pub struct TeamRun {
     pub plan_with_edge0: bool,
     #[serde(default)]
     pub edge_planned: bool,
+    /// Long-run budgets: task time/token limits are multiplied and idle time is
+    /// extended, for multi-hour team work.
+    #[serde(default)]
+    pub long_run: bool,
     /// Writers run in isolated git worktrees and their patches are applied to
     /// the main tree one at a time. Default false keeps the shared-workspace
     /// path, which needs no clean tree and no commits.
@@ -248,6 +252,9 @@ pub struct TeamRun {
     pub gate_passed: bool,
     #[serde(default)]
     pub review: String,
+    /// Host-generated summary shown when the run finishes or blocks.
+    #[serde(default)]
+    pub final_summary: String,
     #[serde(default)]
     pub steering: Vec<String>,
     #[serde(default)]
@@ -295,12 +302,14 @@ impl TeamRun {
             planned,
             plan_with_edge0: false,
             edge_planned: false,
+            long_run: false,
             isolate_writers: false,
             board: Vec::new(),
             gate: String::new(),
             gate_pending: false,
             gate_passed: false,
             review: String::new(),
+            final_summary: String::new(),
             steering: Vec::new(),
             last_error: String::new(),
             resume_count: 0,
@@ -515,6 +524,71 @@ impl TeamRun {
         self.review = review.trim().to_string();
         self.updated = store::now();
         self.last_progress = self.updated;
+    }
+
+    /// A deterministic completion report for the Team tab. It is not a model
+    /// answer: it lists the goal, task outcomes, gate/review lines, changed
+    /// files and each task's first report line.
+    pub fn completion_summary(&self, changed: &str) -> String {
+        let total = self.tasks.len();
+        let done = self
+            .tasks
+            .iter()
+            .filter(|task| matches!(task.status, TaskStatus::Done | TaskStatus::Skipped))
+            .count();
+        let mut out = format!(
+            "TEAM {}\nGoal: {}\nTasks: {done}/{total} done · replans {} · cycles {}\nWorkspace: {}\nDuration: {}s\n",
+            run_status_name(self.status).to_uppercase(),
+            if self.goal.trim().is_empty() {
+                "(none)"
+            } else {
+                self.goal.trim()
+            },
+            self.replans,
+            self.cycles,
+            self.workspace,
+            self.updated.saturating_sub(self.created)
+        );
+        if !self.gate.trim().is_empty() {
+            let line = self
+                .gate
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("");
+            out.push_str(&format!("Gate: {}\n", line.trim()));
+        }
+        if !self.review.trim().is_empty() {
+            let line = self
+                .review
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("");
+            out.push_str(&format!("Review: {}\n", line.trim()));
+        }
+        if !self.last_error.trim().is_empty() {
+            out.push_str(&format!("Reason: {}\n", self.last_error.trim()));
+        }
+        if !changed.trim().is_empty() {
+            out.push_str("\nChanged files:\n");
+            out.push_str(&head_chars(changed.trim(), 3000));
+            out.push('\n');
+        }
+        out.push_str("\nTask reports:\n");
+        for task in &self.tasks {
+            let line = task
+                .report
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("(no report)");
+            out.push_str(&format!(
+                "- {} [{}] {}: {}\n",
+                task.id,
+                task_status_name(task.status),
+                task.title,
+                head_chars(line.trim(), 220)
+            ));
+        }
+        out
     }
 
     pub fn push_steering(&mut self, text: &str) -> bool {
@@ -1706,6 +1780,29 @@ mod tests {
         assert!(run.validate().is_ok());
         assert!(run.tasks.iter().any(|task| task.phase == Phase::Review));
         assert!(run.next_batch(4).iter().any(|id| id == "t1"));
+    }
+
+    #[test]
+    fn completion_summary_lists_tasks_gate_review_and_changes() {
+        let mut run = sample("build an app", "web");
+        run.start();
+        for id in ["research", "implement", "frontend", "review"] {
+            run.mark_running(id);
+            run.finish_task(id, "done work", vec!["evidence".into()]);
+        }
+        run.gate = "GATE PASS (exit 0, 10 ms)\ncommand: test".into();
+        run.review = "VERDICT: PASS\nlooks good".into();
+        run.status = RunStatus::Done;
+        let summary = run.completion_summary("app.js | 2 ++\nstyles.css | 3 ++");
+        assert!(summary.starts_with("TEAM DONE"), "{summary}");
+        assert!(summary.contains("Goal: build an app"));
+        assert!(summary.contains("Tasks: 4/4 done"));
+        assert!(summary.contains("Gate: GATE PASS"));
+        assert!(summary.contains("Review: VERDICT: PASS"));
+        assert!(summary.contains("Changed files:"));
+        assert!(summary.contains("app.js"));
+        assert!(summary.contains("Task reports:"));
+        assert!(summary.contains("- implement"));
     }
 
     #[test]

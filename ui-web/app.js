@@ -700,6 +700,9 @@
   const teamRunProgress = $("#team-run-progress");
   const teamRunTask = $("#team-run-task");
   const teamRunGate = $("#team-run-gate");
+  const teamSummary = $("#team-summary");
+  const teamSummaryBody = $("#team-summary-body");
+  const teamSummaryStatus = $("#team-summary-status");
   const teamPause = $("#team-pause");
   const teamResume = $("#team-resume");
   const teamTasks = $("#team-tasks");
@@ -914,15 +917,21 @@
     if (teamTasks) teamTasks.hidden = !run || !(run.tasks || []).length;
     if (teamTaskList) teamTaskList.replaceChildren();
     if (!run) {
+      if (teamSummary) teamSummary.hidden = true;
       if (teamRunStatus) teamRunStatus.textContent = "no run";
       if (teamTaskCount) teamTaskCount.textContent = "";
       return;
     }
+    const finished = ["done", "blocked", "failed", "stopped"].includes(run.status);
+    const finalSummary = run.final_summary || "";
+    if (teamSummary) teamSummary.hidden = !finished || !finalSummary;
+    if (teamSummaryStatus) teamSummaryStatus.textContent = finished ? run.status : "";
+    if (teamSummaryBody) teamSummaryBody.textContent = finalSummary;
     if (teamRunStatus) teamRunStatus.textContent = run.status || "unknown";
     if (teamRunProgress) {
       teamRunProgress.textContent = `${run.summary || ""}${
         run.isolate_writers ? " · isolated worktrees" : ""
-      }${run.plan_with_edge0 ? " · Edge0 plan" : ""}`;
+      }${run.plan_with_edge0 ? " · Edge0 plan" : ""}${run.long_run ? " · long run" : ""}`;
     }
     const tasks = run.tasks || [];
     const current =
@@ -1008,8 +1017,9 @@
     const preset = teamPreset ? teamPreset.value : "web";
     const isolate = !!$("#team-isolate")?.checked;
     const edgePlan = !!$("#team-edge")?.checked;
+    const longRun = !!$("#team-long")?.checked;
     if (teamGoal) teamGoal.value = "";
-    ipc("team_start", { goal, preset, isolate, edge_plan: edgePlan })
+    ipc("team_start", { goal, preset, isolate, edge_plan: edgePlan, long_run: longRun })
       .then((d) => {
         state.teamRun = d.run || null;
         state.teamChat = true;
@@ -2642,6 +2652,11 @@
     if (!s) return;
     state.ready = !!s.ready;
     state.vision = s.vision !== false;
+    if (s.model && s.model !== state.modelName) {
+      state.modelName = s.model;
+      const name = $("#model-name");
+      if (name) name.textContent = s.model;
+    }
     if (typeof s.compacting === "boolean") {
       if (s.compacting) setCompaction(true, s.detail || "");
       else if (state.compacting) setCompaction(false);
@@ -4368,8 +4383,12 @@
     team(d) {
       if (!d || !d.run_id) return;
       refreshTeamRun();
-      if (d.status === "done" || d.status === "blocked" || d.status === "failed") {
+      if (d.status === "done") {
+        setStatus("team done", d.detail || "");
+        showToast("team done", "ok", 6000);
+      } else if (d.status === "blocked" || d.status === "failed") {
         setStatus(`team ${d.status}`, d.detail || "");
+        showToast(`team ${d.status}`, "error", 8000);
       }
     },
 
@@ -4423,6 +4442,17 @@
     },
 
     server: onServer,
+
+    model(d) {
+      if (!d) return;
+      if (d.name) setModelName(d.name);
+      if (d.port) {
+        setStatus(
+          `using :${d.port}`,
+          d.edge0 ? "Edge0 is planning the team" : "Tiel is working the team"
+        );
+      }
+    },
     voice: onVoice,
     approval: onApproval,
     approval_closed: onApprovalClosed,
