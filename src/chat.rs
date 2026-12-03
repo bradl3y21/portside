@@ -1650,6 +1650,11 @@ where
     .map(|t| t.stats)
 }
 
+fn tool_call_json_error(text: &str) -> bool {
+    text.contains("Failed to parse tool call arguments as JSON")
+        || (text.contains("parse error") && text.contains("control character"))
+}
+
 /// Stream one assistant turn, optionally advertising tools. Text is delivered to
 /// `on_delta` as it arrives; tool calls are accumulated and returned.
 ///
@@ -1689,26 +1694,44 @@ where
         ))
         .build();
 
-    let payload = body(
-        messages,
-        temperature,
-        max_tokens,
-        tools,
-        no_think,
-        think_budget,
-    );
+    let mut req_messages = messages.to_vec();
+    let mut retried_tool_json = false;
     let t0 = Instant::now();
-    let resp = match agent
-        .post(&url)
-        .set("Content-Type", "application/json")
-        .send_string(&payload)
-    {
-        Ok(r) => r,
-        Err(ureq::Error::Status(code, r)) => {
-            let text = r.into_string().unwrap_or_default();
-            return Err(format!("HTTP {code}: {}", text.chars().take(300).collect::<String>()));
+    let resp = loop {
+        let payload = body(
+            &req_messages,
+            temperature,
+            max_tokens,
+            tools,
+            no_think,
+            think_budget,
+        );
+        match agent
+            .post(&url)
+            .set("Content-Type", "application/json")
+            .send_string(&payload)
+        {
+            Ok(r) => break r,
+            Err(ureq::Error::Status(code, r)) => {
+                let text = r.into_string().unwrap_or_default();
+                if code >= 500 && !retried_tool_json && tool_call_json_error(&text) {
+                    // Small models sometimes put raw newlines inside tool-call
+                    // argument strings. llama-server rejects that generation
+                    // before streaming anything, so retry once with a strict
+                    // one-line JSON reminder.
+                    retried_tool_json = true;
+                    req_messages.push(Msg::user(
+                        "Tool-call JSON reminder: your previous tool call could not be parsed. \
+                         Retry the same step with valid JSON. Every string must stay on one line; \
+                         escape line breaks as \\n. Do not add extra fields. If you call team, send \
+                         only {\"goal\":\"<one line goal>\",\"preset\":\"web\"} and no members.",
+                    ));
+                    continue;
+                }
+                return Err(format!("HTTP {code}: {}", text.chars().take(300).collect::<String>()));
+            }
+            Err(e) => return Err(format!("request failed: {e}")),
         }
-        Err(e) => return Err(format!("request failed: {e}")),
     };
 
     let mut turn = Turn::default();
@@ -2078,6 +2101,52 @@ mod stream_tests {
         assert_eq!(turn.stats.completion_tokens, 7);
         assert!(request.contains("\"stream\":true"));
         assert!(request.contains("hi"));
+    }
+
+    #[test]
+    fn retries_once_when_tool_call_json_is_invalid() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let request1 = read_request(&mut first);
+            let error = r#"{"error":{"code":500,"message":"Failed to parse tool call arguments as JSON: control character U+000A (LF) must be escaped"}}"#;
+            let response = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                error.len(),
+                error
+            );
+            first.write_all(response.as_bytes()).unwrap();
+
+            let (mut second, _) = listener.accept().unwrap();
+            let request2 = read_request(&mut second);
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            second.write_all(response.as_bytes()).unwrap();
+            (request1, request2)
+        });
+        let turn = stream_turn(
+            port,
+            &[Msg::user("hi")],
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            |_, _| {},
+        )
+        .unwrap();
+        let (request1, request2) = handle.join().unwrap();
+        assert_eq!(turn.text, "ok");
+        assert!(!request1.contains("Tool-call JSON reminder"));
+        assert!(request2.contains("Tool-call JSON reminder"));
     }
 
     #[test]

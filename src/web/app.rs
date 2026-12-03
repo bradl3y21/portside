@@ -2796,7 +2796,9 @@ fn history_tool_args(name: &str, args: &str) -> String {
     if args.chars().count() <= 1200 {
         return args.to_string();
     }
-    let v: Value = serde_json::from_str(args).unwrap_or_default();
+    let Ok(v) = serde_json::from_str::<Value>(args) else {
+        return json!({ "omitted": "invalid tool call arguments" }).to_string();
+    };
     let path = v.get("path").and_then(|x| x.as_str()).unwrap_or("");
     match name {
         "create_file" | "write" => json!({
@@ -2810,7 +2812,29 @@ fn history_tool_args(name: &str, args: &str) -> String {
         })
         .to_string(),
         "apply_patches" => json!({ "files": "<omitted from history>" }).to_string(),
-        _ => truncate_for_model(args, 1200),
+        _ => {
+            // Never truncate raw JSON: a cut string makes the whole call
+            // unparsable on the next request. Keep small fields and replace
+            // large values with a marker that is still valid JSON.
+            let mut out = serde_json::Map::new();
+            if let Some(obj) = v.as_object() {
+                for (key, value) in obj {
+                    let text = value.to_string();
+                    if text.chars().count() > 240 {
+                        out.insert(
+                            key.clone(),
+                            json!(format!(
+                                "<omitted from history; {} chars>",
+                                text.chars().count()
+                            )),
+                        );
+                    } else {
+                        out.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+            Value::Object(out).to_string()
+        }
     }
 }
 
@@ -8192,7 +8216,9 @@ fn team_prompt(goal: &str, preset: &str) -> String {
          Work autonomously until this is a working app or website. Initialize the mission first: \
          goal, acceptance criteria, numbered features and the baseline commit.\n\n\
          Then call team(goal=..., preset=\"{preset}\"). Do not pass member prompts; the host \
-         supplies the team roles and runs them together.\n\n\
+         supplies the team roles and runs them together. Pass exactly two fields: a single-line \
+         goal (summarise my request; do not copy this whole message or include newlines) and the \
+         preset. Never add a members array or prompt fields.\n\n\
          After the team returns, inspect every changed file, run the configured gate, fix \
          failures, run quality_report, then call task(agent=\"review\") with the diff summary, \
          gate verdict, quality verdict and screenshot paths.\n\n\
@@ -8694,7 +8720,9 @@ fn spawn_agent(
                     "You also have web_search(query), web_fetch(url), research(query) and \
                      torrent_search(query). Use research for current docs or API behavior; cite \
                      the URLs. Never write tool-call XML in your reply, and never call tools that \
-                     are not offered.",
+                     are not offered. Tool-call arguments must be valid JSON: keep every string on \
+                     one line and escape line breaks as \\n, never raw control characters. For team \
+                     calls pass only \"goal\" and \"preset\".",
                 );
             }
             let profile_note = profile.system_append.trim();
@@ -14945,6 +14973,21 @@ impl App {
 mod coding_eval_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn history_tool_args_stays_valid_json_when_omitting_large_values() {
+        let args = json!({
+            "goal": "line one\nline two",
+            "acceptance": ["a".repeat(3000), "b".repeat(1200)],
+            "steps": [{"text": "c".repeat(3000), "status": "pending"}]
+        })
+        .to_string();
+        let kept = history_tool_args("mission", &args);
+        let parsed: Value = serde_json::from_str(&kept).expect("history args must remain JSON");
+        assert!(!kept.contains("truncated for the model"));
+        assert_eq!(parsed.get("goal").and_then(|v| v.as_str()), Some("line one\nline two"));
+        assert!(kept.chars().count() < 1200);
+    }
 
     #[test]
     fn applies_several_edits_in_order() {
