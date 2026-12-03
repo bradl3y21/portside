@@ -1262,6 +1262,12 @@ pub struct App {
     pub speed: String,
 
     pub port: u16,
+    /// Server slots for the next app-owned launch. Normal chat starts at 1;
+    /// a durable team temporarily raises it from `settings.team_parallel`.
+    pub server_parallel: u32,
+    /// A team ended while a chat turn was still streaming, so the slot restore
+    /// was deferred until the app is idle.
+    pub pending_parallel_restore: bool,
     pub is_edge0: bool,
     pub cancel: Arc<AtomicBool>,
     /// Messages typed while a team turn is running. The agent loop and team
@@ -1315,6 +1321,7 @@ fn defaults() -> Settings {
         notify_done: true,
         subagent_parallel: "4".into(),
         subagent_auto_slots: true,
+        team_parallel: "2".into(),
         rea_target: String::new(),
         permissions_writes: "allow".into(),
         permissions_shell: "allow".into(),
@@ -1374,6 +1381,9 @@ fn with_defaults(mut s: Settings) -> Settings {
     }
     if s.subagent_parallel.trim().is_empty() {
         s.subagent_parallel = d.subagent_parallel;
+    }
+    if s.team_parallel.trim().is_empty() {
+        s.team_parallel = d.team_parallel;
     }
     s.permissions_writes = project_config::normalize_policy(&s.permissions_writes);
     s.permissions_shell = project_config::normalize_policy(&s.permissions_shell);
@@ -1466,6 +1476,9 @@ fn settings_from_json(v: &Value) -> Settings {
     }
     if let Some(x) = v.get("subagent_auto_slots").and_then(|x| x.as_bool()) {
         s.subagent_auto_slots = x;
+    }
+    if let Some(x) = get_str(v, "team_parallel") {
+        s.team_parallel = x;
     }
     if let Some(x) = get_str(v, "rea_target") {
         s.rea_target = x;
@@ -4932,6 +4945,11 @@ fn team_run_json(run: &team::TeamRun) -> Value {
             })
         })
         .collect();
+    let running = run
+        .tasks
+        .iter()
+        .filter(|task| task.status == team::TaskStatus::Running)
+        .count();
     let final_summary = if !run.final_summary.is_empty() {
         run.final_summary.clone()
     } else if matches!(
@@ -4953,6 +4971,8 @@ fn team_run_json(run: &team::TeamRun) -> Value {
         "status": team::run_status_name(run.status),
         "summary": run.summary(),
         "final_summary": final_summary,
+        "max_parallel": run.max_parallel.max(1),
+        "running": running,
         "created": run.created,
         "updated": run.updated,
         "gate": truncate_for_model(&run.gate, 6000),
@@ -5563,20 +5583,41 @@ fn start_team_runner(ctx: TeamRunContext, mut run: team::TeamRun) -> Result<team
     Ok(run)
 }
 
-/// Apply one finished member report to the run. Returns true when the runner
-/// should stop because the run is blocked. Stop/pause checks stay in the caller
-/// so the same function serves the sequential and parallel paths.
-/// Read-only research and verification tasks may run together. A plan or a
-/// review stays sequential so task-graph expansion and verdict handling never
-/// race each other.
+/// Read-only research and verification tasks may run together. Writers may
+/// also run together, but only in isolated-worktree mode and only when their
+/// non-empty file sets are disjoint; the host applies their patches one at a
+/// time afterwards. A plan or a review stays sequential so task-graph
+/// expansion and verdict handling never race each other.
 fn team_batch_can_parallel(run: &team::TeamRun, batch: &[String]) -> bool {
-    batch.len() > 1
-        && !batch.iter().any(|id| id == "plan")
-        && batch.iter().all(|id| {
-            run.task(id)
-                .map(|task| matches!(task.phase, team::Phase::Research | team::Phase::Verify))
-                .unwrap_or(false)
-        })
+    if batch.len() < 2 || batch.iter().any(|id| id == "plan") {
+        return false;
+    }
+    let mut writers: Vec<&team::TeamTask> = Vec::new();
+    for id in batch {
+        let Some(task) = run.task(id) else {
+            return false;
+        };
+        if matches!(task.phase, team::Phase::Research | team::Phase::Verify) {
+            continue;
+        }
+        if !task.is_writer()
+            || !run.isolate_writers
+            || task
+                .files
+                .iter()
+                .all(|file| team::normalize_owned_file(file).is_empty())
+        {
+            return false;
+        }
+        if writers
+            .iter()
+            .any(|other| team::file_sets_overlap(&task.files, &other.files))
+        {
+            return false;
+        }
+        writers.push(task);
+    }
+    true
 }
 
 fn team_should_replan(run: &team::TeamRun) -> bool {
@@ -5620,6 +5661,9 @@ fn team_expand_replan(run: &mut team::TeamRun, report: &str) -> bool {
     }
 }
 
+/// Apply one finished member report to the run. Returns true when the runner
+/// should stop because the run is blocked. Stop/pause checks stay in the caller
+/// so the same function serves the sequential and parallel paths.
 fn team_process_result(
     ctx: &TeamRunContext,
     run_id: &str,
@@ -5701,6 +5745,24 @@ fn team_process_result(
 }
 
 fn team_runner(mut ctx: TeamRunContext, run_id: String, control: TeamControl) {
+    // Raising the slot count restarts the owned server. The reply arrives as
+    // soon as the process is spawned, so wait for health here before the first
+    // task rather than letting members fail against a loading model.
+    if ctx.max_parallel > 1 && !wait_for_health(ctx.port, 240) {
+        if let Some(mut run) = team::load(&ctx.project, &run_id) {
+            run.block("the model server did not become healthy after the slot change");
+            let _ = team::save(&run);
+            notify_team(&ctx, &run_id, "blocked", &run.last_error);
+        }
+        let _ = team_set_parallel(&ctx, 1);
+        let mut map = team_controls().lock().unwrap();
+        if let Some(existing) = map.get(&run_id) {
+            if Arc::ptr_eq(&existing.state, &control.state) {
+                map.remove(&run_id);
+            }
+        }
+        return;
+    }
     loop {
         if control.state.load(Ordering::Relaxed) == TEAM_STOP {
             if let Some(mut run) = team::load(&ctx.project, &run_id) {
@@ -5998,6 +6060,22 @@ fn team_runner(mut ctx: TeamRunContext, run_id: String, control: TeamControl) {
     if ctx.edge_port.is_some() {
         let _ = team_switch_model(&ctx, &ctx.main_model, ctx.port);
         ctx.edge_port = None;
+    }
+    // Restore normal-chat slots. Team runs borrow 2+ server slots; leaving them
+    // at that width would silently halve every later chat's context window.
+    let borrowed = team::load(&ctx.project, &run_id)
+        .map(|run| run.max_parallel)
+        .unwrap_or(1);
+    let another_active = team::active(&ctx.project)
+        .into_iter()
+        .any(|other| other.id != run_id);
+    if borrowed > 1 && !another_active {
+        if let Err(e) = team_set_parallel(&ctx, 1) {
+            let _ = ctx.proxy.send_event(UserEvent::Status {
+                text: "team: could not restore one server slot".into(),
+                detail: Some(e),
+            });
+        }
     }
     let mut map = team_controls().lock().unwrap();
     if let Some(existing) = map.get(&run_id) {
@@ -6306,6 +6384,28 @@ fn team_switch_model(
     Err(format!(
         "the model on :{target_port} did not become healthy"
     ))
+}
+
+fn team_set_parallel(ctx: &TeamRunContext, parallel: u32) -> Result<(), String> {
+    let (tx, rx) = mpsc::channel();
+    ctx.proxy
+        .send_event(UserEvent::TeamParallel {
+            parallel,
+            reply: tx,
+        })
+        .map_err(|e| format!("server slot event failed: {e}"))?;
+    match rx.recv_timeout(Duration::from_secs(240)) {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(e),
+        Err(e) => return Err(format!("server slot change did not answer: {e}")),
+    }
+    if parallel > 1 && !wait_for_health(ctx.port, 240) {
+        return Err(format!(
+            "the model on :{} did not become healthy after the slot change",
+            ctx.port
+        ));
+    }
+    Ok(())
 }
 
 fn notify_team(ctx: &TeamRunContext, run_id: &str, status: &str, detail: &str) {
@@ -12056,6 +12156,8 @@ impl App {
             ctx_max,
             speed: "0.0".into(),
             port,
+            server_parallel: 1,
+            pending_parallel_restore: false,
             is_edge0,
             cancel: Arc::new(AtomicBool::new(false)),
             steer: Arc::new(Mutex::new(Vec::new())),
@@ -12164,6 +12266,7 @@ impl App {
             "ctx_max": self.ctx_max.to_string(),
             "low_vram": self.low_vram,
             "port": self.port,
+            "slots": self.server_parallel,
         })
     }
 
@@ -12391,6 +12494,44 @@ impl App {
         self.tell_health();
     }
 
+    /// Change the number of slots for the app-owned server. Used at team start
+    /// (2+ slots) and again when the run ends (1 slot for normal chat).
+    pub fn set_server_parallel(&mut self, parallel: u32) -> Result<(), String> {
+        let parallel = parallel.clamp(1, 4);
+        if self.server_parallel == parallel {
+            if self.child.is_none() && !server::health(self.port) {
+                self.recompute();
+                self.start_server()?;
+            }
+            return Ok(());
+        }
+        if self.generating {
+            return Err("a chat turn is running; slots stay unchanged".into());
+        }
+        if self.is_edge0 {
+            return Err("the Edge0 server controls its own slots".into());
+        }
+        if self.child.is_none() && server::health(self.port) {
+            return Err(
+                "the model server is external; stop it before the team can change slots".into(),
+            );
+        }
+        let previous = self.server_parallel;
+        self.server_parallel = parallel;
+        let result = if self.child.is_some() || self.ready {
+            let _ = self.stop_server();
+            self.recompute();
+            self.start_server().map(|_| ())
+        } else {
+            self.recompute();
+            self.start_server().map(|_| ())
+        };
+        if result.is_err() {
+            self.server_parallel = previous;
+        }
+        result
+    }
+
     /// Swap the owned server to another model for a team handoff. The current
     /// server is stopped first so Edge0 and Tiel never compete for VRAM.
     pub fn switch_team_model(&mut self, model: &str) -> Result<(), String> {
@@ -12489,10 +12630,12 @@ impl App {
             }
         } else {
             let exe = std::env::current_exe().map_err(|e| format!("no exe: {e}"))?;
+            let parallel = self.server_parallel.clamp(1, 4).to_string();
             let mut cmd = Command::new(exe);
             cmd.args(["serve"])
                 .arg(&model)
                 .args(["--port", &self.port.to_string()])
+                .args(["--parallel", &parallel])
                 .args(["--ctx", ctx_str.trim()])
                 .args(["--cache-mib", self.settings.cache.trim()]);
 
@@ -15423,12 +15566,28 @@ impl App {
                         .max_wall_secs
                         .max(14 * 24 * 60 * 60);
                 }
-                let ctx = self.team_context(proxy.clone())?;
+                let mut ctx = self.team_context(proxy.clone())?;
                 run.plan_with_edge0 = edge_plan && preset == "project" && ctx.can_handoff;
-                if edge_plan && !run.plan_with_edge0 {
+                if edge_plan && !run.plan_with_edge0 && run.last_error.is_empty() {
                     run.last_error =
                         "Edge0 planning handoff unavailable; planning on Tiel".into();
                 }
+                let mut team_parallel = self.settings.team_parallel_limit();
+                if run.plan_with_edge0 {
+                    // Tiel is about to be stopped for Edge0. Do not reload it now
+                    // just to change slots; the reload after planning uses this.
+                    self.server_parallel = team_parallel.clamp(1, 4);
+                } else if let Err(e) = self.set_server_parallel(team_parallel) {
+                    let note = format!("server slots unchanged: {e}");
+                    run.last_error = if run.last_error.is_empty() {
+                        note
+                    } else {
+                        format!("{}; {note}", run.last_error)
+                    };
+                    team_parallel = 1;
+                }
+                run.max_parallel = team_parallel;
+                ctx.max_parallel = team_parallel as usize;
                 let run = start_team_runner(ctx, run)?;
                 Ok(Reply {
                     data: json!({
@@ -15496,6 +15655,13 @@ impl App {
                         if let Ok(ctx) = self.team_context(proxy.clone()) {
                             let mut ctx = ctx;
                             ctx.chat = current.chat.clone();
+                            let mut parallel = current.max_parallel.max(1);
+                            if let Err(e) = self.set_server_parallel(parallel) {
+                                current.last_error = format!("server slots unchanged: {e}");
+                                parallel = 1;
+                            }
+                            current.max_parallel = parallel;
+                            ctx.max_parallel = parallel as usize;
                             if let Ok(started) = start_team_runner(ctx, current.clone()) {
                                 *current = started;
                             }
@@ -15581,9 +15747,15 @@ impl App {
                         control.cancel.store(false, Ordering::Relaxed);
                     }
                 } else {
-                    let ctx = self.team_context(proxy.clone())?;
-                    let mut ctx = ctx;
+                    let mut ctx = self.team_context(proxy.clone())?;
                     ctx.chat = run.chat.clone();
+                    let mut parallel = run.max_parallel.max(1);
+                    if let Err(e) = self.set_server_parallel(parallel) {
+                        run.last_error = format!("server slots unchanged: {e}");
+                        parallel = 1;
+                    }
+                    run.max_parallel = parallel;
+                    ctx.max_parallel = parallel as usize;
                     run = start_team_runner(ctx, run)?;
                 }
                 Ok(Reply {
@@ -16723,6 +16895,16 @@ impl App {
     }
 
     pub fn health(&mut self, port: u16, info: Option<server::HealthInfo>) -> Vec<Event> {
+        if self.pending_parallel_restore
+            && !self.generating
+            && !self.compacting
+            && self.server_parallel > 1
+            && team::active(&self.project).is_empty()
+        {
+            self.pending_parallel_restore = false;
+            let _ = self.set_server_parallel(1);
+            return Vec::new();
+        }
         if self.paused || port != self.port {
             return Vec::new();
         }
@@ -17687,6 +17869,59 @@ mod context_tests {
         assert!(!team_batch_can_parallel(
             &run,
             &["plan".to_string(), "research".to_string()]
+        ));
+    }
+
+    #[test]
+    fn team_parallel_setting_round_trips_and_defaults() {
+        let s = settings_from_json(&serde_json::json!({ "team_parallel": "3" }));
+        assert_eq!(s.team_parallel_limit(), 3);
+        let s = settings_from_json(&serde_json::json!({}));
+        assert_eq!(s.team_parallel_limit(), 2);
+    }
+
+    #[test]
+    fn parallel_writers_are_allowed_only_with_isolated_disjoint_files() {
+        let writer = |id: &str, files: &[&str]| team::TeamTask {
+            id: id.into(),
+            title: id.into(),
+            phase: team::Phase::Implement,
+            agent: "general".into(),
+            prompt: "write".into(),
+            depends_on: Vec::new(),
+            files: files.iter().map(|file| file.to_string()).collect(),
+            acceptance: Vec::new(),
+            max_secs: 0,
+            max_tokens: 0,
+            status: team::TaskStatus::Pending,
+            attempts: 0,
+            owner: "builder".into(),
+            report: String::new(),
+            evidence: Vec::new(),
+            started: 0,
+            finished: 0,
+        };
+        let mut run = team::TeamRun::new("p-team", "c-team", "goal", "web", "C:\\work");
+        run.tasks.push(writer("w1", &["a.js"]));
+        run.tasks.push(writer("w2", &["b.js"]));
+        run.tasks.push(writer("w3", &["a.js"]));
+        run.tasks.push(writer("w4", &[]));
+        run.tasks.push(writer("w5", &["./a.js"]));
+        let disjoint = vec!["w1".to_string(), "w2".to_string()];
+        assert!(!team_batch_can_parallel(&run, &disjoint));
+        run.isolate_writers = true;
+        assert!(team_batch_can_parallel(&run, &disjoint));
+        assert!(!team_batch_can_parallel(
+            &run,
+            &["w1".to_string(), "w3".to_string()]
+        ));
+        assert!(!team_batch_can_parallel(
+            &run,
+            &["w1".to_string(), "w4".to_string()]
+        ));
+        assert!(!team_batch_can_parallel(
+            &run,
+            &["w1".to_string(), "w5".to_string()]
         ));
     }
 

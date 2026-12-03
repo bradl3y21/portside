@@ -5,8 +5,8 @@
 snapshot is `C:\Users\magnu\Documents\Default Project\portside-public`. It does
 not cover The Quiet Reach, Blender, or any game asset work.
 
-Updated 2026-12-03 after team budgets, the Edge0 planning handoff and the
-team-built context engine.
+Updated 2026-12-03 after real parallel team execution: team server slots,
+parallel writers in disjoint worktrees, and a planner JSON repair.
 
 Portside is a local Windows client for local models: one small Rust binary and
 the WebView2 runtime Windows already has. It is a coding console with reviewable
@@ -15,13 +15,13 @@ tools, not an IDE.
 ## Current release
 
 - Public repo: `https://github.com/bradl3y21/portside`
-- Latest release: **v0.5.2** —
-  `https://github.com/bradl3y21/portside/releases/tag/v0.5.2`
+- Latest release: **v0.6.0** —
+  `https://github.com/bradl3y21/portside/releases/tag/v0.6.0`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `6e6a1d6`; public commit: `77804d8`.
-- `cargo test`: **251 passed, 5 ignored, 0 failed**.
+- Source commit: `30245ee`; public commit: `TBD`.
+- `cargo test`: **261 passed, 5 ignored, 0 failed**.
 - Context engine: **16 Python tests passed** (v2 project: 23/23, not yet merged).
-- Binary: **14,212,608 bytes (13.55 MiB)** of a **30 MB** budget.
+- Binary: **14,252,544 bytes (13.59 MiB)** of a **30 MB** budget.
 
 ## Run
 
@@ -56,7 +56,45 @@ opens the Browser / Files / Network split pane.
 | App log | `%LOCALAPPDATA%\llm-client\logs\app.log` |
 | Crash log | `%LOCALAPPDATA%\llm-client\crash.log` |
 
-## Latest session: task budgets, Edge0 handoff and the context engine
+## Latest session: real parallel teams
+
+- The Team tab is no longer a serialized task organizer. A durable run now
+  borrows `settings.team_parallel` server slots (Settings → **team server
+  slots**, default 2, max 4) by restarting the app-owned Tiel server with
+  `--parallel N`. Normal chat still starts at one slot and the full context.
+- When the run finishes, stops or fails, the runner restores one slot. A resume
+  reapplies the run's saved `max_parallel`. External servers are left alone and
+  the run records `server slots unchanged`.
+- The Team run strip shows `N slot(s)` and the number of running tasks; the
+  Settings server line shows the live slot count. The slot budget is persisted
+  in the run and survives a restart.
+- Read-only batches already used multiple slots. Now ready writers may also run
+  in parallel, but only with the opt-in `worktrees` checkbox and only when every
+  selected writer names a non-empty, disjoint file list. Each writer gets its
+  own worktree; patches are applied and committed one at a time. A shared
+  workspace, an empty file list, or overlapping files serializes the writer.
+- `next_batch` and `team_batch_can_parallel` share the same eligibility rule, so
+  the UI cannot report concurrency the runner will not execute.
+- The planner JSON reader repairs a stray or missing delimiter before falling
+  back to the preset graph. A live planner had produced the intended two-writer
+  plan but one delimiter typo discarded it. The repair only accepts an unclosed
+  tail that ends at a complete task; a stray early close, a mid-token cut-off
+  and a truncated last task still fall back.
+- A slot change is refused while a chat turn is streaming, so a team start
+  falls back to one slot instead of killing the turn. If a run ends while a turn
+  is streaming, the one-slot restore is deferred until the health poll sees the
+  app idle. The slot value is only committed after a successful restart, so an
+  external server cannot leave normal chat silently at two slots.
+- Parallel eligibility normalizes Windows paths (`./a.js`, `a.js`, `A.js`,
+  `src\a.js`, `src/a.js`) and treats a directory entry as overlapping files
+  below it. The scheduler and the runner guard use the same helper.
+- Live verification on a fresh git project: the planner's `t2` (a.txt) and `t3`
+  (b.txt) writers both started at the same second and finished 5-6s later in
+  separate worktrees; `/slots` showed **2 slots at n_ctx 51200** during the run
+  and **1 slot at n_ctx 102400** after it; the gate and review both passed.
+- `cargo test`: **261 passed, 5 ignored, 0 failed** (2026-12-03).
+
+## Previous session: task budgets, Edge0 handoff and the context engine
 
 - Every team task now has a wall-clock and completion-token budget. Writers
   default to 20 min / 30k; research, verify and review to 10 min / 15k. A budget
@@ -224,7 +262,7 @@ bundle a model. Setup and troubleshooting: `docs/INSTALL.md`.
 
 The engine release is `engine-v0.1.0` in `llama-moe-tier`: the CUDA asset
 bundles the CUDA 13.5 runtime and was verified on an RTX 5080; the CPU asset is
-the fallback. The client installer release is `v0.5.2`. The public snapshot was
+the fallback. The client installer release is `v0.6.0`. The public snapshot was
 verified with a fresh clone plus `cargo check`, and the no-gh/no-git install
 path was verified with HTTP zip downloads.
 
@@ -329,11 +367,13 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
 - Teams: `/team <goal>` runs the phase-based tool path; the Team tab starts a
   durable `TeamRun` with a persisted task graph, shared board, gate and review
   supervisor, pause/resume/stop/steer and restart resume. Presets are `web`,
-  `app`, `review` and `project` (a planner generates the graph). Read-only
-  research runs in parallel up to server slots, planner/reviewer tasks use a
-  healthy Edge0 on `e_port`, the `Edge0 plan` handoff ejects Edge0 and reloads
-  Tiel before writers, milestone replanning extends a project, and the opt-in
-  `worktrees` mode applies each writer as a `team:` commit. Tasks have
+  `app`, `review` and `project` (a planner generates the graph). Durable runs
+  borrow `settings.team_parallel` server slots (default 2) and restore one slot
+  at the end; normal chat keeps one slot. Read-only research runs in parallel,
+  isolated writers with disjoint files also run in parallel, planner/reviewer
+  tasks use a healthy Edge0 on `e_port`, the `Edge0 plan` handoff ejects Edge0
+  and reloads Tiel before writers, milestone replanning extends a project, and
+  the opt-in `worktrees` mode applies each writer as a `team:` commit. Tasks have
   wall-clock/token budgets and an owned-file stall guard. Team interaction stays
   in the Team tab. See `docs/TEAMS.md` and `docs/TEAM-ORCHESTRATOR.md`.
 - MCP: stdio and streamable HTTP servers from `mcp.json` (headers/session IDs,
@@ -425,9 +465,11 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
    A conflict blocks the run and keeps the worktree, but there is no three-way
    resolution UI yet. A writer interrupted after its commit but before its task
    save can re-run from the new HEAD.
-8. **Parallel readers need server slots.** With Tiel's `--parallel 1` the
-   read-only batch is still serial; `--parallel 2` exposes two slots, but each
-   slot gets half of the configured context.
+8. **Team slots trade context for concurrency.** A durable team restarts the
+   app-owned Tiel server at `settings.team_parallel` slots (default 2); llama.cpp
+   divides `-c` across slots (102400 becomes 2 x 51200). Normal chat restores one
+   slot and the full window. An external `serve` cannot be resized and falls back
+   to serial; parallel writers additionally need `worktrees` and disjoint files.
 9. **The writer test-loop guard is bounded.** A writer that only edits outside
    its owned files is nudged after ten rounds, and each task has time/token
    budgets. A writer that touches an owned file occasionally can still run to

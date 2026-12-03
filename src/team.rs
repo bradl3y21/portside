@@ -113,6 +113,10 @@ fn default_planned() -> bool {
     true
 }
 
+fn default_parallel() -> u32 {
+    1
+}
+
 impl Default for TeamBudget {
     fn default() -> Self {
         Self {
@@ -207,6 +211,47 @@ pub struct BoardEntry {
     pub at: u64,
 }
 
+/// Normalize an owned-file path for overlap checks: separators, `./`, `..`,
+/// repeated slashes and Windows case differences should not make two writers
+/// look disjoint. Returns an empty string for an empty or root-only path.
+pub fn normalize_owned_file(path: &str) -> String {
+    let path = path.trim().replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/").to_lowercase()
+}
+
+fn normalized_paths(files: &[String]) -> Vec<String> {
+    files
+        .iter()
+        .map(|file| normalize_owned_file(file))
+        .filter(|file| !file.is_empty())
+        .collect()
+}
+
+/// True when two writers touch the same path, including a directory entry and
+/// a file below it. Used by both the scheduler and the runner guard so they
+/// cannot disagree about whether a batch is safe.
+pub fn file_sets_overlap(a: &[String], b: &[String]) -> bool {
+    let a = normalized_paths(a);
+    let b = normalized_paths(b);
+    a.iter().any(|left| {
+        b.iter().any(|right| {
+            left == right
+                || left.starts_with(&format!("{right}/"))
+                || right.starts_with(&format!("{left}/"))
+        })
+    })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TeamRun {
     pub id: String,
@@ -237,6 +282,10 @@ pub struct TeamRun {
     /// extended, for multi-hour team work.
     #[serde(default)]
     pub long_run: bool,
+    /// Server slots reserved for this run; persisted so a restart knows what
+    /// the run expected.
+    #[serde(default = "default_parallel")]
+    pub max_parallel: u32,
     /// Writers run in isolated git worktrees and their patches are applied to
     /// the main tree one at a time. Default false keeps the shared-workspace
     /// path, which needs no clean tree and no commits.
@@ -303,6 +352,7 @@ impl TeamRun {
             plan_with_edge0: false,
             edge_planned: false,
             long_run: false,
+            max_parallel: 1,
             isolate_writers: false,
             board: Vec::new(),
             gate: String::new(),
@@ -352,8 +402,10 @@ impl TeamRun {
             .collect()
     }
 
-    /// Pick the next work. Read-only tasks may run together; a writer runs
-    /// alone so two tasks cannot edit the shared workspace at once.
+    /// Pick the next work. Read-only tasks may run together. Writers run in
+    /// parallel only when the run uses isolated worktrees and every selected
+    /// writer names a non-empty, disjoint set of files; otherwise one writer
+    /// runs alone so two tasks cannot edit the same workspace at once.
     pub fn next_batch(&self, max_parallel: usize) -> Vec<String> {
         if self.tasks.iter().any(|task| task.status == TaskStatus::Running) {
             return Vec::new();
@@ -367,8 +419,40 @@ impl TeamRun {
         if ready.is_empty() {
             return Vec::new();
         }
-        if let Some(writer) = ready.iter().find(|task| task.is_writer()) {
-            return vec![writer.id.clone()];
+        let writers: Vec<&TeamTask> = ready
+            .iter()
+            .copied()
+            .filter(|task| task.is_writer())
+            .collect();
+        if !writers.is_empty() {
+            if !self.isolate_writers {
+                return vec![writers[0].id.clone()];
+            }
+            let limit = max_parallel.clamp(1, 8);
+            let mut chosen: Vec<&TeamTask> = Vec::new();
+            for writer in writers.iter().copied() {
+                if writer
+                    .files
+                    .iter()
+                    .all(|file| normalize_owned_file(file).is_empty())
+                {
+                    break;
+                }
+                if chosen
+                    .iter()
+                    .any(|other| file_sets_overlap(&writer.files, &other.files))
+                {
+                    continue;
+                }
+                if chosen.len() >= limit {
+                    break;
+                }
+                chosen.push(writer);
+            }
+            if !chosen.is_empty() {
+                return chosen.iter().map(|task| task.id.clone()).collect();
+            }
+            return vec![writers[0].id.clone()];
         }
         ready
             .into_iter()
@@ -1125,15 +1209,56 @@ pub fn planner_prompt(goal: &str) -> String {
 /// Parse the planner report. Prose around the object is tolerated; an invalid
 /// or empty object returns no tasks so the caller can use the preset fallback.
 pub fn parse_plan(report: &str, goal: &str) -> Vec<TeamTask> {
-    let Some(raw) = extract_json_object(report) else {
+    let Some((raw, complete, rest)) = extract_json_object(report) else {
         return Vec::new();
     };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+    let strict = serde_json::from_str::<serde_json::Value>(raw).ok();
+    let repaired_tail = strict.is_none() && !complete;
+    let value = strict.or_else(|| {
+        if complete {
+            // A repaired prefix must not hide later tasks. If another object
+            // follows, the early close was not the end of the plan.
+            if rest.contains('{') || rest.contains('}') {
+                return None;
+            }
+        } else if !(raw.trim_end().ends_with('}') || raw.trim_end().ends_with(']')) {
+            // Do not auto-close a report cut off mid-token.
+            return None;
+        }
+        let fixed = repair_json_delimiters(raw)?;
+        let trimmed = fixed.trim();
+        if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+            return None;
+        }
+        serde_json::from_str(trimmed).ok()
+    });
+    let Some(value) = value else {
         return Vec::new();
     };
     let Some(list) = value.get("tasks").and_then(|tasks| tasks.as_array()) else {
         return Vec::new();
     };
+    if repaired_tail {
+        // A repaired tail that stops after a partial last task is a truncated
+        // planner report, not a plan.
+        let last_well_formed = list
+            .last()
+            .map(|item| {
+                item.get("title")
+                    .and_then(|v| v.as_str())
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false)
+                    && item
+                        .get("phase")
+                        .and_then(|v| v.as_str())
+                        .map(|v| !v.trim().is_empty())
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if !last_well_formed {
+            return Vec::new();
+        }
+    }
     let mut out = Vec::new();
     let mut ids = HashSet::new();
     for item in list.iter().take(MAX_TASKS.min(24)) {
@@ -1297,8 +1422,10 @@ fn synthesized_prompt(phase: Phase, title: &str, goal: &str, files: &[String]) -
     }
 }
 
-/// Return the first balanced JSON object, ignoring braces inside strings.
-fn extract_json_object(text: &str) -> Option<&str> {
+/// Return the first JSON object and whether it was balanced. Unbalanced input
+/// returns the tail and an empty rest so `parse_plan` can try a repair; it must
+/// not be accepted blindly.
+fn extract_json_object(text: &str) -> Option<(&str, bool, &str)> {
     let start = text.find('{')?;
     let mut depth = 0i32;
     let mut in_string = false;
@@ -1321,13 +1448,90 @@ fn extract_json_object(text: &str) -> Option<&str> {
             '}' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(&text[start..=index]);
+                    return Some((&text[start..=index], true, &text[index + 1..]));
                 }
             }
             _ => {}
         }
     }
-    None
+    if depth > 0 {
+        Some((&text[start..], false, ""))
+    } else {
+        None
+    }
+}
+
+/// Repair common delimiter slips in a planner's JSON: a stray closing bracket
+/// or a missing one before an object close. Strings are copied verbatim, so
+/// braces and quotes inside content never affect the stack. Used only after a
+/// strict parse has already failed; it never rewrites a valid plan.
+fn repair_json_delimiters(text: &str) -> Option<String> {
+    fn closer(open: char) -> char {
+        if open == '{' {
+            '}'
+        } else {
+            ']'
+        }
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_string = false;
+    let mut escape = false;
+    for ch in text.chars() {
+        if in_string {
+            out.push(ch);
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_string = true;
+                out.push(ch);
+            }
+            '{' | '[' => {
+                stack.push(ch);
+                out.push(ch);
+            }
+            '}' | ']' => {
+                let want = if ch == '}' { '{' } else { '[' };
+                if stack.last() == Some(&want) {
+                    stack.pop();
+                    out.push(ch);
+                } else if stack.contains(&want) {
+                    // A nested opener of the other kind is still open: close
+                    // it first, then apply this closer.
+                    while let Some(&top) = stack.last() {
+                        if top == want {
+                            break;
+                        }
+                        out.push(closer(top));
+                        stack.pop();
+                    }
+                    stack.pop();
+                    out.push(ch);
+                }
+                // A closer with no matching opener is a stray; drop it.
+            }
+            _ => out.push(ch),
+        }
+    }
+    if in_string {
+        return None;
+    }
+    while let Some(top) = stack.pop() {
+        out.push(closer(top));
+    }
+    if out.trim().is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 pub fn preset_tasks(goal: &str, preset: &str) -> Vec<TeamTask> {
@@ -1716,6 +1920,111 @@ mod tests {
         run
     }
 
+    fn writer_task(id: &str, files: &[&str]) -> TeamTask {
+        TeamTask {
+            id: id.into(),
+            title: id.into(),
+            phase: Phase::Implement,
+            agent: "general".into(),
+            prompt: "write".into(),
+            depends_on: Vec::new(),
+            files: files.iter().map(|file| file.to_string()).collect(),
+            acceptance: Vec::new(),
+            max_secs: 0,
+            max_tokens: 0,
+            status: TaskStatus::Pending,
+            attempts: 0,
+            owner: "builder".into(),
+            report: String::new(),
+            evidence: Vec::new(),
+            started: 0,
+            finished: 0,
+        }
+    }
+
+    #[test]
+    fn parse_plan_rejects_a_stray_early_close_that_would_drop_tasks() {
+        // The first task closes the root early; a repair must not accept the
+        // one-task prefix and silently drop t2.
+        let plan = r#"{"tasks":[{"id":"t1","title":"a","phase":"implement","files":["a.txt"]}}, {"id":"t2","title":"b","phase":"implement","files":["b.txt"]}]}"#;
+        let tasks = parse_plan(plan, "goal");
+        assert!(tasks.is_empty(), "{tasks:?}");
+    }
+
+    #[test]
+    fn parse_plan_rejects_a_report_cut_off_mid_token() {
+        let plan = r#"{"tasks":[{"id":"t1","title":"a","phase":"implement","files":["a.txt"#;
+        let tasks = parse_plan(plan, "goal");
+        assert!(tasks.is_empty(), "{tasks:?}");
+    }
+
+    #[test]
+    fn parse_plan_rejects_a_truncated_tail_without_a_complete_task() {
+        let plan = r#"{"tasks":[{"id":"t1","title":"a","phase":"implement","files":["a.txt"]},{"id":"t2","files":["b.txt"]}"#;
+        let tasks = parse_plan(plan, "goal");
+        assert!(tasks.is_empty(), "{tasks:?}");
+    }
+
+    #[test]
+    fn owned_file_overlap_normalizes_windows_paths() {
+        assert!(file_sets_overlap(
+            &["./a.js".to_string()],
+            &["a.js".to_string()]
+        ));
+        assert!(file_sets_overlap(
+            &["SRC\\a.js".to_string()],
+            &["src/a.js".to_string()]
+        ));
+        assert!(file_sets_overlap(
+            &["src".to_string()],
+            &["src/a.js".to_string()]
+        ));
+        assert!(!file_sets_overlap(
+            &["src/a.js".to_string()],
+            &["src/b.js".to_string()]
+        ));
+        assert!(!file_sets_overlap(
+            &["src/a.js".to_string()],
+            &["srca.js".to_string()]
+        ));
+    }
+
+    #[test]
+    fn parallel_writers_need_isolated_disjoint_files() {
+        let mut run = sample("app", "project");
+        run.tasks.clear();
+        run.planned = true;
+        run.tasks.push(writer_task("wa", &["a.js"]));
+        run.tasks.push(writer_task("wb", &["b.js"]));
+        run.tasks.push(writer_task("wc", &["b.js"]));
+        run.tasks.push(writer_task("wd", &["./a.js"]));
+
+        // Shared workspace writers stay serialized even with free slots.
+        assert_eq!(run.next_batch(3), vec!["wa"]);
+
+        // Isolated worktrees let disjoint writers start together. wc overlaps
+        // wb and wd overlaps wa (after path normalization), so they wait.
+        run.isolate_writers = true;
+        assert_eq!(run.next_batch(3), vec!["wa", "wb"]);
+
+        run.mark_running("wa");
+        run.finish_task("wa", "a done", vec![]);
+        run.mark_running("wb");
+        run.finish_task("wb", "b done", vec![]);
+        assert_eq!(run.next_batch(3), vec!["wc", "wd"]);
+    }
+
+    #[test]
+    fn a_writer_without_files_serializes_the_batch() {
+        let mut run = sample("app", "project");
+        run.tasks.clear();
+        run.planned = true;
+        run.isolate_writers = true;
+        run.tasks.push(writer_task("wa", &["a.js"]));
+        run.tasks.push(writer_task("wb", &[]));
+        assert_eq!(run.next_batch(3), vec!["wa"]);
+    }
+
     #[test]
     fn web_preset_waits_for_research_then_writers() {
         let mut run = sample("coffee shop", "web");
@@ -1756,6 +2065,27 @@ mod tests {
         assert_eq!(tasks[1].files, vec!["index.html"]);
         assert_eq!(tasks[2].phase, Phase::Review);
         assert!(tasks[2].prompt.contains("review"));
+    }
+
+    #[test]
+    fn parse_plan_repairs_one_stray_bracket() {
+        // Seen in a live planner report: a duplicate `]` before the final `}`.
+        let plan = r#"{"tasks":[
+          {"id":"t1","title":"a","phase":"implement","files":["a.txt"]},
+          {"id":"t2","title":"b","phase":"implement","files":["b.txt"]]}"#;
+        // The report is missing the task's closing `}`, and has a stray `]`.
+        let tasks = parse_plan(plan, "goal");
+        assert_eq!(tasks.len(), 2, "{tasks:?}");
+        assert_eq!(tasks[0].files, vec!["a.txt"]);
+        assert_eq!(tasks[1].files, vec!["b.txt"]);
+    }
+
+    #[test]
+    fn parse_plan_repairs_a_missing_array_close() {
+        let plan = r#"{"tasks":[{"id":"t1","title":"a","phase":"implement","files":["a.txt"]}}"#;
+        let tasks = parse_plan(plan, "goal");
+        assert_eq!(tasks.len(), 1, "{tasks:?}");
+        assert_eq!(tasks[0].files, vec!["a.txt"]);
     }
 
     #[test]

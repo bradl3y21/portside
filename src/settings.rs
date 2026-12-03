@@ -67,6 +67,10 @@ pub struct Settings {
     /// When true, the server's reported slots override the number above.
     #[serde(default = "default_true")]
     pub subagent_auto_slots: bool,
+    /// Server slots used while a durable team is running. Normal chat still
+    /// starts with one slot so it keeps the full context window.
+    #[serde(default = "default_team_parallel")]
+    pub team_parallel: String,
     /// Preferred target for the REA reverse-engineering server. Empty means
     /// the user names the target in the prompt.
     #[serde(default)]
@@ -99,6 +103,10 @@ fn default_subagent_parallel() -> String {
     "4".into()
 }
 
+fn default_team_parallel() -> String {
+    "2".into()
+}
+
 impl Settings {
     /// Clamp the UI string to a safe worker count. A missing or malformed
     /// value falls back to four, which is useful on a multi-slot server and
@@ -121,6 +129,16 @@ impl Settings {
             }
         }
         self.subagent_limit()
+    }
+
+    /// Team runs use all of their server slots; the team has no separate parent
+    /// turn to reserve one. Normal chat never calls this.
+    pub fn team_parallel_limit(&self) -> u32 {
+        self.team_parallel
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(2)
+            .clamp(1, 4)
     }
 }
 
@@ -173,6 +191,11 @@ mod tests {
         assert_eq!(s.subagent_limit_for(Some(6)), 5);
         assert_eq!(s.subagent_limit_for(Some(1)), 1);
         assert_eq!(s.subagent_limit_for(Some(20)), 8);
+        assert_eq!(s.team_parallel_limit(), 2);
+        let s = parse(r#"{"team_parallel": "9"}"#).unwrap();
+        assert_eq!(s.team_parallel_limit(), 4);
+        let s = parse(r#"{"team_parallel": "0"}"#).unwrap();
+        assert_eq!(s.team_parallel_limit(), 1);
         let s = parse(r#"{"subagent_parallel": "7"}"#).unwrap();
         assert_eq!(s.subagent_limit(), 7);
         let s = parse(r#"{"subagent_parallel": "99"}"#).unwrap();

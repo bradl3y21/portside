@@ -47,13 +47,14 @@ subagent card list and in the Team view.
 
 A team runs in phase order, not as a free-for-all:
 
-1. **research** — read-only members (for example `architect`) run concurrently.
+1. **research** Ã¢â‚¬â€ read-only members (for example `architect`) run concurrently.
    Their reports are on the board before any writer starts.
-2. **implement** — general writers run one at a time in preset order. Each writer
-   sees the research reports and the reports of writers that finished before it.
-   The workspace lock keeps this serialized, so writers cannot corrupt each
-   other's files.
-3. **review** — read-only reviewers run concurrently after the writers and see
+2. **implement** Ã¢â‚¬â€ general writers run in preset order. In the default shared
+   workspace they run one at a time, so each sees the previous writer's report
+   and files. With `worktrees` on, ready writers with non-empty, disjoint file
+   lists run in parallel in separate git worktrees; the host applies their
+   patches one at a time afterwards.
+3. **review** Ã¢â‚¬â€ read-only reviewers run concurrently after the writers and see
    the finished workspace.
 
 The `review` preset is research followed by review. `web` and `app` run research,
@@ -77,8 +78,8 @@ app restart. The chat `/team` command remains the model-driven path.
 
 - Tasks have a phase, agent, owner, dependencies, files, acceptance checks,
   attempts, report and evidence.
-- The host scheduler runs ready tasks. Writers run one at a time in the shared
-  workspace; read-only tasks may be picked in a batch.
+- The host scheduler runs ready tasks. Read-only tasks may be picked in a batch;
+  writers follow the worktree/disjoint-file rule below.
 - Every task prompt gets the goal, its dependency reports, the shared board,
   the last gate result and the user's steering.
 - The project gate runs before the first review. A gate failure adds a fix task;
@@ -97,12 +98,52 @@ app restart. The chat `/team` command remains the model-driven path.
 - The run strip in the Team tab shows status, current task, gate/review, a task
   list and pause/resume/stop; the composer queues steering for the next task.
 
-### Parallel read-only work
+### Team server slots
 
-Research and verification tasks may run together, up to the server's parallel
-slots. Writers always run alone: the scheduler gives a ready writer priority and
-never mixes it with another task. On a `--parallel 1` server the batch is still
-one task at a time.
+Normal chat starts the app-owned Tiel server with one slot and the full context.
+A durable team temporarily restarts it with **team server slots** (Settings,
+default 2, max 4), so the scheduler can actually run more than one member at a
+time; llama.cpp divides the configured `-c` across slots (at `-c 102400` and two
+slots each slot has 51200 tokens). When the run ends, stops or is resumed after a
+restart, the slot count is restored or reapplied accordingly. The Team run strip
+shows the slot budget and the number of running tasks, and the Settings server
+line shows the live slot count.
+
+An external `serve` process cannot be resized by the app. Team start then
+records `server slots unchanged` and falls back to one slot.
+
+### Parallel work
+
+Research and verification tasks may run together, up to the slot budget.
+Writers are serialized by default because they share one workspace.
+
+With `worktrees` on, the scheduler may start multiple ready writers in the same
+batch, but only when every selected writer names at least one owned file and the
+file sets do not overlap. Each writer runs in its own git worktree; the host
+applies the patches sequentially, commits each as `team: <title>`, and checks the
+main tree is clean before every apply. An apply conflict or dirty main tree
+blocks the run and keeps the worktree for inspection. A writer with no file list
+always runs alone.
+
+On a `--parallel 1` server the batch is still one task at a time. The scheduler
+never starts more members than the slot budget reported by the run.
+
+### Planner JSON repair
+
+The planner is asked for a compact JSON graph. Before falling back to the preset
+graph, the host repairs one common class of delimiter slip in the planner's JSON
+(a stray `]`/`}` or a missing closer). The repair never changes text inside
+strings and is only attempted after a strict parse fails; a repaired plan still
+goes through the same host validation. It is deliberately conservative: a stray
+early close that would drop later tasks, a report cut off mid-token, and a
+truncated tail without a complete last task are rejected and use the preset
+graph. This matters for parallelism: a single typo used to discard a plan that
+already described two independent writers.
+
+Owned-file overlap is normalized before parallel-writer selection: `./a.js`,
+`a.js`, `A.js`, `src\a.js`, `src/a.js` and a `src` directory entry are treated as
+the same path, so two writers cannot be selected for the same file or a file
+inside another writer's directory.
 
 ### Edge0 planner and reviewer
 
@@ -166,9 +207,9 @@ the board and steering stay together.
 
 ## Limits
 
-- Read-only phases run concurrently. Writers are serialized one at a time
-  because they share the workspace; a second writer waits for the first to
-  finish, then sees its report on the board.
+- Read-only phases run concurrently. Writers are serialized unless `worktrees`
+  is on and their file lists are non-empty and disjoint; then they run in
+  parallel worktrees and their patches are applied one at a time.
 - The board updates from saved member metadata; it does not stream every token
   from every member live.
 - The durable runner uses the existing subagent runner and worktrees. It is a
@@ -224,8 +265,13 @@ the board and steering stay together.
 - A worktree-mode project run applied its first two writers as `team:` commits
   and kept `git status` clean; the third writer remained in its own Node test
   harness, which is recorded as a remaining task-level guard risk.
-- Parallel-batch policy, Edge0 planner/reviewer routing, milestone replanning
-  and worktree apply/commit each have deterministic tests.
-- `cargo test`: **251 passed, 5 ignored, 0 failed**; shipped context engine:
+- A live two-writer run planned `t2` (a.txt) and `t3` (b.txt) with no dependency,
+  repaired one stray planner delimiter, started both writers at the same second
+  and finished them 5Ã¢â‚¬â€œ6s later in separate worktrees. `/slots` showed two slots
+  at `n_ctx 51200` during the run; after the run it showed one slot at
+  `n_ctx 102400`. Gate and review both passed.
+- Parallel-batch policy, team slot settings, the slot restore, planner JSON
+  repair and worktree apply/commit each have deterministic tests.
+- `cargo test`: **261 passed, 5 ignored, 0 failed**; shipped context engine:
   **16 Python tests passed**; v2 run project: **23/23** (awaiting audit/port)
   (2026-12-03).

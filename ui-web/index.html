@@ -305,7 +305,7 @@
           <option value="review">review</option>
           <option value="project">project (planner)</option>
         </select>
-        <label class="team-isolate" title="Writers run in isolated git worktrees; needs a clean tree">
+        <label class="team-isolate" title="Writers run in isolated git worktrees; needs a clean tree. Disjoint file sets can then run in parallel">
           <input type="checkbox" id="team-isolate"> worktrees
         </label>
         <label class="team-isolate" title="Run the project planner on Edge0, then swap back to Tiel for writers">
@@ -480,7 +480,16 @@
             <option value="8">8</option>
           </select>
         </label>
+        <label class="field"><span>team server slots</span>
+          <select data-field="team_parallel">
+            <option value="1">1 (serial)</option>
+            <option value="2">2 (default)</option>
+            <option value="3">3</option>
+            <option value="4">4</option>
+          </select>
+        </label>
         <p class="lede">How many <code>task</code> children may run at once. With auto on, the server's reported slots decide, leaving one slot for the parent. Turn auto off to use the number directly. <code>general</code> children each get their own worktree, so they can run together.</p>
+        <p class="lede">Durable team runs restart Tiel with this many server slots and restore one slot when the run ends. Normal chat keeps one slot and the full context.</p>
 
         <div class="gap-12"></div>
 

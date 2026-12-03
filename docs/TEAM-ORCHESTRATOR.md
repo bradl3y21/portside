@@ -43,15 +43,23 @@ one report. It is not enough for a multi-day project:
 - The Team tab start form calls `team_start`; the run is a background thread,
   not an agent turn. Chat no longer has to stay in a "generating" state.
 - The runner executes the preset task graph (`web`, `app`, `review`), passes
-  dependency reports and the board into each task, serializes writers, runs the
-  project gate before review, and keeps the existing subagent guards.
+  dependency reports and the board into each task, runs the project gate before
+  review, and keeps the existing subagent guards.
 - The `project` preset starts with a read-only planner. The planner returns a
   compact JSON graph (ids, titles, phases, dependencies, owned files); the host
   validates it, synthesizes the prompts and acceptance checks, forces read-only
   phases to explore/review agents, and falls back to the `web` preset when the
-  JSON is invalid or truncated. The planner gets an 8192-token output budget.
+  JSON is invalid or truncated. A narrow delimiter repair rescues an unclosed
+  tail that ends at a complete task; a stray early close, a mid-token cut-off
+  and a truncated last task still fall back. The planner gets an 8192-token
+  output budget.
 - Read-only research and verification tasks run in parallel up to the server's
-  slots. A writer always runs alone, so two writers never edit together.
+  slots. With the opt-in `worktrees` mode, ready writers whose non-empty file
+  lists are disjoint also run in parallel worktrees; the host applies their
+  patches one at a time. Shared-workspace writers always run alone.
+- A durable team borrows team server slots (`settings.team_parallel`, default 2,
+  max 4) by restarting the app-owned Tiel server; normal chat keeps one slot and
+  the full context. The run strip shows the slot budget and running count.
 - Planner and review tasks route to a healthy Edge0 server on `settings.e_port`
   when one is running; writers stay on the main Tiel port. Subagent records now
   carry `model` and `port`, shown in the Team/Agents lists.
@@ -150,8 +158,9 @@ loop:
       if all tasks done: supervisor review
       else: block with "dependency cycle or no ready task"
   pick the next batch:
-      - read-only tasks may run in parallel (research/review)
-      - writers run one at a time in task order
+      - read-only tasks may run in parallel
+      - isolated writers with non-empty disjoint files may run in parallel
+      - shared-workspace writers run one at a time in task order
   for each picked task:
       mark Running, save
       run the existing subagent runner with a task prompt
@@ -238,9 +247,13 @@ new task and no new evidence blocks the run instead of spinning.
   consecutive failures (3), supervisor cycles (20), replan passes (3), idle time
   (1 hour).
 - Writers are serialized in the shared workspace by default. The opt-in
-  worktree mode requires a clean tree with a HEAD commit; each writer patch is
-  three-way applied and committed, and a conflict blocks instead of forcing a
-  merge. The main tree is checked clean before every apply.
+  worktree mode requires a clean tree with a HEAD commit; ready writers with
+  non-empty disjoint file lists may run in parallel there, and each patch is
+  three-way applied and committed one at a time. A conflict blocks instead of
+  forcing a merge, and the main tree is checked clean before every apply.
+- A team borrows `settings.team_parallel` server slots (default 2) and restores
+  one slot when it ends. Each slot receives a share of `-c`; the UI shows both
+  the slot budget and the running task count.
 - Gate and approvals remain in force. A blocked run reports the exact command,
   file or decision it needs.
 
@@ -271,8 +284,8 @@ and renders durable state; it does not depend on a model turn being open.
 5. **Done** - `project` planner: compact JSON graph, host validation and prompt
    synthesis, read-only agent enforcement, and preset fallback. Live 8-task run
    ended in `VERDICT: PASS`.
-6. **Done** - parallel read-only research/verify batches, with writers kept
-   serialized.
+6. **Done** - parallel read-only research/verify batches; shared-workspace
+   writers stay serialized.
 7. **Done** - Edge0 planner/reviewer routing on a healthy `settings.e_port`,
    plus `model`/`port` in child records and Team/Agents rows.
 8. **Done** - milestone replanning after a passing `project` review, bounded by
@@ -284,6 +297,9 @@ and renders durable state; it does not depend on a model turn being open.
     writer testing its own harness cannot run for hours without a report.
 11. **Done** - Edge0 planning handoff: stop app-owned Tiel, load Edge0, plan,
     eject Edge0, reload Tiel before writers; failed load restores Tiel.
+12. **Done** - team server slots (`settings.team_parallel`, default 2, restored
+    to 1 at run end), parallel writers with disjoint files in worktree mode,
+    slots/running count in the Team strip, and planner delimiter repair.
 
 ## Next
 

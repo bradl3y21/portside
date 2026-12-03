@@ -242,6 +242,10 @@ pub enum UserEvent {
         model: String,
         reply: mpsc::Sender<Result<(), String>>,
     },
+    TeamParallel {
+        parallel: u32,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
     BrowserJob(app::BrowserJob),
     BrowserIpc {
         page: u64,
@@ -884,6 +888,44 @@ pub fn run(
                             "name": app.model_name,
                             "port": app.port,
                             "edge0": app.is_edge0,
+                        }),
+                    ),
+                );
+            }
+
+            Event::UserEvent(UserEvent::TeamParallel { parallel, reply }) => {
+                let result = app.set_server_parallel(parallel);
+                if result.is_err() && parallel == 1 && app.server_parallel > 1 {
+                    app.pending_parallel_restore = true;
+                }
+                let _ = reply.send(result);
+                eval(
+                    &webview,
+                    event_js(
+                        "status",
+                        &serde_json::json!({
+                            "status": app.status,
+                            "detail": app.detail,
+                        }),
+                    ),
+                );
+                eval(
+                    &webview,
+                    event_js(
+                        "server",
+                        &serde_json::json!({
+                            "ready": app.ready,
+                            "status": app.status,
+                            "detail": app.detail,
+                            "engine": app.engine,
+                            "model": app.s_model,
+                            "profile": app.profile.id,
+                            "origin": app.origin,
+                            "vision": app.vision,
+                            "ctx_max": app.ctx_max.to_string(),
+                            "low_vram": app.low_vram,
+                            "port": app.port,
+                            "slots": app.server_parallel,
                         }),
                     ),
                 );

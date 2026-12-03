@@ -931,7 +931,9 @@
     if (teamRunProgress) {
       teamRunProgress.textContent = `${run.summary || ""}${
         run.isolate_writers ? " · isolated worktrees" : ""
-      }${run.plan_with_edge0 ? " · Edge0 plan" : ""}${run.long_run ? " · long run" : ""}`;
+      }${run.plan_with_edge0 ? " · Edge0 plan" : ""}${run.long_run ? " · long run" : ""}${
+        run.max_parallel ? ` · ${run.max_parallel} slot(s)` : ""
+      }${run.running ? ` · ${run.running} running` : ""}`;
     }
     const tasks = run.tasks || [];
     const current =
@@ -2666,7 +2668,16 @@
     $("#settings-server").textContent = `Server: ${s.detail || "no server"}`;
     $("#settings-server").style.color = s.low_vram ? "var(--amber)" : "var(--muted)";
     $("#server-state").textContent = s.ready
-      ? [s.engine, s.model, `ctx ${s.ctx_max}`, s.origin, s.vram].filter(Boolean).join("  ·  ")
+      ? [
+          s.engine,
+          s.model,
+          `ctx ${s.ctx_max}`,
+          s.slots ? `${s.slots} slot${s.slots === 1 ? "" : "s"}` : "",
+          s.origin,
+          s.vram,
+        ]
+          .filter(Boolean)
+          .join("  ·  ")
       : "server not running";
     updateHint();
   }
