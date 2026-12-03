@@ -77,7 +77,9 @@
     agents: [],
     agentId: "",
     team: [],
-    teamChat: false,    customCommands: [],
+    teamChat: false,
+    teamRun: null,
+    customCommands: [],
     customAgents: [],
     currentAgent: "build",
     processes: [],
@@ -693,6 +695,16 @@
   const teamStartBtn = $("#team-start-btn");
   const teamStatus = $("#team-status");
   const teamComposer = document.querySelector(".team-composer");
+  const teamRun = $("#team-run");
+  const teamRunStatus = $("#team-run-status");
+  const teamRunProgress = $("#team-run-progress");
+  const teamRunTask = $("#team-run-task");
+  const teamRunGate = $("#team-run-gate");
+  const teamPause = $("#team-pause");
+  const teamResume = $("#team-resume");
+  const teamTasks = $("#team-tasks");
+  const teamTaskList = $("#team-task-list");
+  const teamTaskCount = $("#team-task-count");
   let teamMemberId = "";
   let teamSignature = "";
   let teamRefreshTimer = 0;
@@ -840,24 +852,29 @@
 
   function renderTeamChrome() {
     const active = !!state.teamChat;
+    const run = state.teamRun;
+    const runActive = !!(run && (run.status === "running" || run.status === "planning"));
+    const working = state.generating || runActive;
     if (teamStart) teamStart.hidden = active;
     if (teamChatEl) teamChatEl.hidden = false;
     if (teamComposer) teamComposer.hidden = !active;
     if (teamDraft) teamDraft.disabled = !active;
     if (teamSend) {
-      teamSend.disabled = !active || (!state.generating && !(teamDraft && teamDraft.value.trim()));
+      teamSend.disabled = !active || (!working && !(teamDraft && teamDraft.value.trim()));
     }
-    if (teamStop) teamStop.disabled = !active || !state.generating;
+    if (teamStop) teamStop.disabled = !active || !working;
     if (teamStatus) {
       teamStatus.textContent = !active
         ? "no active team"
-        : state.generating
+        : working
           ? "running"
-          : "ready";
+          : run
+            ? run.status
+            : "ready";
     }
     const hint = $("#team-hint");
     if (hint) {
-      hint.textContent = state.generating
+      hint.textContent = working
         ? "Enter steers the running team · Shift+Enter newline"
         : "Enter sends · Shift+Enter newline";
     }
@@ -891,6 +908,88 @@
     if (near) teamChatEl.scrollTop = teamChatEl.scrollHeight;
   }
 
+  function renderTeamRun() {
+    const run = state.teamRun;
+    if (teamRun) teamRun.hidden = !run;
+    if (teamTasks) teamTasks.hidden = !run || !(run.tasks || []).length;
+    if (teamTaskList) teamTaskList.replaceChildren();
+    if (!run) {
+      if (teamRunStatus) teamRunStatus.textContent = "no run";
+      if (teamTaskCount) teamTaskCount.textContent = "";
+      return;
+    }
+    if (teamRunStatus) teamRunStatus.textContent = run.status || "unknown";
+    if (teamRunProgress) teamRunProgress.textContent = run.summary || "";
+    const tasks = run.tasks || [];
+    const current =
+      tasks.find((task) => task.status === "running") ||
+      tasks.find((task) => task.status === "pending");
+    if (teamRunTask) {
+      teamRunTask.textContent = current
+        ? `current: ${current.phase} · ${current.owner} · ${current.title}`
+        : run.status === "done"
+          ? "all tasks done"
+          : run.last_error || "";
+    }
+    if (teamRunGate) {
+      const bits = [];
+      if (run.gate_pending) bits.push("gate pending");
+      else if (run.gate) bits.push((run.gate.split("\n")[0] || "").trim());
+      if (run.review) {
+        const verdict = (run.review.split("\n") || []).find((line) =>
+          line.trim().toUpperCase().startsWith("VERDICT:")
+        );
+        bits.push(verdict || (run.review.split("\n")[0] || "").trim());
+      }
+      if (run.last_error && run.status === "blocked") bits.push(run.last_error);
+      teamRunGate.textContent = bits.filter(Boolean).join(" · ");
+    }
+    if (teamPause) teamPause.disabled = !run.can_pause;
+    if (teamResume) teamResume.disabled = !run.can_resume;
+    if (teamTaskCount) {
+      const done = tasks.filter((task) => task.status === "done").length;
+      teamTaskCount.textContent = `${done}/${tasks.length}`;
+    }
+    if (!teamTaskList) return;
+    for (const task of tasks) {
+      const row = document.createElement("div");
+      row.className = "team-task-row";
+      row.dataset.status = task.status || "pending";
+      row.title = (task.files || []).length
+        ? `files: ${task.files.join(", ")}`
+        : task.report || task.title || "";
+      const status = document.createElement("span");
+      status.className = "task-status";
+      status.textContent = task.status || "pending";
+      const title = document.createElement("span");
+      title.className = "task-title";
+      title.textContent = `${task.phase} · ${task.title}`;
+      const owner = document.createElement("span");
+      owner.className = "task-owner";
+      owner.textContent = `${task.owner}${task.attempts ? ` · try ${task.attempts}` : ""}`;
+      row.append(status, title, owner);
+      row.addEventListener("click", () => {
+        const member = (state.team || []).find(
+          (item) => item.description === `team: ${task.owner}`
+        );
+        if (member) selectTeamMember(member.id);
+      });
+      teamTaskList.append(row);
+    }
+  }
+
+  function refreshTeamRun() {
+    return ipc("team_status")
+      .then((data) => {
+        state.teamRun = data.run || null;
+        if (data.team || data.run) state.teamChat = true;
+        renderTeamRun();
+        renderTeamChrome();
+        return data;
+      })
+      .catch(() => null);
+  }
+
   function startTeam() {
     if (state.generating) {
       setStatus("stop the current turn first", "");
@@ -903,15 +1002,21 @@
     }
     const preset = teamPreset ? teamPreset.value : "web";
     if (teamGoal) teamGoal.value = "";
-    ipc("new_chat")
+    ipc("team_start", { goal, preset })
       .then((d) => {
+        state.teamRun = d.run || null;
+        state.teamChat = true;
         state.entries = d.entries || [];
+        if (d.chat_id) state.chatId = d.chat_id;
+        if (d.chats) setChats(d.chats);
+        if (d.session) setSession(d.session);
+        if (d.meter) setMeter(d.meter);
         setGenerating(false);
         renderTranscript(state.entries);
-        setSession(d.session);
-        setChats(d.chats);
         activate("team");
-        return sendPrompt(`/team ${preset} ${goal}`, true);
+        renderTeamRun();
+        renderTeamChrome();
+        refreshTeam();
       })
       .catch(showError);
   }
@@ -927,12 +1032,26 @@
       teamDraft.value = "";
       teamDraft.style.height = "";
     }
+    const run = state.teamRun;
+    const active = !!(run && (run.status === "running" || run.status === "planning"));
+    if (run && active) {
+      ipc("team_steer", { text })
+        .then((d) => {
+          state.teamRun = d.run || run;
+          renderTeamRun();
+          setStatus("steering queued", "the next team task will read it");
+        })
+        .catch(showError);
+      renderTeamChrome();
+      return;
+    }
     sendPrompt(text, true);
     renderTeamChrome();
   }
 
   function refreshTeam() {
     if (!teamPageVisible()) return;
+    refreshTeamRun();
     ipc("subagents")
       .then((data) => {
         const members = data.children || [];
@@ -1073,9 +1192,18 @@
   });
   $("#team-start-btn")?.addEventListener("click", startTeam);
   $("#team-new")?.addEventListener("click", () => {
+    if (
+      state.teamRun &&
+      (state.teamRun.status === "running" || state.teamRun.status === "planning")
+    ) {
+      setStatus("stop the running team first", "pause or stop it before starting a new chat");
+      return;
+    }
     ipc("new_chat")
       .then((d) => {
         state.entries = d.entries || [];
+        state.teamRun = null;
+        state.teamChat = false;
         draft.value = "";
         setPending(null);
         setGenerating(false);
@@ -1086,6 +1214,7 @@
         setChats(state.chats);
         onServer(d.server);
         activate("team");
+        renderTeamRun();
         renderTeamChrome();
         teamGoal?.focus();
       })
@@ -1114,9 +1243,45 @@
     if (!state.teamChat) return;
     state.stopping = true;
     paintClock();
-    setStatus("stopping team", "waiting for the team to end the turn");
+    setStatus("stopping team", "waiting for the team to end the current task");
     renderTeamChrome();
-    ipc("stop").catch(showError);
+    const cmd = state.teamRun ? "team_stop" : "stop";
+    ipc(cmd)
+      .then((d) => {
+        if (d && d.run) state.teamRun = d.run;
+        renderTeamRun();
+        refreshTeam();
+      })
+      .catch(showError)
+      .finally(() => {
+        state.stopping = false;
+        renderTeamChrome();
+      });
+  });
+
+  teamPause?.addEventListener("click", () => {
+    if (!state.teamRun) return;
+    ipc("team_pause")
+      .then((d) => {
+        state.teamRun = d.run || state.teamRun;
+        renderTeamRun();
+        renderTeamChrome();
+        setStatus("team paused", "resume when ready");
+      })
+      .catch(showError);
+  });
+
+  teamResume?.addEventListener("click", () => {
+    if (!state.teamRun) return;
+    ipc("team_resume")
+      .then((d) => {
+        state.teamRun = d.run || state.teamRun;
+        renderTeamRun();
+        renderTeamChrome();
+        setStatus("team resumed", "");
+        refreshTeam();
+      })
+      .catch(showError);
   });
 
   function scheduleTeamRefresh() {
@@ -4188,6 +4353,14 @@
       setStatus(d.status, d.detail);
     },
 
+    team(d) {
+      if (!d || !d.run_id) return;
+      refreshTeamRun();
+      if (d.status === "done" || d.status === "blocked" || d.status === "failed") {
+        setStatus(`team ${d.status}`, d.detail || "");
+      }
+    },
+
     drag(d) {
       setDragging(d.on);
     },
@@ -4308,6 +4481,7 @@
       .then((d) => {
         applyBoot(d);
         refreshVoice();
+        refreshTeamRun();
       })
       .catch(showError);
   }

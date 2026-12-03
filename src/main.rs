@@ -29,6 +29,7 @@ mod settings;
 mod shells;
 mod store;
 mod subagents;
+mod team;
 mod torrent;
 mod util;
 mod web;

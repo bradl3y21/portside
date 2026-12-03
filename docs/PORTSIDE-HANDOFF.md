@@ -5,7 +5,7 @@
 snapshot is `C:\Users\magnu\Documents\Default Project\portside-public`. It does
 not cover The Quiet Reach, Blender, or any game asset work.
 
-Updated 2026-12-03 after the subagent evidence and team-reviewer repair.
+Updated 2026-12-03 after the durable team orchestrator.
 
 Portside is a local Windows client for local models: one small Rust binary and
 the WebView2 runtime Windows already has. It is a coding console with reviewable
@@ -14,12 +14,12 @@ tools, not an IDE.
 ## Current release
 
 - Public repo: `https://github.com/bradl3y21/portside`
-- Latest release: **v0.1.20** —
-  `https://github.com/bradl3y21/portside/releases/tag/v0.1.20`
+- Latest release: **v0.2.0** —
+  `https://github.com/bradl3y21/portside/releases/tag/v0.2.0`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `a549ee7`; public commit: `670d82a`.
-- `cargo test`: **230 passed, 5 ignored, 0 failed**.
-- Binary: **13,817,344 bytes (13.18 MiB)** of a **30 MB** budget.
+- Source commit: `110cb32`; public commit: TBD.
+- `cargo test`: **233 passed, 5 ignored, 0 failed**.
+- Binary: **14,078,976 bytes (13.43 MiB)** of a **30 MB** budget.
 
 ## Run
 
@@ -54,7 +54,31 @@ opens the Browser / Files / Network split pane.
 | App log | `%LOCALAPPDATA%\llm-client\logs\app.log` |
 | Crash log | `%LOCALAPPDATA%\llm-client\crash.log` |
 
-## Latest session: reviewer and subagent loop repair
+## Latest session: durable team orchestrator
+
+- The Team tab start form now starts a persisted `TeamRun` through `team_start`,
+  not an agent turn. The run is a background thread with a task graph,
+  dependencies, attempts, evidence and a shared board. The phase-based `team`
+  tool remains for chat-driven one-shot teams.
+- A run survives a closed turn and an app restart. Interrupted tasks are
+  recovered as retried tasks; the Team tab auto-resumes when the server is
+  healthy.
+- The runner serializes writers in the shared workspace, runs the project gate
+  before review, and passes dependency reports, the shared board, the last gate
+  result and user steering into each task.
+- A review `FAIL` adds a fix task and a follow-up review; `UNKNOWN` adds a
+  verification task and another review. Cycles, tasks and attempts are bounded.
+  A reviewer that returns no text becomes an explicit `UNKNOWN`, never a pass.
+- The Team tab now shows the run strip, current task, task board and gate/review
+  line, with pause/resume/stop/steer. The existing member cards, diff and apply
+  remain.
+- Verified live on Tiel: a web run finished `VERDICT: PASS`; a second run was
+  killed during review, restarted, auto-resumed (`resume_count: 1`) and finished
+  `PASS`; a review-preset run returned `FAIL`, added `fix-3`, and the follow-up
+  `review-4` passed (`cycles: 2`).
+- `cargo test`: **233 passed, 5 ignored, 0 failed** (2026-12-03).
+
+## Previous session: reviewer and subagent loop repair
 
 - The web-preset reviewer completed on Tiel with `VERDICT: PASS` in a clean
   four-phase run: architect 8s, implementer 29s, frontend 15s, reviewer 57s.
@@ -77,8 +101,8 @@ opens the Browser / Files / Network split pane.
 
 ## Size and tests
 
-- Binary: **13,817,344 bytes (13.18 MiB)** of a **30 MB** budget.
-- `cargo test`: **230 passed, 5 ignored, 0 failed** (2026-12-03).
+- Binary: **14,078,976 bytes (13.43 MiB)** of a **30 MB** budget.
+- `cargo test`: **233 passed, 5 ignored, 0 failed** (2026-12-03).
 
 ## Private publishing
 
@@ -215,11 +239,11 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
   Agents panel with report/transcript, worktree Diff/Apply/Remove and cancel.
   Finished reports inject at the next round or appear as `subagent>` when
   idle. The review gate requires `VERDICT: PASS`. See `docs/SUBAGENTS.md`.
-- Teams: `/team <goal>` or the Team tab starts a team chat. Presets are `web`,
-  `app` and `review`; the host supplies roles and the model passes only goal and
-  preset. Members run in phases (research, serialized writers, review) with a
-  shared report board, live Team board, steering and Stop. Team interaction
-  stays in the Team tab. See `docs/TEAMS.md`.
+- Teams: `/team <goal>` runs the phase-based tool path; the Team tab starts a
+  durable `TeamRun` with a persisted task graph, shared board, gate and review
+  supervisor, pause/resume/stop/steer and restart resume. Presets are `web`,
+  `app` and `review`. Team interaction stays in the Team tab. See
+  `docs/TEAMS.md` and `docs/TEAM-ORCHESTRATOR.md`.
 - MCP: stdio and streamable HTTP servers from `mcp.json` (headers/session IDs,
   JSON or SSE responses), `mcp__<server>__<tool>` in both chat and code,
   deny-by-src policy, and the composer `mcp` chip.
@@ -293,32 +317,43 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
 3. **Edge0 runs long.** The 1024-round absolute ceiling plus a 32-round
    no-progress checkpoint keep a long turn bounded; auto-continue can run up to
    32 mission turns. Compaction is still a single blocking call.
-4. **Reviewer evidence is bounded on purpose.** A reviewer keeps its twelve
-   newest tool results and must report after eight tool rounds. A workspace that
-   needs more evidence gets `UNKNOWN`, not an endless re-read loop.
-5. **The old client crash is unreproduced.** No dump was found. If it recurs,
+4. **A durable team uses one model and one server port for every task.** A
+   mixed Edge0 planner/reviewer plus Tiel workers needs per-child model/port
+   selection, which is not implemented yet.
+5. **Durable runs need the app open.** A closed app is recovered on the next
+   launch and auto-resumes when the Team tab polls and the server is healthy,
+   but a Windows reboot or a long sleep needs the app relaunched. There is no
+   login-task auto-start yet.
+6. **No planner expansion yet.** The graph is the preset plus supervisor
+   fix/verify tasks. A multi-day feature roadmap needs a validated planner that
+   adds tasks; the host preset remains the fallback.
+7. **Read-only batches are sequential in the durable runner.** They are safe to
+   parallelize and are the next throughput improvement; writers stay serialized.
+8. **The old client crash is unreproduced.** No dump was found. If it recurs,
    inspect `%LOCALAPPDATA%\llm-client\logs\app.log`,
    `%LOCALAPPDATA%\llm-client\logs\server-8081.log` and Windows Event Viewer.
 
 ## Next, in order
 
-1. **Long-horizon team orchestrator**: a durable task graph, background runner,
-   resume after app restart and a supervisor loop that turns failed reviews into
-   new bounded tasks. Design: `docs/TEAM-ORCHESTRATOR.md`. The current team is
-   still one synchronous tool call that returns one report.
-2. **Physical Android device pass**; the fake-adb loop passes, but real
+1. **Planner expansion**: turn a planner prompt (or the architect report) into a
+   validated JSON task graph, with the preset as fallback. This is what lets one
+   run cover a multi-day roadmap instead of one preset cycle.
+2. **Parallel read-only batches** in the durable runner; writers stay serialized.
+3. **Per-child model/profile**: Edge0 as planner/reviewer and Tiel as workers
+   needs a second server port and a runner-side selector.
+4. **Worktree isolation** for writers with three-way apply and conflict
+   handling; the shared-workspace path remains the default.
+5. **Physical Android device pass**; the fake-adb loop passes, but real
    rendering, logcat and performance still need hardware.
-3. **LSP rename/code actions/formatters**; diagnostics and navigation exist.
-4. **Grow the eval matrix** to 20–50 tasks and record real-model baselines.
-5. **Deeper semantic map**: LSP symbol ranking is in; tree-sitter/PageRank and
+6. **LSP rename/code actions/formatters**; diagnostics and navigation exist.
+7. **Grow the eval matrix** to 20–50 tasks and record real-model baselines.
+8. **Deeper semantic map**: LSP symbol ranking is in; tree-sitter/PageRank and
    symbol-aware search across files are next.
-6. **Worktree merge conflict handling**; Diff/Apply/Remove exists, but Apply
-   refuses a dirty main tree and has no three-way UI.
-7. **Per-child model/profile and live token counts** in the Agents panel.
-8. **Mission queue**: unfinished missions resume on boot/chat open; a queue
-   that runs multiple missions while the parent chat stays idle is next.
-9. **iOS via remote Mac/CI**; local iOS on Windows is not possible.
-10. **REA provider setup and evidence UI**; the preset exposes 14 core tools and
+9. **Per-child live token counts** in the Agents panel.
+10. **Mission queue**: unfinished missions resume on boot/chat open; a queue
+    that runs multiple missions while the parent chat stays idle is next.
+11. **iOS via remote Mac/CI**; local iOS on Windows is not possible.
+12. **REA provider setup and evidence UI**; the preset exposes 14 core tools and
     a target path, but deep native analysis still needs Hopper/Ghidra/IDA.
 
 ## Rules

@@ -231,6 +231,13 @@ pub enum UserEvent {
         chat: String,
         id: String,
     },
+    TeamDone {
+        project: String,
+        chat: String,
+        run_id: String,
+        status: String,
+        detail: String,
+    },
     BrowserJob(app::BrowserJob),
     BrowserIpc {
         page: u64,
@@ -813,6 +820,43 @@ pub fn run(
                 if app.settings.notify_done {
                     notify_window(&window);
                 }
+            }
+
+            Event::UserEvent(UserEvent::TeamDone {
+                project,
+                chat,
+                run_id,
+                status,
+                detail,
+            }) => {
+                let root = if app.settings.workspace.trim().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    PathBuf::from(&app.settings.workspace)
+                };
+                let _ = crate::hooks::notification(
+                    &root,
+                    &format!("team {status}"),
+                    "team_done",
+                );
+                if app.settings.notify_done
+                    && matches!(status.as_str(), "done" | "blocked" | "failed")
+                {
+                    notify_window(&window);
+                }
+                eval(
+                    &webview,
+                    event_js(
+                        "team",
+                        &serde_json::json!({
+                            "project": project,
+                            "chat": chat,
+                            "run_id": run_id,
+                            "status": status,
+                            "detail": detail,
+                        }),
+                    ),
+                );
             }
 
             Event::UserEvent(UserEvent::Files(paths)) => {

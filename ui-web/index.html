@@ -276,6 +276,19 @@
         <button class="ghost" id="team-new" title="Start a new team chat">+ new</button>
       </div>
 
+      <div class="team-run" id="team-run" hidden>
+        <div class="team-run-main">
+          <span class="team-run-status" id="team-run-status">no run</span>
+          <span class="meta" id="team-run-progress"></span>
+        </div>
+        <div class="team-run-actions">
+          <button class="ghost" id="team-pause" title="Pause after the current task">pause</button>
+          <button class="ghost" id="team-resume" title="Resume the run">resume</button>
+        </div>
+        <div class="team-run-task" id="team-run-task"></div>
+        <div class="team-run-gate" id="team-run-gate"></div>
+      </div>
+
       <div class="team-start" id="team-start">
         <input id="team-goal" placeholder="Team goal: build a landing page, app or site…" autocomplete="off">
         <select id="team-preset" aria-label="Team preset">
@@ -300,6 +313,13 @@
         </div>
 
         <aside class="team-side">
+          <div class="team-tasks" id="team-tasks" hidden>
+            <div class="team-board-head">
+              <span class="section">-- tasks --</span>
+              <span class="meta" id="team-task-count"></span>
+            </div>
+            <div class="team-task-list" id="team-task-list"></div>
+          </div>
           <div class="team-board" id="team-board" hidden>
             <div class="team-board-head">
               <span class="section">-- board --</span>

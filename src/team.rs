@@ -1,0 +1,1319 @@
+//! Durable team runs for long-horizon work.
+//!
+//! A team is not a single tool call. It is a persisted task graph with a
+//! scheduler, a board and a resume point. The runner in `web::app` executes one
+//! bounded task at a time through the existing subagent machinery; this module
+//! owns the state machine so it can survive a closed turn or an app restart.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+use crate::store;
+
+pub const TEAM_VERSION: u32 = 1;
+/// A hard ceiling even if a hand-edited budget asks for more. A task graph
+/// larger than this is almost certainly a planner loop, not a project.
+pub const MAX_TASKS: usize = 500;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    #[default]
+    Planning,
+    Running,
+    Paused,
+    Blocked,
+    Done,
+    Failed,
+    Stopped,
+}
+
+impl RunStatus {
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            RunStatus::Planning | RunStatus::Running | RunStatus::Paused
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    #[default]
+    Pending,
+    Ready,
+    Running,
+    Done,
+    Failed,
+    Blocked,
+    Skipped,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    #[default]
+    Research,
+    Implement,
+    Review,
+    Verify,
+    Fix,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TeamBudget {
+    /// Total wall clock for the run; 0 means no team-level limit.
+    #[serde(default = "default_wall_secs")]
+    pub max_wall_secs: u64,
+    #[serde(default = "default_max_tasks")]
+    pub max_tasks: u32,
+    #[serde(default = "default_attempts")]
+    pub max_attempts_per_task: u32,
+    #[serde(default = "default_failures")]
+    pub max_consecutive_failures: u32,
+    /// Supervisor cycles after the planned tasks are done.
+    #[serde(default = "default_cycles")]
+    pub max_cycles: u32,
+    /// A run with no completed task for this long is blocked.
+    #[serde(default = "default_idle_secs")]
+    pub max_idle_secs: u64,
+}
+
+fn default_wall_secs() -> u64 {
+    7 * 24 * 60 * 60
+}
+fn default_max_tasks() -> u32 {
+    MAX_TASKS as u32
+}
+fn default_attempts() -> u32 {
+    3
+}
+fn default_failures() -> u32 {
+    3
+}
+fn default_cycles() -> u32 {
+    20
+}
+fn default_idle_secs() -> u64 {
+    60 * 60
+}
+
+impl Default for TeamBudget {
+    fn default() -> Self {
+        Self {
+            max_wall_secs: default_wall_secs(),
+            max_tasks: default_max_tasks(),
+            max_attempts_per_task: default_attempts(),
+            max_consecutive_failures: default_failures(),
+            max_cycles: default_cycles(),
+            max_idle_secs: default_idle_secs(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TeamTask {
+    pub id: String,
+    pub title: String,
+    pub phase: Phase,
+    pub agent: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub acceptance: Vec<String>,
+    #[serde(default)]
+    pub status: TaskStatus,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub report: String,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    #[serde(default)]
+    pub started: u64,
+    #[serde(default)]
+    pub finished: u64,
+}
+
+impl TeamTask {
+    pub fn is_writer(&self) -> bool {
+        self.phase == Phase::Implement || self.phase == Phase::Fix
+    }
+
+    pub fn is_ready(&self, done: &HashSet<String>) -> bool {
+        self.status == TaskStatus::Pending
+            && self.depends_on.iter().all(|dep| done.contains(dep))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BoardEntry {
+    pub task: String,
+    pub phase: Phase,
+    pub owner: String,
+    pub summary: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    pub at: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TeamRun {
+    pub id: String,
+    pub project: String,
+    pub chat: String,
+    pub goal: String,
+    pub preset: String,
+    pub workspace: String,
+    #[serde(default)]
+    pub status: RunStatus,
+    pub created: u64,
+    pub updated: u64,
+    #[serde(default)]
+    pub budget: TeamBudget,
+    #[serde(default)]
+    pub tasks: Vec<TeamTask>,
+    #[serde(default)]
+    pub board: Vec<BoardEntry>,
+    #[serde(default)]
+    pub gate: String,
+    #[serde(default)]
+    pub gate_pending: bool,
+    #[serde(default)]
+    pub gate_passed: bool,
+    #[serde(default)]
+    pub review: String,
+    #[serde(default)]
+    pub steering: Vec<String>,
+    #[serde(default)]
+    pub last_error: String,
+    #[serde(default)]
+    pub resume_count: u32,
+    #[serde(default)]
+    pub cycles: u32,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default)]
+    pub last_progress: u64,
+    #[serde(default)]
+    pub version: u32,
+}
+
+impl TeamRun {
+    pub fn new(project: &str, chat: &str, goal: &str, preset: &str, workspace: &str) -> Self {
+        let now = store::now();
+        let preset = match preset {
+            "app" | "review" => preset,
+            _ => "web",
+        };
+        Self {
+            id: new_id(preset),
+            project: project.to_string(),
+            chat: chat.to_string(),
+            goal: goal.trim().to_string(),
+            preset: preset.to_string(),
+            workspace: workspace.to_string(),
+            status: RunStatus::Planning,
+            created: now,
+            updated: now,
+            budget: TeamBudget::default(),
+            tasks: preset_tasks(goal, preset),
+            board: Vec::new(),
+            gate: String::new(),
+            gate_pending: false,
+            gate_passed: false,
+            review: String::new(),
+            steering: Vec::new(),
+            last_error: String::new(),
+            resume_count: 0,
+            cycles: 0,
+            consecutive_failures: 0,
+            last_progress: now,
+            version: TEAM_VERSION,
+        }
+    }
+
+    pub fn task(&self, id: &str) -> Option<&TeamTask> {
+        self.tasks.iter().find(|task| task.id == id)
+    }
+
+    pub fn task_mut(&mut self, id: &str) -> Option<&mut TeamTask> {
+        self.tasks.iter_mut().find(|task| task.id == id)
+    }
+
+    pub fn all_done(&self) -> bool {
+        !self.tasks.is_empty()
+            && self
+                .tasks
+                .iter()
+                .all(|task| matches!(task.status, TaskStatus::Done | TaskStatus::Skipped))
+    }
+
+    pub fn has_blocked(&self) -> bool {
+        self.tasks
+            .iter()
+            .any(|task| task.status == TaskStatus::Blocked)
+    }
+
+    pub fn done_ids(&self) -> HashSet<String> {
+        self.tasks
+            .iter()
+            .filter(|task| matches!(task.status, TaskStatus::Done | TaskStatus::Skipped))
+            .map(|task| task.id.clone())
+            .collect()
+    }
+
+    /// Pick the next work. Read-only tasks may run together; a writer runs
+    /// alone so two tasks cannot edit the shared workspace at once.
+    pub fn next_batch(&self, max_parallel: usize) -> Vec<String> {
+        if self.tasks.iter().any(|task| task.status == TaskStatus::Running) {
+            return Vec::new();
+        }
+        let done = self.done_ids();
+        let ready: Vec<&TeamTask> = self
+            .tasks
+            .iter()
+            .filter(|task| task.is_ready(&done) && task.attempts < self.max_attempts())
+            .collect();
+        if ready.is_empty() {
+            return Vec::new();
+        }
+        if let Some(writer) = ready.iter().find(|task| task.is_writer()) {
+            return vec![writer.id.clone()];
+        }
+        ready
+            .into_iter()
+            .take(max_parallel.clamp(1, 8))
+            .map(|task| task.id.clone())
+            .collect()
+    }
+
+    fn max_attempts(&self) -> u32 {
+        self.budget.max_attempts_per_task.max(1)
+    }
+
+    /// A task that cannot run because a dependency is blocked. Used for the
+    /// blocked reason shown in the Team tab.
+    pub fn blocked_reason(&self) -> String {
+        if self.has_blocked() {
+            let task = self
+                .tasks
+                .iter()
+                .find(|task| task.status == TaskStatus::Blocked)
+                .map(|task| task.title.as_str())
+                .unwrap_or("a task");
+            return format!("{task} is blocked");
+        }
+        let pending = self
+            .tasks
+            .iter()
+            .filter(|task| task.status == TaskStatus::Pending)
+            .count();
+        if pending > 0 {
+            "no ready task; a dependency is blocked or the graph has a cycle".into()
+        } else if self.all_done() {
+            "all tasks are done".into()
+        } else {
+            "the task graph is empty".into()
+        }
+    }
+
+    pub fn budget_exceeded(&self, now: u64) -> Option<String> {
+        if self.budget.max_wall_secs > 0
+            && now.saturating_sub(self.created) >= self.budget.max_wall_secs
+        {
+            return Some(format!(
+                "team wall-clock budget reached ({}s)",
+                self.budget.max_wall_secs
+            ));
+        }
+        if self.budget.max_tasks > 0 && self.tasks.len() as u32 >= self.budget.max_tasks {
+            return Some(format!("team task budget reached ({})", self.budget.max_tasks));
+        }
+        if self.budget.max_cycles > 0 && self.cycles >= self.budget.max_cycles {
+            return Some(format!("team cycle budget reached ({})", self.budget.max_cycles));
+        }
+        if self.budget.max_idle_secs > 0
+            && now.saturating_sub(self.last_progress) >= self.budget.max_idle_secs
+        {
+            return Some(format!(
+                "no task finished for {}s",
+                self.budget.max_idle_secs
+            ));
+        }
+        None
+    }
+
+    pub fn start(&mut self) {
+        self.status = RunStatus::Running;
+        self.updated = store::now();
+        self.last_progress = self.updated;
+    }
+
+    pub fn mark_running(&mut self, id: &str) {
+        if let Some(task) = self.task_mut(id) {
+            task.status = TaskStatus::Running;
+            task.started = store::now();
+            task.attempts += 1;
+            task.finished = 0;
+            task.report.clear();
+        }
+        self.updated = store::now();
+    }
+
+    pub fn finish_task(&mut self, id: &str, report: &str, evidence: Vec<String>) {
+        let now = store::now();
+        let mut entry = None;
+        let mut writer = false;
+        if let Some(task) = self.task_mut(id) {
+            task.status = TaskStatus::Done;
+            task.report = report.trim().to_string();
+            task.evidence.extend(evidence);
+            task.finished = now;
+            writer = task.is_writer();
+            entry = Some(BoardEntry {
+                task: task.id.clone(),
+                phase: task.phase,
+                owner: task.owner.clone(),
+                summary: head_chars(task.report.trim(), 2400),
+                files: task.files.clone(),
+                evidence: task.evidence.clone(),
+                at: now,
+            });
+        }
+        if let Some(entry) = entry {
+            self.board.push(entry);
+        }
+        if writer {
+            self.gate_pending = true;
+        }
+        self.consecutive_failures = 0;
+        self.last_progress = now;
+        self.updated = now;
+    }
+
+    /// A failed attempt either returns to Pending for a bounded retry or
+    /// blocks the task and the run. The caller saves after every call.
+    pub fn fail_task(&mut self, id: &str, report: &str) {
+        let now = store::now();
+        let max = self.max_attempts();
+        let max_failures = self.budget.max_consecutive_failures.max(1);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let failures = self.consecutive_failures;
+        let mut blocked = false;
+        if let Some(task) = self.task_mut(id) {
+            task.report = head_chars(report.trim(), 4000);
+            task.finished = now;
+            if task.attempts < max && failures < max_failures {
+                task.status = TaskStatus::Pending;
+                task.evidence
+                    .push(format!("attempt {} failed: {}", task.attempts, head_chars(report, 600)));
+            } else {
+                task.status = TaskStatus::Blocked;
+                blocked = true;
+            }
+        }
+        if blocked || failures >= max_failures {
+            self.status = RunStatus::Blocked;
+            self.last_error = format!(
+                "team blocked after {} consecutive failure(s): {}",
+                failures,
+                head_chars(report.trim(), 500)
+            );
+        }
+        self.updated = now;
+    }
+
+    pub fn block(&mut self, reason: &str) {
+        self.status = RunStatus::Blocked;
+        self.last_error = reason.trim().to_string();
+        self.updated = store::now();
+    }
+
+    pub fn complete(&mut self, review: &str) {
+        self.status = RunStatus::Done;
+        self.review = review.trim().to_string();
+        self.updated = store::now();
+        self.last_progress = self.updated;
+    }
+
+    pub fn push_steering(&mut self, text: &str) -> bool {
+        let text = text.trim();
+        if text.is_empty() || self.steering.iter().any(|old| old == text) {
+            return false;
+        }
+        self.steering.push(head_chars(text, 4000));
+        if self.steering.len() > 50 {
+            let drop = self.steering.len() - 50;
+            self.steering.drain(..drop);
+        }
+        self.updated = store::now();
+        true
+    }
+
+    pub fn steering_text(&self) -> String {
+        self.steering.join("\n\n")
+    }
+
+    pub fn record_gate(&mut self, text: &str, passed: bool) {
+        self.gate = text.trim().to_string();
+        self.gate_passed = passed;
+        self.gate_pending = false;
+        let now = store::now();
+        self.board.push(BoardEntry {
+            task: "gate".into(),
+            phase: Phase::Verify,
+            owner: "host".into(),
+            summary: head_chars(text.trim(), 2400),
+            files: Vec::new(),
+            evidence: vec![if passed { "gate pass" } else { "gate fail" }.into()],
+            at: now,
+        });
+        self.updated = now;
+    }
+
+    pub fn last_writer_id(&self) -> Option<String> {
+        self.tasks
+            .iter()
+            .rev()
+            .find(|task| task.is_writer())
+            .map(|task| task.id.clone())
+    }
+
+    pub fn pause(&mut self, reason: &str) {
+        if self.status.is_active() {
+            self.status = RunStatus::Paused;
+            self.last_error = reason.trim().to_string();
+            self.updated = store::now();
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.status = RunStatus::Stopped;
+        self.updated = store::now();
+    }
+
+    /// Mark tasks left Running by a closed process as interrupted. On resume
+    /// they return to Pending and count the interrupted attempt.
+    pub fn recover(&mut self) -> usize {
+        let mut count = 0;
+        for task in &mut self.tasks {
+            if task.status == TaskStatus::Running {
+                task.status = TaskStatus::Pending;
+                task.evidence.push("interrupted by app exit".into());
+                count += 1;
+            }
+        }
+        if self.status == RunStatus::Running || self.status == RunStatus::Planning {
+            self.status = RunStatus::Paused;
+            self.last_error = if count > 0 {
+                format!("{count} task(s) interrupted; ready to resume")
+            } else {
+                "app closed while the team was active".into()
+            };
+            self.resume_count = self.resume_count.saturating_add(1);
+        }
+        self.updated = store::now();
+        count
+    }
+
+    #[allow(dead_code)]
+    pub fn add_task(&mut self, mut task: TeamTask) -> Result<String, String> {
+        if self.tasks.len() >= MAX_TASKS {
+            return Err(format!("team task limit reached ({MAX_TASKS})"));
+        }
+        if task.id.trim().is_empty() {
+            task.id = self.next_id("task");
+        }
+        if self.tasks.iter().any(|old| old.id == task.id) {
+            task.id = self.next_id(&task.id);
+        }
+        let id = task.id.clone();
+        self.tasks.push(task);
+        self.updated = store::now();
+        Ok(id)
+    }
+
+    fn next_id(&self, prefix: &str) -> String {
+        let mut n = self.tasks.len() + 1;
+        loop {
+            let id = format!("{prefix}-{n}");
+            if !self.tasks.iter().any(|task| task.id == id) {
+                return id;
+            }
+            n += 1;
+        }
+    }
+
+    pub fn add_fix_task(
+        &mut self,
+        title: &str,
+        prompt: &str,
+        depends_on: &[String],
+        files: &[String],
+        acceptance: &[String],
+    ) -> Result<String, String> {
+        let id = self.next_id("fix");
+        self.tasks.push(TeamTask {
+            id: id.clone(),
+            title: title.to_string(),
+            phase: Phase::Fix,
+            agent: "general".into(),
+            prompt: prompt.to_string(),
+            depends_on: depends_on.to_vec(),
+            files: files.to_vec(),
+            acceptance: acceptance.to_vec(),
+            status: TaskStatus::Pending,
+            attempts: 0,
+            owner: "fixer".into(),
+            report: String::new(),
+            evidence: Vec::new(),
+            started: 0,
+            finished: 0,
+        });
+        self.cycles = self.cycles.saturating_add(1);
+        self.updated = store::now();
+        Ok(id)
+    }
+
+    /// Add the next reviewer after a fix or a failed review. Keeps the
+    /// supervisor loop explicit in the task graph.
+    pub fn add_review_task(&mut self, depends_on: &[String], goal: &str) -> Result<String, String> {
+        let id = self.next_id("review");
+        self.tasks.push(TeamTask {
+            id: id.clone(),
+            title: "review the finished run".into(),
+            phase: Phase::Review,
+            agent: "review".into(),
+            prompt: review_prompt(goal),
+            depends_on: depends_on.to_vec(),
+            files: Vec::new(),
+            acceptance: vec![
+                "Return VERDICT: PASS, VERDICT: FAIL or VERDICT: UNKNOWN".into(),
+                "Cite files and lines for every finding".into(),
+            ],
+            status: TaskStatus::Pending,
+            attempts: 0,
+            owner: "reviewer".into(),
+            report: String::new(),
+            evidence: Vec::new(),
+            started: 0,
+            finished: 0,
+        });
+        self.cycles = self.cycles.saturating_add(1);
+        self.updated = store::now();
+        Ok(id)
+    }
+
+    /// A read-only evidence task used when a review returns UNKNOWN.
+    pub fn add_verify_task(
+        &mut self,
+        title: &str,
+        prompt: &str,
+        depends_on: &[String],
+    ) -> Result<String, String> {
+        let id = self.next_id("verify");
+        self.tasks.push(TeamTask {
+            id: id.clone(),
+            title: title.to_string(),
+            phase: Phase::Verify,
+            agent: "explore".into(),
+            prompt: prompt.to_string(),
+            depends_on: depends_on.to_vec(),
+            files: Vec::new(),
+            acceptance: vec![
+                "Return exact paths, commands and results".into(),
+                "Do not edit files".into(),
+            ],
+            status: TaskStatus::Pending,
+            attempts: 0,
+            owner: "verifier".into(),
+            report: String::new(),
+            evidence: Vec::new(),
+            started: 0,
+            finished: 0,
+        });
+        self.cycles = self.cycles.saturating_add(1);
+        self.updated = store::now();
+        Ok(id)
+    }
+
+    /// Validate ids, dependencies, cycles and the task ceiling. The planner
+    /// output is untrusted; a bad graph must fall back, not run.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.tasks.is_empty() {
+            return Err("team has no tasks".into());
+        }
+        if self.tasks.len() > MAX_TASKS {
+            return Err(format!("team has more than {MAX_TASKS} tasks"));
+        }
+        let mut ids = HashSet::new();
+        for task in &self.tasks {
+            if task.id.trim().is_empty() {
+                return Err("a task has an empty id".into());
+            }
+            if !ids.insert(task.id.clone()) {
+                return Err(format!("duplicate task id {}", task.id));
+            }
+        }
+        for task in &self.tasks {
+            for dep in &task.depends_on {
+                if dep == &task.id {
+                    return Err(format!("task {} depends on itself", task.id));
+                }
+                if !ids.contains(dep) {
+                    return Err(format!("task {} depends on unknown {dep}", task.id));
+                }
+            }
+        }
+        let mut by_id: HashMap<&str, &TeamTask> = HashMap::new();
+        for task in &self.tasks {
+            by_id.insert(task.id.as_str(), task);
+        }
+        let mut visiting = HashSet::new();
+        let mut visited = HashSet::new();
+        for task in &self.tasks {
+            visit(&task.id, &by_id, &mut visiting, &mut visited)?;
+        }
+        Ok(())
+    }
+
+    /// Compact board text for a task prompt. Direct dependencies are returned
+    /// separately in full by `dependency_context`.
+    pub fn board_context(&self, limit: usize) -> String {
+        if self.board.is_empty() {
+            return "(no teammate has reported yet)".into();
+        }
+        let start = self.board.len().saturating_sub(limit.clamp(1, 32));
+        let mut out = String::new();
+        for entry in &self.board[start..] {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(&format!(
+                "## {} ({}, {})\n{}",
+                entry.task,
+                entry.owner,
+                phase_name(entry.phase),
+                head_chars(entry.summary.trim(), 1800)
+            ));
+            if !entry.files.is_empty() {
+                out.push_str(&format!("\nfiles: {}", entry.files.join(", ")));
+            }
+        }
+        out
+    }
+
+    pub fn dependency_context(&self, task: &TeamTask) -> String {
+        let mut out = String::new();
+        for dep in &task.depends_on {
+            let Some(done) = self.task(dep) else {
+                continue;
+            };
+            if done.status != TaskStatus::Done {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(&format!(
+                "## {} ({})\n{}",
+                done.id,
+                done.owner,
+                head_chars(done.report.trim(), 5000)
+            ));
+        }
+        if out.is_empty() {
+            "(no dependency report yet)".into()
+        } else {
+            out
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        let done = self
+            .tasks
+            .iter()
+            .filter(|task| task.status == TaskStatus::Done)
+            .count();
+        let running = self
+            .tasks
+            .iter()
+            .filter(|task| task.status == TaskStatus::Running)
+            .count();
+        let blocked = self
+            .tasks
+            .iter()
+            .filter(|task| task.status == TaskStatus::Blocked)
+            .count();
+        let pending = self
+            .tasks
+            .iter()
+            .filter(|task| task.status == TaskStatus::Pending)
+            .count();
+        format!(
+            "{} · {done}/{} done · {running} running · {pending} pending · {blocked} blocked",
+            run_status_name(self.status),
+            self.tasks.len()
+        )
+    }
+}
+
+fn visit<'a>(
+    id: &'a str,
+    by_id: &HashMap<&'a str, &'a TeamTask>,
+    visiting: &mut HashSet<&'a str>,
+    visited: &mut HashSet<&'a str>,
+) -> Result<(), String> {
+    if visited.contains(id) {
+        return Ok(());
+    }
+    if !visiting.insert(id) {
+        return Err(format!("dependency cycle at {id}"));
+    }
+    if let Some(task) = by_id.get(id) {
+        for dep in &task.depends_on {
+            visit(dep, by_id, visiting, visited)?;
+        }
+    }
+    visiting.remove(id);
+    visited.insert(id);
+    Ok(())
+}
+
+pub fn preset_tasks(goal: &str, preset: &str) -> Vec<TeamTask> {
+    let goal = if goal.trim().is_empty() {
+        "Build the requested app or website"
+    } else {
+        goal.trim()
+    };
+    let research = task(
+        "research",
+        "research the workspace and plan",
+        Phase::Research,
+        "explore",
+        "architect",
+        research_prompt(goal),
+        &[],
+        &[],
+    );
+    let mut tasks = vec![research];
+    match preset {
+        "review" => {
+            tasks.push(task(
+                "review",
+                "review the workspace",
+                Phase::Review,
+                "review",
+                "reviewer",
+                review_prompt(goal),
+                &["research"],
+                &[],
+            ));
+        }
+        "app" => {
+            tasks.push(task(
+                "implement",
+                "implement the core",
+                Phase::Implement,
+                "general",
+                "implementer",
+                implement_prompt(goal),
+                &["research"],
+                &[],
+            ));
+            tasks.push(task(
+                "backend",
+                "add the data and server layer",
+                Phase::Implement,
+                "general",
+                "backend",
+                backend_prompt(goal),
+                &["implement"],
+                &[],
+            ));
+            tasks.push(task(
+                "tester",
+                "validate the app end to end",
+                Phase::Implement,
+                "general",
+                "tester",
+                tester_prompt(goal),
+                &["backend"],
+                &[],
+            ));
+            tasks.push(task(
+                "review",
+                "review the finished app",
+                Phase::Review,
+                "review",
+                "reviewer",
+                review_prompt(goal),
+                &["implement", "backend", "tester"],
+                &[],
+            ));
+        }
+        _ => {
+            tasks.push(task(
+                "implement",
+                "implement the core page",
+                Phase::Implement,
+                "general",
+                "implementer",
+                implement_prompt(goal),
+                &["research"],
+                &[],
+            ));
+            tasks.push(task(
+                "frontend",
+                "build the user-facing page",
+                Phase::Implement,
+                "general",
+                "frontend",
+                frontend_prompt(goal),
+                &["implement"],
+                &[],
+            ));
+            tasks.push(task(
+                "review",
+                "review the finished page",
+                Phase::Review,
+                "review",
+                "reviewer",
+                review_prompt(goal),
+                &["implement", "frontend"],
+                &[],
+            ));
+        }
+    }
+    tasks
+}
+
+#[allow(clippy::too_many_arguments)]
+fn task(
+    id: &str,
+    title: &str,
+    phase: Phase,
+    agent: &str,
+    owner: &str,
+    prompt: String,
+    depends_on: &[&str],
+    files: &[&str],
+) -> TeamTask {
+    TeamTask {
+        id: id.into(),
+        title: title.into(),
+        phase,
+        agent: agent.into(),
+        prompt,
+        depends_on: depends_on.iter().map(|dep| dep.to_string()).collect(),
+        files: files.iter().map(|file| file.to_string()).collect(),
+        acceptance: Vec::new(),
+        status: TaskStatus::Pending,
+        attempts: 0,
+        owner: owner.into(),
+        report: String::new(),
+        evidence: Vec::new(),
+        started: 0,
+        finished: 0,
+    }
+}
+
+pub fn research_prompt(goal: &str) -> String {
+    format!(
+        "Inspect the workspace for this team goal: {goal}. Return the existing structure, the file \
+         layout you recommend, the implementation order, the acceptance checks, and the exact files \
+         each implementer should own. Do not edit."
+    )
+}
+
+pub fn implement_prompt(goal: &str) -> String {
+    format!(
+        "Implement the core of this team goal: {goal}. Work in the shared workspace. Build the \
+         smallest complete working version, keep files self-contained, and run the narrowest \
+         available check. Do not touch files outside your assigned area."
+    )
+}
+
+pub fn frontend_prompt(goal: &str) -> String {
+    format!(
+        "Build the user-facing page for this team goal: {goal}. Own HTML/CSS/JS or the equivalent \
+         frontend files, make it responsive and accessible, and check the result in the local \
+         preview when available."
+    )
+}
+
+pub fn backend_prompt(goal: &str) -> String {
+    format!(
+        "Add the data, server or persistence layer needed for this team goal: {goal}. Own only \
+         backend or data files. Keep the API small and document every route. Run the narrowest \
+         available check."
+    )
+}
+
+pub fn tester_prompt(goal: &str) -> String {
+    format!(
+        "Validate this team goal end to end: {goal}. Inspect the implementation, add or run the \
+         narrowest tests and gate command, and report exact failures. Fix only test files unless \
+         the failure is a one-line integration issue."
+    )
+}
+
+pub fn review_prompt(goal: &str) -> String {
+    format!(
+        "Review the finished workspace for this team goal: {goal}. Check correctness, missing \
+         acceptance checks, accessibility and security risks in severity order. Do not edit. Always \
+         return a non-empty report that starts with VERDICT: PASS, VERDICT: FAIL or VERDICT: \
+         UNKNOWN, then your findings; if you agree with the board, say so explicitly."
+    )
+}
+
+pub fn run_status_name(status: RunStatus) -> &'static str {
+    match status {
+        RunStatus::Planning => "planning",
+        RunStatus::Running => "running",
+        RunStatus::Paused => "paused",
+        RunStatus::Blocked => "blocked",
+        RunStatus::Done => "done",
+        RunStatus::Failed => "failed",
+        RunStatus::Stopped => "stopped",
+    }
+}
+
+pub fn phase_name(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Research => "research",
+        Phase::Implement => "implement",
+        Phase::Review => "review",
+        Phase::Verify => "verify",
+        Phase::Fix => "fix",
+    }
+}
+
+pub fn task_status_name(status: TaskStatus) -> &'static str {
+    match status {
+        TaskStatus::Pending => "pending",
+        TaskStatus::Ready => "ready",
+        TaskStatus::Running => "running",
+        TaskStatus::Done => "done",
+        TaskStatus::Failed => "failed",
+        TaskStatus::Blocked => "blocked",
+        TaskStatus::Skipped => "skipped",
+    }
+}
+
+fn head_chars(text: &str, cap: usize) -> String {
+    let mut out: String = text.chars().take(cap).collect();
+    if text.chars().count() > cap {
+        out.push('…');
+    }
+    out
+}
+
+fn new_id(preset: &str) -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "team-{}-{preset}-{}",
+        store::now(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+pub fn dir(project: &str) -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
+    dir_at(Path::new(&base), project)
+}
+
+pub fn dir_at(base: &Path, project: &str) -> PathBuf {
+    let dir = base
+        .join("llm-client")
+        .join("projects")
+        .join(project)
+        .join("teams");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn save(run: &TeamRun) -> Result<(), String> {
+    save_at(&dir(&run.project), run)
+}
+
+pub fn load(project: &str, id: &str) -> Option<TeamRun> {
+    load_at(&dir(project), id)
+}
+
+pub fn list(project: &str) -> Vec<TeamRun> {
+    list_at(&dir(project))
+}
+
+pub fn for_chat(project: &str, chat: &str) -> Option<TeamRun> {
+    list(project)
+        .into_iter()
+        .filter(|run| run.chat == chat)
+        .max_by_key(|run| run.updated)
+}
+
+pub fn active(project: &str) -> Vec<TeamRun> {
+    list(project)
+        .into_iter()
+        .filter(|run| run.status.is_active())
+        .collect()
+}
+
+/// Mark every run left active by a closed process as paused and interrupted.
+/// Returns the runs the caller may auto-resume.
+#[allow(dead_code)]
+pub fn recover(project: &str) -> Vec<TeamRun> {
+    let mut out = Vec::new();
+    for mut run in list(project) {
+        if !run.status.is_active() {
+            continue;
+        }
+        run.recover();
+        let _ = save(&run);
+        out.push(run);
+    }
+    out
+}
+
+fn save_at(dir: &Path, run: &TeamRun) -> Result<(), String> {
+    if !valid_id(&run.id) {
+        return Err("invalid team id".into());
+    }
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let body = serde_json::to_string_pretty(run).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{}.json", run.id));
+    let backup = dir.join(format!("{}.json.bak", run.id));
+    if path.exists() {
+        let _ = fs::copy(&path, &backup);
+    }
+    let tmp = dir.join(format!("{}.json.tmp", run.id));
+    fs::write(&tmp, body).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    if path.exists() {
+        fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    fs::rename(&tmp, &path).map_err(|e| {
+        format!(
+            "{}: {e}; previous state is in {}",
+            path.display(),
+            backup.display()
+        )
+    })
+}
+
+fn load_at(dir: &Path, id: &str) -> Option<TeamRun> {
+    if !valid_id(id) {
+        return None;
+    }
+    let path = dir.join(format!("{id}.json"));
+    if let Ok(body) = fs::read_to_string(&path) {
+        if let Ok(run) = serde_json::from_str::<TeamRun>(body.trim_start_matches('\u{feff}')) {
+            return Some(run);
+        }
+    }
+    let backup = dir.join(format!("{id}.json.bak"));
+    let body = fs::read_to_string(backup).ok()?;
+    serde_json::from_str(body.trim_start_matches('\u{feff}')).ok()
+}
+
+fn list_at(dir: &Path) -> Vec<TeamRun> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.ends_with(".json") || name.ends_with(".tmp") || name.ends_with(".bak") {
+            continue;
+        }
+        let Ok(body) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        if let Ok(run) = serde_json::from_str::<TeamRun>(body.trim_start_matches('\u{feff}')) {
+            out.push(run);
+        }
+    }
+    out.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.id.cmp(&b.id)));
+    out
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 120
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "portside-team-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample(goal: &str, preset: &str) -> TeamRun {
+        let mut run = TeamRun::new("p-team", "chat-team", goal, preset, "C:\\work");
+        run.id = format!("team-test-{preset}");
+        run
+    }
+
+    #[test]
+    fn web_preset_waits_for_research_then_writers() {
+        let mut run = sample("coffee shop", "web");
+        assert!(run.validate().is_ok());
+        assert_eq!(run.next_batch(4), vec!["research"]);
+        run.mark_running("research");
+        run.finish_task("research", "plan", vec!["ok".into()]);
+        assert_eq!(run.next_batch(4), vec!["implement"]);
+        run.mark_running("implement");
+        run.finish_task("implement", "core", vec![]);
+        assert_eq!(run.next_batch(4), vec!["frontend"]);
+        run.mark_running("frontend");
+        run.finish_task("frontend", "page", vec![]);
+        assert_eq!(run.next_batch(4), vec!["review"]);
+    }
+
+    #[test]
+    fn a_writer_never_runs_beside_another_task() {
+        let mut run = sample("app", "web");
+        run.tasks.push(task(
+            "audit",
+            "audit the plan",
+            Phase::Research,
+            "explore",
+            "researcher",
+            "look".into(),
+            &["research"],
+            &[],
+        ));
+        assert_eq!(run.next_batch(8), vec!["research"]);
+        run.mark_running("research");
+        run.finish_task("research", "plan", vec![]);
+        // implement is a writer; the ready audit task must wait for it.
+        assert_eq!(run.next_batch(8), vec!["implement"]);
+    }
+
+    #[test]
+    fn failures_retry_then_block() {
+        let mut run = sample("app", "review");
+        run.mark_running("research");
+        run.fail_task("research", "first failure");
+        assert_eq!(run.task("research").unwrap().status, TaskStatus::Pending);
+        run.mark_running("research");
+        run.fail_task("research", "second failure");
+        assert_eq!(run.task("research").unwrap().status, TaskStatus::Pending);
+        run.mark_running("research");
+        run.fail_task("research", "third failure");
+        assert_eq!(run.task("research").unwrap().status, TaskStatus::Blocked);
+        assert_eq!(run.status, RunStatus::Blocked);
+        assert!(run.last_error.contains("blocked"));
+    }
+
+    #[test]
+    fn a_dependency_cycle_is_rejected() {
+        let mut run = sample("app", "web");
+        run.tasks[0].depends_on = vec!["review".into()];
+        assert!(run.validate().unwrap_err().contains("cycle"));
+    }
+
+    #[test]
+    fn state_round_trips_with_a_backup() {
+        let base = temp("roundtrip");
+        let dir = dir_at(&base, "p-team");
+        let mut run = sample("app", "web");
+        run.mark_running("research");
+        run.finish_task("research", "plan text", vec!["evidence".into()]);
+        save_at(&dir, &run).unwrap();
+        let loaded = load_at(&dir, "team-test-web").unwrap();
+        assert_eq!(loaded.goal, "app");
+        assert_eq!(loaded.task("research").unwrap().status, TaskStatus::Done);
+        assert_eq!(loaded.board.len(), 1);
+
+        run.goal = "changed".into();
+        save_at(&dir, &run).unwrap();
+        assert!(dir.join("team-test-web.json.bak").exists());
+        assert_eq!(load_at(&dir, "team-test-web").unwrap().goal, "changed");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn interrupted_runs_recover_as_paused() {
+        let base = temp("recover");
+        let dir = dir_at(&base, "p-team");
+        let mut run = sample("app", "web");
+        run.start();
+        run.mark_running("research");
+        save_at(&dir, &run).unwrap();
+        let mut loaded = load_at(&dir, "team-test-web").unwrap();
+        assert_eq!(loaded.recover(), 1);
+        assert_eq!(loaded.status, RunStatus::Paused);
+        assert_eq!(loaded.task("research").unwrap().status, TaskStatus::Pending);
+        assert_eq!(loaded.task("research").unwrap().attempts, 1);
+        assert!(loaded.last_error.contains("interrupted"));
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn budget_stops_a_run_that_makes_no_progress() {
+        let mut run = sample("app", "web");
+        run.last_progress = 100;
+        run.budget.max_idle_secs = 60;
+        assert!(run.budget_exceeded(170).is_some());
+        assert!(run.budget_exceeded(150).is_none());
+        run.budget.max_tasks = 2;
+        assert!(run.budget_exceeded(100).is_some());
+    }
+
+    #[test]
+    fn fix_and_review_tasks_extend_the_graph() {
+        let mut run = sample("app", "web");
+        for id in ["research", "implement", "frontend", "review"] {
+            run.mark_running(id);
+            run.finish_task(id, "done", vec![]);
+        }
+        assert!(run.all_done());
+        let fix = run
+            .add_fix_task("fix review", "fix it", &["review".into()], &[], &[])
+            .unwrap();
+        let review = run.add_review_task(&[fix.clone()], "app").unwrap();
+        assert!(run.validate().is_ok());
+        assert_eq!(run.next_batch(4), vec![fix.clone()]);
+        run.mark_running(&fix);
+        run.finish_task(&fix, "fixed", vec![]);
+        assert_eq!(run.next_batch(4), vec![review]);
+    }
+
+    #[test]
+    fn board_context_carries_files_and_evidence() {
+        let mut run = sample("app", "web");
+        run.tasks[0].files = vec!["index.html".into()];
+        run.mark_running("research");
+        run.finish_task("research", "a plan", vec!["evidence".into()]);
+        let board = run.board_context(4);
+        assert!(board.contains("research"));
+        assert!(board.contains("a plan"));
+        assert!(board.contains("index.html"));
+        let deps = run.dependency_context(&run.tasks[1]);
+        assert!(deps.contains("a plan"));
+    }
+}

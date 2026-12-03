@@ -60,6 +60,31 @@ implementation and a final review. Empty phases are skipped. After the team
 returns, the lead still inspects the result, runs the gate and asks for its own
 independent review.
 
+## Durable team runs (v1)
+
+The Team tab start form starts a **durable run** through `team_start`; it does
+not rely on the lead model calling `team`. The run is a persisted `TeamRun`
+with a task graph and a background runner, so it survives a closed turn and an
+app restart. The chat `/team` command remains the model-driven path.
+
+- Tasks have a phase, agent, owner, dependencies, files, acceptance checks,
+  attempts, report and evidence.
+- The host scheduler runs ready tasks. Writers run one at a time in the shared
+  workspace; read-only tasks may be picked in a batch.
+- Every task prompt gets the goal, its dependency reports, the shared board,
+  the last gate result and the user's steering.
+- The project gate runs before the first review. A gate failure adds a fix task;
+  a review `VERDICT: FAIL` adds a fix and another review; `UNKNOWN` adds a
+  read-only verification task. Cycle and task budgets bound the loop.
+- A run left active by a closed app is marked interrupted on the next Team tab
+  poll and auto-resumed when the server is healthy. The interrupted task is
+  retried with its attempt recorded.
+- The run strip in the Team tab shows status, current task, gate/review, a task
+  list and pause/resume/stop; the composer queues steering for the next task.
+
+The old phase-based `team` tool still runs one research -> implement -> review
+cycle in the chat. The durable runner is the long-horizon path.
+
 ## Team view
 
 The **Team** tab in the main shell lists the current chat's members. Select a
@@ -79,10 +104,12 @@ the board and steering stay together.
   finish, then sees its report on the board.
 - The board updates from saved member metadata; it does not stream every token
   from every member live.
-- There is no separate team process or remote worker pool. The team uses the
-  existing subagent runner, worktrees and gate.
+- The durable runner uses the existing subagent runner and worktrees. It is a
+  background thread in the app, not a separate team process or remote worker
+  pool.
 - The lead model still chooses whether to call `team`; `/team` strongly shapes
-  that choice but does not fake a team result.
+  that choice but does not fake a team result. The Team tab start form does not
+  depend on that choice.
 
 ## Verification
 
@@ -104,4 +131,10 @@ the board and steering stay together.
 - Browser tool activity and a background `browser_screenshot` ran while the
   Team tab stayed active. The native browser was hidden offscreen for capture
   and the screenshot file was written.
-- `cargo test`: **230 passed, 5 ignored, 0 failed** (2026-12-03).
+- A durable web run started from the Team tab completed research -> implement
+  -> frontend -> gate -> review with `VERDICT: PASS` without an agent turn; the
+  Team tab showed the run strip, current task and task board.
+- That run was then killed during review, the app was restarted, and the run
+  recovered the interrupted task (`resume_count: 1`) and finished with
+  `VERDICT: PASS` once the server was healthy.
+- `cargo test`: **233 passed, 5 ignored, 0 failed** (2026-12-03).

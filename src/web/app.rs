@@ -9,7 +9,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -38,6 +38,7 @@ use crate::server;
 use crate::settings::{self, Settings};
 use crate::store;
 use crate::subagents;
+use crate::team;
 use crate::util;
 use crate::workspace::{self, Workspace};
 
@@ -158,6 +159,17 @@ const SUBAGENT_WRITER_STALL_ROUNDS: u32 = 10;
 /// removes the tools for the final turn, so a read-only review cannot loop
 /// forever or finish with an empty answer.
 const REVIEW_TOOL_ROUNDS: u32 = 8;
+/// A durable team runner is controlled with a small atomic flag. Pause and stop
+/// work between tasks, so a task always writes its report before the runner
+/// yields.
+const TEAM_RUN: u8 = 0;
+const TEAM_PAUSE: u8 = 1;
+const TEAM_STOP: u8 = 2;
+
+fn team_controls() -> &'static Mutex<HashMap<String, TeamControl>> {
+    static CONTROLS: OnceLock<Mutex<HashMap<String, TeamControl>>> = OnceLock::new();
+    CONTROLS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 /// Hard cap for concurrent `task` children. The user setting chooses the
 /// actual value; this is the safety ceiling even if a settings file is edited
 /// by hand.
@@ -4029,6 +4041,27 @@ fn review_report_only(review: bool, round: u32) -> bool {
     review && round >= REVIEW_TOOL_ROUNDS
 }
 
+/// A review that is out of tool rounds, or that already returned an empty
+/// message once, must not spend its whole output budget on reasoning. The next
+/// request disables the thinking pass so the report itself is generated.
+fn review_forces_no_think(review: bool, report_only: bool, empty_retries: u8) -> bool {
+    review && (report_only || empty_retries >= 1)
+}
+
+/// A reviewer that still returns nothing gets an explicit UNKNOWN. This is not
+/// a pass and the team supervisor will treat it as missing evidence.
+fn review_empty_fallback(reasoning: &str) -> String {
+    let detail = if reasoning.trim().is_empty() {
+        "returned no text"
+    } else {
+        "returned reasoning but no final text"
+    };
+    format!(
+        "VERDICT: UNKNOWN\nThe reviewer model {detail} after two retries. No review was accepted \
+         for this attempt."
+    )
+}
+
 /// Tool arguments arrive with keys in whatever order the model chose. Sorting
 /// them makes `{"path":"a","limit":2}` and `{"limit":2,"path":"a"}` compare as
 /// the same call, so the repeated-call guard sees the loop.
@@ -4330,14 +4363,17 @@ fn run_subagent(
         } else {
             Some(&tools)
         };
+        let turn_no_think =
+            no_think || review_forces_no_think(review, report_only, empty_retries);
+        let turn_think_budget = if turn_no_think { None } else { think_budget };
         let turn = match chat::stream_turn(
             port,
             &view,
             profile.temperature,
             Some(4096),
             round_tools,
-            no_think,
-            think_budget,
+            turn_no_think,
+            turn_think_budget,
             Some(cancel.clone()),
             |_, _| {},
         ) {
@@ -4386,10 +4422,12 @@ fn run_subagent(
                     continue;
                 }
                 save_child_transcript(project, chat, child_id, &msgs);
-                return finish_subagent_report(
-                    "subagent failed: empty report".into(),
-                    worktree.as_deref(),
-                );
+                let fallback = if review {
+                    review_empty_fallback(&turn.reasoning)
+                } else {
+                    "subagent failed: empty report".into()
+                };
+                return finish_subagent_report(fallback, worktree.as_deref());
             }
             msgs.push(Msg::assistant(clean.clone()));
             save_child_transcript(project, chat, child_id, &msgs);
@@ -4582,6 +4620,77 @@ fn record_summary(record: &subagents::Record) -> Value {
             && matches!(record.status.as_str(), subagents::DONE | subagents::FAILED),
         "can_remove": !record.worktree.trim().is_empty()
             && record.status != subagents::RUNNING,
+    })
+}
+
+fn team_run_json(run: &team::TeamRun) -> Value {
+    let tasks: Vec<Value> = run
+        .tasks
+        .iter()
+        .map(|task| {
+            json!({
+                "id": task.id,
+                "title": task.title,
+                "phase": team::phase_name(task.phase),
+                "agent": task.agent,
+                "owner": task.owner,
+                "status": team::task_status_name(task.status),
+                "attempts": task.attempts,
+                "depends_on": task.depends_on,
+                "files": task.files,
+                "acceptance": task.acceptance,
+                "report": truncate_for_model(&task.report, 5000),
+                "evidence": task.evidence,
+                "started": task.started,
+                "finished": task.finished,
+            })
+        })
+        .collect();
+    let board: Vec<Value> = run
+        .board
+        .iter()
+        .map(|entry| {
+            json!({
+                "task": entry.task,
+                "phase": team::phase_name(entry.phase),
+                "owner": entry.owner,
+                "summary": truncate_for_model(&entry.summary, 4000),
+                "files": entry.files,
+                "evidence": entry.evidence,
+                "at": entry.at,
+            })
+        })
+        .collect();
+    json!({
+        "id": run.id,
+        "chat": run.chat,
+        "goal": run.goal,
+        "preset": run.preset,
+        "status": team::run_status_name(run.status),
+        "summary": run.summary(),
+        "created": run.created,
+        "updated": run.updated,
+        "gate": truncate_for_model(&run.gate, 6000),
+        "gate_pending": run.gate_pending,
+        "gate_passed": run.gate_passed,
+        "review": truncate_for_model(&run.review, 8000),
+        "steering": run.steering,
+        "last_error": run.last_error,
+        "cycles": run.cycles,
+        "resume_count": run.resume_count,
+        "budget": {
+            "max_wall_secs": run.budget.max_wall_secs,
+            "max_tasks": run.budget.max_tasks,
+            "max_attempts_per_task": run.budget.max_attempts_per_task,
+            "max_consecutive_failures": run.budget.max_consecutive_failures,
+            "max_cycles": run.budget.max_cycles,
+            "max_idle_secs": run.budget.max_idle_secs,
+        },
+        "can_pause": run.status == team::RunStatus::Running,
+        "can_resume": matches!(run.status, team::RunStatus::Paused | team::RunStatus::Blocked | team::RunStatus::Stopped),
+        "can_stop": run.status.is_active(),
+        "tasks": tasks,
+        "board": board,
     })
 }
 
@@ -5102,6 +5211,409 @@ fn run_team(
     }
     out
 }
+
+/// Everything a durable team runner needs, captured when the run starts so the
+/// thread does not borrow the controller.
+#[derive(Clone)]
+struct TeamRunContext {
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+    port: u16,
+    workspace: Option<Workspace>,
+    gate: Option<GateConfig>,
+    permissions: Permissions,
+    project: String,
+    chat: String,
+    session: Arc<Mutex<HashSet<String>>>,
+    web_on: bool,
+    vision: bool,
+    profile: ModelProfile,
+    max_parallel: usize,
+}
+
+#[derive(Clone)]
+struct TeamControl {
+    state: Arc<AtomicU8>,
+    cancel: Arc<AtomicBool>,
+}
+
+fn team_control_handle(run_id: &str) -> TeamControl {
+    team_controls()
+        .lock()
+        .unwrap()
+        .entry(run_id.to_string())
+        .or_insert_with(|| TeamControl {
+            state: Arc::new(AtomicU8::new(TEAM_RUN)),
+            cancel: Arc::new(AtomicBool::new(false)),
+        })
+        .clone()
+}
+
+fn start_team_runner(ctx: TeamRunContext, mut run: team::TeamRun) -> Result<team::TeamRun, String> {
+    run.validate()?;
+    if run.status == team::RunStatus::Planning {
+        run.start();
+    }
+    team::save(&run)?;
+    let control = team_control_handle(&run.id);
+    control.state.store(TEAM_RUN, Ordering::Relaxed);
+    control.cancel.store(false, Ordering::Relaxed);
+    let run_id = run.id.clone();
+    std::thread::spawn(move || team_runner(ctx, run_id, control));
+    Ok(run)
+}
+
+fn team_runner(ctx: TeamRunContext, run_id: String, control: TeamControl) {
+    loop {
+        if control.state.load(Ordering::Relaxed) == TEAM_STOP {
+            if let Some(mut run) = team::load(&ctx.project, &run_id) {
+                run.stop();
+                let _ = team::save(&run);
+            }
+            notify_team(&ctx, &run_id, "stopped", "stopped by user");
+            break;
+        }
+        let Some(mut run) = team::load(&ctx.project, &run_id) else {
+            break;
+        };
+        if control.state.load(Ordering::Relaxed) == TEAM_PAUSE {
+            if run.status == team::RunStatus::Running {
+                run.pause("paused by user");
+                let _ = team::save(&run);
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        }
+        if run.status != team::RunStatus::Running {
+            if run.status == team::RunStatus::Paused {
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+            break;
+        }
+        if let Some(reason) = run.budget_exceeded(store::now()) {
+            run.block(&reason);
+            let _ = team::save(&run);
+            notify_team(&ctx, &run_id, "blocked", &reason);
+            break;
+        }
+
+        let batch = run.next_batch(ctx.max_parallel);
+        let wants_review = batch.iter().any(|id| {
+            run.task(id)
+                .map(|task| task.phase == team::Phase::Review)
+                .unwrap_or(false)
+        });
+        if wants_review && run.gate_pending {
+            if !team_gate_step(&ctx, &mut run) {
+                let _ = team::save(&run);
+                if run.status == team::RunStatus::Blocked {
+                    notify_team(&ctx, &run_id, "blocked", &run.last_error);
+                    break;
+                }
+                continue;
+            }
+            let _ = team::save(&run);
+        }
+
+        let batch = run.next_batch(ctx.max_parallel);
+        if batch.is_empty() {
+            if run.all_done() {
+                if team_verdict(&run.review) == Some("pass") {
+                    run.complete(&run.review.clone());
+                    let _ = team::save(&run);
+                    notify_team(&ctx, &run_id, "done", "team finished with a passing review");
+                    break;
+                }
+                if !team_supervise(&mut run) {
+                    let _ = team::save(&run);
+                    notify_team(&ctx, &run_id, "blocked", &run.last_error);
+                    break;
+                }
+                let _ = team::save(&run);
+                continue;
+            }
+            let reason = run.blocked_reason();
+            run.block(&reason);
+            let _ = team::save(&run);
+            notify_team(&ctx, &run_id, "blocked", &reason);
+            break;
+        }
+
+        let mut stop_after_task = false;
+        for task_id in batch {
+            if control.state.load(Ordering::Relaxed) != TEAM_RUN {
+                stop_after_task = true;
+                break;
+            }
+            let Some(task) = run.task(&task_id).cloned() else {
+                continue;
+            };
+            run.mark_running(&task_id);
+            let _ = team::save(&run);
+            let args = team_task_args(&run, &task);
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_blocking_subagent(
+                    &ctx.proxy,
+                    &args,
+                    ctx.port,
+                    ctx.workspace.as_ref(),
+                    ctx.gate.as_ref(),
+                    &ctx.permissions,
+                    &ctx.project,
+                    &ctx.chat,
+                    &ctx.session,
+                    &control.cancel,
+                    ctx.web_on,
+                    ctx.vision,
+                    ctx.profile,
+                )
+            }))
+            .unwrap_or_else(|_| "team member failed: panicked".into());
+            if control.state.load(Ordering::Relaxed) == TEAM_STOP || control.cancel.load(Ordering::Relaxed) {
+                run.stop();
+                let _ = team::save(&run);
+                notify_team(&ctx, &run_id, "stopped", "stopped while a task was running");
+                stop_after_task = true;
+                break;
+            }
+            let failed =
+                out.starts_with("subagent failed") || out.starts_with("team member failed");
+            if failed {
+                run.fail_task(&task_id, &out);
+            } else {
+                run.finish_task(
+                    &task_id,
+                    &out,
+                    vec![format!("{} returned a report", task.owner)],
+                );
+                if task.phase == team::Phase::Review {
+                    run.review = out.clone();
+                    match team_verdict(&out) {
+                        Some("pass") => {}
+                        Some("fail") => team_review_failed(&mut run),
+                        Some("unknown") => team_review_unknown(&mut run, &out),
+                        _ => team_review_unknown(&mut run, &out),
+                    }
+                }
+            }
+            let _ = team::save(&run);
+            if run.status == team::RunStatus::Blocked {
+                notify_team(&ctx, &run_id, "blocked", &run.last_error);
+                break;
+            }
+        }
+        if stop_after_task || run.status == team::RunStatus::Blocked {
+            break;
+        }
+    }
+    let mut map = team_controls().lock().unwrap();
+    if let Some(existing) = map.get(&run_id) {
+        if Arc::ptr_eq(&existing.state, &control.state) {
+            map.remove(&run_id);
+        }
+    }
+}
+
+fn team_gate_step(ctx: &TeamRunContext, run: &mut team::TeamRun) -> bool {
+    let Some(gate) = &ctx.gate else {
+        run.record_gate("no gate configured; review only", true);
+        return true;
+    };
+    let Some(ws) = &ctx.workspace else {
+        run.block("a gate is configured but the workspace is unavailable");
+        return false;
+    };
+    match run_gate(&ctx.project, gate, ws) {
+        Ok(out) => {
+            let text = gate_text(&out);
+            let passed = out.verdict == "pass";
+            run.record_gate(&text, passed);
+            if !passed {
+                let deps: Vec<String> = run.last_writer_id().into_iter().collect();
+                let prompt = format!(
+                    "The project gate failed. Fix these failures in the shared workspace, then \
+                     run the narrowest check. Do not touch unrelated files.\n\n{}",
+                    head_chars(&text, 6000)
+                );
+                let _ = run.add_fix_task(
+                    "fix the failing gate",
+                    &prompt,
+                    &deps,
+                    &[],
+                    &["The gate command must pass".to_string()],
+                );
+                run.status = team::RunStatus::Running;
+                return false;
+            }
+            true
+        }
+        Err(e) => {
+            run.block(&format!("gate failed to run: {e}"));
+            false
+        }
+    }
+}
+
+fn team_verdict(report: &str) -> Option<&'static str> {
+    let upper = report.to_ascii_uppercase();
+    let pos = upper.find("VERDICT:")?;
+    let rest = upper[pos + "VERDICT:".len()..].trim_start_matches(|c: char| {
+        c.is_whitespace() || c == '*' || c == '_' || c == '`'
+    });
+    if rest.starts_with("PASS") {
+        Some("pass")
+    } else if rest.starts_with("FAIL") {
+        Some("fail")
+    } else if rest.starts_with("UNKNOWN") {
+        Some("unknown")
+    } else {
+        None
+    }
+}
+
+fn team_last_review_id(run: &team::TeamRun) -> Option<String> {
+    run.tasks
+        .iter()
+        .rev()
+        .find(|task| task.phase == team::Phase::Review && task.status == team::TaskStatus::Done)
+        .map(|task| task.id.clone())
+}
+
+fn team_review_failed(run: &mut team::TeamRun) {
+    if run.cycles >= run.budget.max_cycles.max(1) {
+        run.block("review cycle budget reached without a passing verdict");
+        return;
+    }
+    let deps: Vec<String> = team_last_review_id(run).into_iter().collect();
+    let prompt = format!(
+        "The reviewer returned FAIL. Fix these findings, then run the narrowest check. Do not \
+         touch unrelated files.\n\n{}",
+        head_chars(&run.review, 6000)
+    );
+    let Ok(fix) = run.add_fix_task(
+        "fix the review findings",
+        &prompt,
+        &deps,
+        &[],
+        &["Address the review findings".to_string()],
+    ) else {
+        run.block("could not add a fix task");
+        return;
+    };
+    let goal = run.goal.clone();
+    if run.add_review_task(&[fix], &goal).is_err() {
+        run.block("could not add a follow-up review");
+        return;
+    }
+    run.status = team::RunStatus::Running;
+    run.gate_pending = true;
+}
+
+fn team_review_unknown(run: &mut team::TeamRun, report: &str) {
+    if run.cycles >= run.budget.max_cycles.max(1) {
+        run.block("review stayed UNKNOWN after the cycle budget");
+        return;
+    }
+    let deps: Vec<String> = team_last_review_id(run).into_iter().collect();
+    let prompt = format!(
+        "The previous review could not decide. Gather the missing evidence, run the narrowest \
+         check, and report exact file paths and results. Do not edit.\n\nReview report:\n{}",
+        head_chars(report, 5000)
+    );
+    let Ok(verify) = run.add_verify_task("gather review evidence", &prompt, &deps) else {
+        run.block("could not add a verification task");
+        return;
+    };
+    let goal = run.goal.clone();
+    if run.add_review_task(&[verify], &goal).is_err() {
+        run.block("could not add a follow-up review");
+        return;
+    }
+    run.status = team::RunStatus::Running;
+}
+
+fn team_supervise(run: &mut team::TeamRun) -> bool {
+    if run.cycles >= run.budget.max_cycles.max(1) {
+        run.block("team cycle budget reached without a passing review");
+        return false;
+    }
+    if team_verdict(&run.review) == Some("fail") {
+        team_review_failed(run);
+        return run.status == team::RunStatus::Running;
+    }
+    let deps: Vec<String> = run
+        .tasks
+        .iter()
+        .filter(|task| task.status == team::TaskStatus::Done)
+        .map(|task| task.id.clone())
+        .collect();
+    if deps.is_empty() {
+        run.block("there is nothing to review");
+        return false;
+    }
+    let goal = run.goal.clone();
+    if run.add_review_task(&deps, &goal).is_err() {
+        run.block("could not add the final review");
+        return false;
+    }
+    run.status = team::RunStatus::Running;
+    true
+}
+
+fn team_task_args(run: &team::TeamRun, task: &team::TeamTask) -> Value {
+    let mut prompt = format!(
+        "Team goal: {}\n\nYour task: {} ({})\nOwner: {}\n\n",
+        run.goal,
+        task.title,
+        team::phase_name(task.phase),
+        task.owner
+    );
+    if !task.files.is_empty() {
+        prompt.push_str(&format!("Files you own: {}\n\n", task.files.join(", ")));
+    }
+    if !task.acceptance.is_empty() {
+        prompt.push_str("Acceptance:\n");
+        for check in &task.acceptance {
+            prompt.push_str(&format!("- {check}\n"));
+        }
+        prompt.push('\n');
+    }
+    prompt.push_str("Dependency reports:\n");
+    prompt.push_str(&run.dependency_context(task));
+    prompt.push_str("\n\nShared board:\n");
+    prompt.push_str(&run.board_context(10));
+    prompt.push_str("\n\n");
+    if !run.gate.is_empty() {
+        prompt.push_str("Last gate result:\n");
+        prompt.push_str(&head_chars(&run.gate, 4000));
+        prompt.push_str("\n\n");
+    }
+    let steering = run.steering_text();
+    if !steering.is_empty() {
+        prompt.push_str("User steering (follow this):\n");
+        prompt.push_str(&steering);
+        prompt.push_str("\n\n");
+    }
+    prompt.push_str(&task.prompt);
+    json!({
+        "agent": task.agent,
+        "description": format!("team: {}", task.owner),
+        "prompt": prompt,
+        "shared": task.is_writer(),
+        "background": false
+    })
+}
+
+fn notify_team(ctx: &TeamRunContext, run_id: &str, status: &str, detail: &str) {
+    let _ = ctx.proxy.send_event(UserEvent::TeamDone {
+        project: ctx.project.clone(),
+        chat: ctx.chat.clone(),
+        run_id: run_id.to_string(),
+        status: status.to_string(),
+        detail: head_chars(detail, 500),
+    });
+}
+
 
 fn spawn_background_subagent(
     proxy: tao::event_loop::EventLoopProxy<UserEvent>,
@@ -11403,6 +11915,34 @@ impl App {
         Workspace::open(&self.settings.workspace)
     }
 
+    fn team_context(
+        &self,
+        proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+    ) -> Result<TeamRunContext, String> {
+        let workspace = self.workspace()?;
+        let vision = self.vision
+            || self.is_edge0
+            || server::health_info(self.port)
+                .and_then(|info| info.images)
+                .unwrap_or(false);
+        Ok(TeamRunContext {
+            proxy,
+            port: self.port,
+            workspace: Some(workspace),
+            gate: self.gate.clone(),
+            permissions: self.permissions.clone(),
+            project: self.project.clone(),
+            chat: self.chat_id.clone(),
+            session: self.session_approvals.clone(),
+            web_on: self.web || self.code,
+            vision,
+            profile: self.profile,
+            max_parallel: self
+                .settings
+                .subagent_limit_for(server::parallel_slots(self.port)),
+        })
+    }
+
     pub fn switch_project(&mut self, path: &str) -> Result<Reply, String> {
         let project = projects::ensure(&mut self.projects, path)?;
         self.cancel.store(true, Ordering::Relaxed);
@@ -14024,6 +14564,270 @@ impl App {
                 })
             }
 
+            "team_start" => {
+                let goal = args
+                    .get("goal")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if goal.is_empty() {
+                    return Err("team_start needs a goal".into());
+                }
+                let preset = args
+                    .get("preset")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("web")
+                    .trim()
+                    .to_ascii_lowercase();
+                if let Some(active) = team::active(&self.project)
+                    .into_iter()
+                    .max_by_key(|run| run.updated)
+                {
+                    if active.chat != self.chat_id {
+                        return Err(format!(
+                            "team {} is still running; open or stop it before starting another",
+                            active.id
+                        ));
+                    }
+                }
+                if let Some(run) = team::for_chat(&self.project, &self.chat_id) {
+                    if run.status.is_active() {
+                        return Ok(Reply {
+                            data: json!({
+                                "run": team_run_json(&run),
+                                "chat_id": self.chat_id,
+                                "team": true,
+                                "chats": self.chats,
+                            }),
+                            events: Vec::new(),
+                        });
+                    }
+                }
+                if self.chat_id.is_empty() || !self.team {
+                    self.clear_chat();
+                    self.chat_id = store::new_id();
+                    self.team = true;
+                    self.code = true;
+                }
+                let title = format!("Team: {}", head_chars(&goal, 60));
+                let session = store::Session {
+                    id: self.chat_id.clone(),
+                    title,
+                    updated: store::now(),
+                    msgs: Vec::new(),
+                    project: self.project.clone(),
+                    team: true,
+                };
+                store::save(&session)?;
+                self.refresh_chats();
+                let mut run = team::TeamRun::new(
+                    &self.project,
+                    &self.chat_id,
+                    &goal,
+                    &preset,
+                    &self.settings.workspace,
+                );
+                run.start();
+                let ctx = self.team_context(proxy.clone())?;
+                let run = start_team_runner(ctx, run)?;
+                Ok(Reply {
+                    data: json!({
+                        "run": team_run_json(&run),
+                        "chat_id": self.chat_id,
+                        "team": true,
+                        "entries": self.transcript(),
+                        "session": self.session(),
+                        "chats": self.chats,
+                    }),
+                    events: Vec::new(),
+                })
+            }
+
+            "team_status" => {
+                let id = args
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let run = match id {
+                    Some(id) => team::load(&self.project, id),
+                    None => team::for_chat(&self.project, &self.chat_id).or_else(|| {
+                        team::active(&self.project).into_iter().max_by_key(|run| run.updated)
+                    }),
+                };
+                let mut run = run;
+                if let Some(current) = run.as_mut() {
+                    let live = team_controls().lock().unwrap().contains_key(&current.id);
+                    if !live
+                        && matches!(
+                            current.status,
+                            team::RunStatus::Running | team::RunStatus::Planning
+                        )
+                    {
+                        current.recover();
+                        let _ = team::save(current);
+                    }
+                    let interrupted = current.status == team::RunStatus::Paused
+                        && (current.last_error.contains("interrupted")
+                            || current.last_error.contains("app closed"));
+                    if !live && interrupted && server::health(self.port) {
+                        current.status = team::RunStatus::Running;
+                        current.last_error.clear();
+                        if let Ok(ctx) = self.team_context(proxy.clone()) {
+                            let mut ctx = ctx;
+                            ctx.chat = current.chat.clone();
+                            if let Ok(started) = start_team_runner(ctx, current.clone()) {
+                                *current = started;
+                            }
+                        }
+                    }
+                }
+                let runs: Vec<Value> = team::list(&self.project)
+                    .iter()
+                    .map(|run| {
+                        json!({
+                            "id": run.id,
+                            "goal": run.goal,
+                            "status": team::run_status_name(run.status),
+                            "summary": run.summary(),
+                            "updated": run.updated,
+                        })
+                    })
+                    .collect();
+                Ok(Reply {
+                    data: json!({
+                        "run": run.as_ref().map(team_run_json),
+                        "runs": runs,
+                        "chat_id": self.chat_id,
+                        "team": self.team,
+                    }),
+                    events: Vec::new(),
+                })
+            }
+
+            "team_pause" => {
+                let id = args
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let Some(mut run) = id
+                    .and_then(|id| team::load(&self.project, id))
+                    .or_else(|| team::for_chat(&self.project, &self.chat_id))
+                    .or_else(|| {
+                        team::active(&self.project)
+                            .into_iter()
+                            .max_by_key(|run| run.updated)
+                    })
+                else {
+                    return Err("no team run to pause".into());
+                };
+                if let Some(control) = team_controls().lock().unwrap().get(&run.id).cloned() {
+                    control.state.store(TEAM_PAUSE, Ordering::Relaxed);
+                }
+                run.pause("paused by user");
+                team::save(&run)?;
+                Ok(Reply {
+                    data: json!({ "run": team_run_json(&run) }),
+                    events: Vec::new(),
+                })
+            }
+
+            "team_resume" => {
+                let id = args
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let Some(mut run) = id
+                    .and_then(|id| team::load(&self.project, id))
+                    .or_else(|| team::for_chat(&self.project, &self.chat_id))
+                    .or_else(|| {
+                        team::active(&self.project)
+                            .into_iter()
+                            .max_by_key(|run| run.updated)
+                    })
+                else {
+                    return Err("no team run to resume".into());
+                };
+                run.recover();
+                run.status = team::RunStatus::Running;
+                run.last_error.clear();
+                team::save(&run)?;
+                let live = team_controls().lock().unwrap().contains_key(&run.id);
+                if live {
+                    if let Some(control) = team_controls().lock().unwrap().get(&run.id).cloned() {
+                        control.state.store(TEAM_RUN, Ordering::Relaxed);
+                        control.cancel.store(false, Ordering::Relaxed);
+                    }
+                } else {
+                    let ctx = self.team_context(proxy.clone())?;
+                    let mut ctx = ctx;
+                    ctx.chat = run.chat.clone();
+                    run = start_team_runner(ctx, run)?;
+                }
+                Ok(Reply {
+                    data: json!({ "run": team_run_json(&run) }),
+                    events: Vec::new(),
+                })
+            }
+
+            "team_stop" => {
+                let id = args
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let Some(mut run) = id
+                    .and_then(|id| team::load(&self.project, id))
+                    .or_else(|| team::for_chat(&self.project, &self.chat_id))
+                    .or_else(|| {
+                        team::active(&self.project)
+                            .into_iter()
+                            .max_by_key(|run| run.updated)
+                    })
+                else {
+                    return Err("no team run to stop".into());
+                };
+                if let Some(control) = team_controls().lock().unwrap().get(&run.id).cloned() {
+                    control.state.store(TEAM_STOP, Ordering::Relaxed);
+                    control.cancel.store(true, Ordering::Relaxed);
+                }
+                run.stop();
+                team::save(&run)?;
+                subagents::cancel_session(&self.project, &self.chat_id);
+                Ok(Reply {
+                    data: json!({ "run": team_run_json(&run) }),
+                    events: Vec::new(),
+                })
+            }
+
+            "team_steer" => {
+                let text = args
+                    .get("text")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if text.is_empty() {
+                    return Err("team_steer needs text".into());
+                }
+                let Some(mut run) = team::for_chat(&self.project, &self.chat_id).or_else(|| {
+                    team::active(&self.project)
+                        .into_iter()
+                        .max_by_key(|run| run.updated)
+                }) else {
+                    return Err("no team run to steer".into());
+                };
+                run.push_steering(&text);
+                team::save(&run)?;
+                Ok(Reply {
+                    data: json!({ "run": team_run_json(&run) }),
+                    events: Vec::new(),
+                })
+            }
+
             "subagents" => {
                 let mut items: HashMap<String, Value> = subagents::list_records(
                     &self.project,
@@ -15860,6 +16664,52 @@ mod context_tests {
         assert!(!review_report_only(true, REVIEW_TOOL_ROUNDS - 1));
         assert!(review_report_only(true, REVIEW_TOOL_ROUNDS));
         assert!(review_report_only(true, REVIEW_TOOL_ROUNDS + 1));
+    }
+
+    #[test]
+    fn reviewer_forces_a_no_think_report_instead_of_an_empty_answer() {
+        assert!(!review_forces_no_think(false, true, 2));
+        assert!(!review_forces_no_think(true, false, 0));
+        assert!(review_forces_no_think(true, true, 0));
+        assert!(review_forces_no_think(true, false, 1));
+        let fallback = review_empty_fallback("thinking but no answer");
+        assert!(fallback.starts_with("VERDICT: UNKNOWN"));
+        assert!(!fallback.to_ascii_uppercase().contains("VERDICT: PASS"));
+        assert!(fallback.contains("reasoning"));
+        assert!(review_empty_fallback("").contains("no text"));
+    }
+
+    #[test]
+    fn team_verdict_parses_the_three_outcomes() {
+        assert_eq!(team_verdict("VERDICT: PASS\nok"), Some("pass"));
+        assert_eq!(team_verdict("**VERDICT: FAIL**\nbad"), Some("fail"));
+        assert_eq!(team_verdict("VERDICT: UNKNOWN\nmissing"), Some("unknown"));
+        assert_eq!(team_verdict("looks fine to me"), None);
+    }
+
+    #[test]
+    fn a_failed_review_adds_a_fix_and_a_follow_up_review() {
+        let mut run = team::TeamRun::new("p-team", "c-team", "goal", "web", "C:\\work");
+        run.start();
+        for id in ["research", "implement", "frontend"] {
+            run.mark_running(id);
+            run.finish_task(id, "done", vec![]);
+        }
+        run.mark_running("review");
+        run.finish_task("review", "VERDICT: FAIL\nbad spacing", vec![]);
+        run.review = "VERDICT: FAIL\nbad spacing".into();
+        team_review_failed(&mut run);
+        assert!(run.tasks.iter().any(|task| task.phase == team::Phase::Fix));
+        assert!(
+            run.tasks
+                .iter()
+                .filter(|task| task.phase == team::Phase::Review)
+                .count()
+                >= 2
+        );
+        assert_eq!(run.status, team::RunStatus::Running);
+        assert!(run.next_batch(4).iter().any(|id| id.starts_with("fix")));
+        assert!(run.validate().is_ok());
     }
 
     #[test]

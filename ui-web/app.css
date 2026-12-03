@@ -701,6 +701,26 @@ body.is-resizing {
 .team-start input { flex: 1; min-width: 0; }
 .team-start select { flex: 0 0 auto; }
 .team-start .accent { width: auto; flex: 0 0 auto; padding: 0 14px; }
+.team-run { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--border); background: var(--panel-2); }
+.team-run[hidden] { display: none !important; }
+.team-run-main { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.team-run-status { color: var(--accent-2); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; font-size: 12px; }
+.team-run-task { flex: 1 1 100%; color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.team-run-gate { flex: 1 1 100%; color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.team-run-actions { display: flex; gap: 6px; margin-left: auto; }
+.team-run-actions .ghost { width: auto; min-width: 64px; padding: 0 8px; text-align: center; }
+.team-tasks { border: 1px solid var(--border-selected); border-radius: 8px; background: linear-gradient(180deg, #161c27, var(--panel)); padding: 8px 10px; }
+.team-tasks[hidden] { display: none !important; }
+.team-task-list { display: flex; flex-direction: column; gap: 3px; max-height: 240px; overflow: auto; }
+.team-task-row { display: grid; grid-template-columns: 74px minmax(0, 1fr) auto; gap: 8px; align-items: baseline; padding: 3px 4px; border-radius: 4px; cursor: pointer; font-size: 12px; }
+.team-task-row:hover { background: var(--panel-2); }
+.team-task-row .task-status { color: var(--muted); text-transform: uppercase; font-size: 10px; letter-spacing: .04em; }
+.team-task-row[data-status="running"] .task-status { color: var(--accent); }
+.team-task-row[data-status="done"] .task-status { color: var(--green, #7ee787); }
+.team-task-row[data-status="blocked"] .task-status,
+.team-task-row[data-status="failed"] .task-status { color: var(--red); }
+.team-task-row .task-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.team-task-row .task-owner { color: var(--muted); font-size: 11px; }
 .team-main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 360px; }
 .team-chat-col { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .team-chat { flex: 1; overflow: auto; padding: 24px 28px 12px; display: flex; flex-direction: column; gap: 16px; width: 100%; max-width: 860px; margin: 0 auto; }
