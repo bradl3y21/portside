@@ -12,9 +12,6 @@
   const approval = $("#approval");
   const approvalTitle = $("#approval-title");
   const approvalBody = $("#approval-body");
-  const teamBoard = $("#team-board");
-  const teamBoardList = $("#team-board-list");
-  const teamBoardCount = $("#team-board-count");
 
   let seq = 0;
   const waiting = new Map();
@@ -25,8 +22,6 @@
     generating: false,
     approvalId: 0,
     compacting: false,
-    team: [],
-    teamChat: false,
   };
 
   function ipc(cmd, args = {}) {
@@ -42,7 +37,7 @@
   }
 
   function setStatus(text, detail) {
-    status.textContent = detail ? `${text} · ${detail}` : text || "";
+    status.textContent = detail ? `${text} Â· ${detail}` : text || "";
     status.title = detail || "";
   }
 
@@ -94,7 +89,7 @@
     details.dataset.ok = tool.ok ? "true" : "false";
     const summary = document.createElement("summary");
     summary.textContent = tool.running
-      ? `${tool.name} running…`
+      ? `${tool.name} runningâ€¦`
       : `${tool.name} ${tool.ok ? "done" : "failed"}`;
     const pre = document.createElement("pre");
     let body = tool.args || "";
@@ -191,66 +186,12 @@
     if (found) {
       state.title = found.title;
       $("#chat-title").textContent = found.title;
-      document.title = `Portside · ${found.title}`;
+      document.title = `Portside Â· ${found.title}`;
     }
   }
-
-  function renderTeamBoard() {
-    if (!teamBoard || !teamBoardList) return;
-    const members = state.team || [];
-    const show = state.teamChat || members.length > 0;
-    teamBoard.hidden = !show;
-    if (!show) return;
-    const running = members.filter((member) => member.status === "running").length;
-    const done = members.filter((member) => member.status === "done").length;
-    if (teamBoardCount) {
-      teamBoardCount.textContent = `${members.length} member(s) · ${running} running · ${done} done`;
-    }
-    teamBoardList.replaceChildren();
-    if (!members.length) {
-      const empty = document.createElement("div");
-      empty.className = "meta";
-      empty.textContent = "team is starting…";
-      teamBoardList.append(empty);
-      return;
-    }
-    for (const member of members) {
-      const card = document.createElement("div");
-      card.className = "team-card";
-      card.dataset.status = member.status || "";
-      const role = document.createElement("div");
-      role.className = "role";
-      role.textContent = `${member.agent} · ${member.description}`;
-      const status = document.createElement("div");
-      status.className = "meta";
-      const age = member.age ? ` · ${member.age}s` : "";
-      status.textContent = `${member.status}${age}`;
-      card.append(role, status);
-      const detail = String(member.report || "").trim().split("\n")[0];
-      if (detail) {
-        const line = document.createElement("div");
-        line.className = "meta";
-        line.textContent = detail.slice(0, 180);
-        card.append(line);
-      }
-      teamBoardList.append(card);
-    }
-  }
-
-  function refreshTeam() {
-    ipc("subagents")
-      .then((data) => {
-        state.team = data.children || [];
-        renderTeamBoard();
-      })
-      .catch(() => {});
-  }
-  setInterval(refreshTeam, 1500);
-
 
   function applyBoot(d) {
     state.chatId = d.chat_id || "";
-    state.teamChat = !!(d.session && d.session.team);
     $("#project").textContent = d.project_name || "";
     $("#model").textContent = d.model_name || "";
     setStatus(
@@ -260,19 +201,15 @@
     setBusy(!!d.generating);
     setChatTitle(d.chats, state.chatId);
     renderTranscript(d.entries);
-    refreshTeam();
   }
 
   function applyReply(d) {
     if (!d) return;
     state.chatId = d.chat_id || state.chatId;
-    if (d.session) state.teamChat = !!d.session.team;
     setBusy(!!d.generating);
     setChatTitle(d.chats, state.chatId);
     renderTranscript(d.entries);
     setStatus(d.status || "ready", d.detail || "");
-    renderTeamBoard();
-    refreshTeam();
   }
 
   function sendPrompt() {
@@ -397,7 +334,7 @@
     compaction(d) {
       if (!d) return;
       state.compacting = !!d.active;
-      if (d.active) setActivity(d.detail ? `compacting · ${d.detail}` : "compacting…");
+      if (d.active) setActivity(d.detail ? `compacting Â· ${d.detail}` : "compactingâ€¦");
       else setActivity("");
     },
 
@@ -413,7 +350,7 @@
     sources(d) {
       if (!d) return;
       const text = String(d.text || "").trim();
-      if (text) setActivity(text.split("\n").slice(0, 2).join(" · "));
+      if (text) setActivity(text.split("\n").slice(0, 2).join(" Â· "));
     },
 
     server(d) {

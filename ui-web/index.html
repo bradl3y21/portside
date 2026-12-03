@@ -62,14 +62,6 @@
         <span id="server-state">server not running</span>
       </div>
 
-      <div class="team-board" id="team-board" hidden>
-        <div class="team-board-head">
-          <span class="section">-- team --</span>
-          <span class="meta" id="team-board-count"></span>
-        </div>
-        <div class="team-board-list" id="team-board-list"></div>
-      </div>
-
       <!-- The cat is text, not an image: 148x108 monospace glyphs. Two layers
            let the behavior crossfade between poses instead of snapping. -->
       <div class="stage" id="stage"><pre id="cat"></pre><pre id="cat-next"></pre></div>
@@ -274,14 +266,50 @@
     </section>
 
     <!-- ---------------- team -->
-    <section class="page" data-page="team" hidden>
-      <div class="team-shell">
-        <div class="files-bar network-bar">
-          <span class="meta" id="team-count">team</span>
-          <span class="panel-spacer"></span>
-          <button class="panel-icon" id="team-refresh" title="Refresh team">refresh</button>
+    <section class="page team-page" data-page="team" hidden>
+      <div class="team-head">
+        <span class="section">-- team --</span>
+        <span class="meta" id="team-status">no active team</span>
+        <span class="panel-spacer"></span>
+        <button class="ghost" id="team-stop" title="Stop the running team">Stop</button>
+        <button class="ghost" id="team-refresh" title="Refresh team">refresh</button>
+        <button class="ghost" id="team-new" title="Start a new team chat">+ new</button>
+      </div>
+
+      <div class="team-start" id="team-start">
+        <input id="team-goal" placeholder="Team goal: build a landing page, app or site…" autocomplete="off">
+        <select id="team-preset" aria-label="Team preset">
+          <option value="web">web</option>
+          <option value="app">app</option>
+          <option value="review">review</option>
+        </select>
+        <button class="accent" id="team-start-btn">Start team</button>
+      </div>
+
+      <div class="team-main">
+        <div class="team-chat-col">
+          <div class="team-chat" id="team-chat"></div>
+          <div class="team-composer">
+            <textarea id="team-draft" rows="1" placeholder="Steer the team…" spellcheck="false"></textarea>
+            <div class="team-composer-actions">
+              <span class="meta" id="team-hint">Enter sends · Shift+Enter newline</span>
+              <span class="spacer"></span>
+              <button class="primary" id="team-send">Send</button>
+            </div>
+          </div>
         </div>
-        <div class="files-body">
+
+        <aside class="team-side">
+          <div class="team-board" id="team-board" hidden>
+            <div class="team-board-head">
+              <span class="section">-- board --</span>
+              <span class="meta" id="team-board-count"></span>
+            </div>
+            <div class="team-board-list" id="team-board-list"></div>
+          </div>
+          <div class="files-bar network-bar">
+            <span class="meta" id="team-count">team</span>
+          </div>
           <div class="files-list" id="team-list"></div>
           <div class="file-preview" id="team-preview">
             <div class="file-preview-head">
@@ -293,7 +321,7 @@
             </div>
             <pre id="team-body">team members and their reports will appear here. Start one with /team &lt;goal&gt;.</pre>
           </div>
-        </div>
+        </aside>
       </div>
     </section>
 

@@ -42,6 +42,8 @@ WebView.
 ## Limits
 
 - Windows are separate processes, not tabs in one process.
+- Team chats stay in the main **Team** tab; the sidebar does not offer detached
+  windows for them, so the member board and steering remain together.
 - Opening the **same** chat in two windows is allowed but not locked; the last
   writer wins, so use one window per chat when you can.
 - The detached window does not expose models, settings, voice, browser, mobile

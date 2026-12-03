@@ -2,15 +2,21 @@
 
 Status: **implemented**, 2026-12-03.
 
-A team chat is a normal Portside chat marked as a team. It adds a live team
-board in the conversation and a Team view that shows every member, its role,
-status and transcript while the team runs.
+A team chat is a normal Portside chat marked as a team. All of its team
+interaction lives in the **Team** tab: the chat transcript and composer, the
+start form, the live member board and per-member reports. The Chat tab remains
+for ordinary coding and conversation.
 
 ## Start one
+
+Open the **Team** tab and type a goal in the start form, or send:
 
 ```text
 /team Build a landing page for a coffee shop in this folder
 ```
+
+The start form creates a fresh chat and sends `/team <preset> <goal>`. `web` is
+the default preset; `app` and `review` are also selectable.
 
 `/team` switches the chat to code mode, marks it as a team chat, and sends a
 mission prompt that tells the lead agent to:
@@ -22,8 +28,7 @@ mission prompt that tells the lead agent to:
 5. ask `task(agent="review")` for an independent review;
 6. continue autonomously until the gate and review pass.
 
-The sidebar shows team chats as `team · <title>`. The chat view includes a team
-board with one card per member, updated while the turn runs.
+The sidebar shows team chats as a team marker plus the title. Opening a team chat switches to the Team tab. The Team tab streams the same conversation you would see in Chat, so the team chat is the view of what the members are doing, not a separate panel.
 
 ## Team presets
 
@@ -42,8 +47,13 @@ subagent card list and in the Team view.
 
 The **Team** tab in the main shell lists the current chat's members. Select a
 member to see its report and transcript, stop it, inspect its worktree diff, or
-apply its worktree. The same information is available as `team · ...` cards in
-the subagent panel.
+apply its worktree. The composer at the bottom of the Team tab sends into the
+same chat. While a team is running, **Enter steers the team**: the note is queued
+and folded into the next model or member round, and a new member sees it in its
+prompt. The Stop button cancels the running turn.
+
+Team chats do not open detached chat windows; open them in the main window so
+the board and steering stay together.
 
 ## Limits
 
@@ -58,7 +68,9 @@ the subagent panel.
 
 ## Verification
 
-- `/team` on Tiel created a team chat and ran the `web` preset.
+- `/team` from the Team tab started a team chat and switched to the Team view.
+- A steering note sent through the Team composer while the team was running
+  reached the team and added `steering-ok` to the generated footer.
 - Two explore members and one general member appeared in the Team board.
 - The general member wrote `index.html` in the shared workspace.
 - `cargo test`: **212 passed, 5 ignored, 0 failed** (2026-12-03).

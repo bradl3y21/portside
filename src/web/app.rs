@@ -1220,6 +1220,9 @@ pub struct App {
     pub port: u16,
     pub is_edge0: bool,
     pub cancel: Arc<AtomicBool>,
+    /// Messages typed while a team turn is running. The agent loop and team
+    /// members drain this between rounds and fold the text into the mission.
+    pub steer: Arc<Mutex<Vec<String>>>,
     pub health_tx: mpsc::Sender<PollCfg>,
 
     /// The processes this app owns. `job` is Edge0's; dropping it fires
@@ -4650,6 +4653,7 @@ fn run_team(
     chat: String,
     session: Arc<Mutex<HashSet<String>>>,
     cancel: Arc<AtomicBool>,
+    steer: Arc<Mutex<Vec<String>>>,
     web_on: bool,
     profile: ModelProfile,
     max_parallel: usize,
@@ -4697,6 +4701,7 @@ fn run_team(
             let reports = &reports;
             let next = &next;
             let board = &board;
+            let steer = &steer;
             let members = &members;
             let goal = &goal;
             let proxy = proxy.clone();
@@ -4741,11 +4746,23 @@ fn run_team(
                     continue;
                 }
                 let board_text = board.lock().unwrap().clone();
+                let steering_text = steer
+                    .lock()
+                    .map(|notes| notes.join("\n\n"))
+                    .unwrap_or_default();
+                let steering_section = if steering_text.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "\n\nSteering from the user (follow this):\n{}",
+                        steering_text.trim()
+                    )
+                };
                 let child_args = json!({
                     "agent": agent,
                     "description": format!("team: {description}"),
                     "prompt": format!(
-                        "Team goal: {goal}\n\nTeam board so far:\n{}\n\nYour role: {description}\n\n{prompt}",
+                        "Team goal: {goal}\n\nTeam board so far:\n{}\n\nYour role: {description}{steering_section}\n\n{prompt}",
                         if board_text.trim().is_empty() {
                             "(no teammate has reported yet)"
                         } else {
@@ -8163,15 +8180,19 @@ print("EXPORTED", path, len(selected), "objects")
     }
 }
 
-fn team_prompt(goal: &str) -> String {
+fn team_prompt(goal: &str, preset: &str) -> String {
     let goal = goal.trim();
+    let preset = if matches!(preset, "web" | "app" | "review") {
+        preset
+    } else {
+        "web"
+    };
     format!(
         "Team mode. Goal: {goal}\n\n\
          Work autonomously until this is a working app or website. Initialize the mission first: \
          goal, acceptance criteria, numbered features and the baseline commit.\n\n\
-         Then call team(goal=..., preset=\"web\") for a website, or team(goal=..., preset=\"app\") \
-         for a full app. Do not pass member prompts; the host supplies the team roles and runs \
-         them together.\n\n\
+         Then call team(goal=..., preset=\"{preset}\"). Do not pass member prompts; the host \
+         supplies the team roles and runs them together.\n\n\
          After the team returns, inspect every changed file, run the configured gate, fix \
          failures, run quality_report, then call task(agent=\"review\") with the diff summary, \
          gate verdict, quality verdict and screenshot paths.\n\n\
@@ -8183,6 +8204,7 @@ fn team_prompt(goal: &str) -> String {
 fn spawn_agent(
     proxy: tao::event_loop::EventLoopProxy<UserEvent>,
     cancel: Arc<AtomicBool>,
+    steer: Arc<Mutex<Vec<String>>>,
     port: u16,
     mut msgs: Vec<Msg>,
     ctx_limit: u32,
@@ -8768,6 +8790,13 @@ fn spawn_agent(
 
         let result: Result<(), String> = (|| {
             loop {
+                if let Ok(mut notes) = steer.lock() {
+                    for note in notes.drain(..) {
+                        if !note.trim().is_empty() {
+                            msgs.push(Msg::user(note));
+                        }
+                    }
+                }
                 if let Some(reason) = loop_hit.take() {
                     final_text = format!(
                         "Stopped: {reason}. This is a loop, not progress. The mission and \
@@ -9540,6 +9569,7 @@ fn spawn_agent(
                             let task_indices = &task_indices;
                             let proxy = proxy.clone();
                             let cancel = cancel.clone();
+                            let steer = steer.clone();
                             let ws = workspace.as_ref();
                             let gate = gate.as_ref();
                             let permissions = &permissions;
@@ -9574,6 +9604,7 @@ fn spawn_agent(
                                                 chat.clone(),
                                                 session.clone(),
                                                 cancel.clone(),
+                                                steer.clone(),
                                                 web_on,
                                                 profile,
                                                 subagent_parallel,
@@ -10527,6 +10558,7 @@ impl App {
             port,
             is_edge0,
             cancel: Arc::new(AtomicBool::new(false)),
+            steer: Arc::new(Mutex::new(Vec::new())),
             health_tx,
             child: None,
             voice: Voice::new(),
@@ -10813,6 +10845,9 @@ impl App {
         }
         self.entries.clear();
         self.history.clear();
+        if let Ok(mut steer) = self.steer.lock() {
+            steer.clear();
+        }
         self.chat_id.clear();
         self.team = false;
         self.stats_in = 0;
@@ -12295,26 +12330,70 @@ impl App {
                 if self.compacting {
                     return Err("compaction is running; wait for it to finish".into());
                 }
-                if self.generating {
-                    return Err("already generating".into());
-                }
                 let mut text = args
                     .get("text")
                     .and_then(|x| x.as_str())
                     .unwrap_or("")
                     .trim()
                     .to_string();
+                if self.generating {
+                    // A team turn can run for a long time. Accept new text as a
+                    // steering note instead of refusing it; the running loop
+                    // folds it into the next round.
+                    if self.team && !text.is_empty() && !text.starts_with('/') {
+                        if let Ok(mut steer) = self.steer.lock() {
+                            steer.push(text.clone());
+                        }
+                        self.history.push(Msg::user(text.clone()));
+                        let mut note = Entry::new("you");
+                        note.text = text.clone();
+                        self.entries.push(note);
+                        if !self.chat_id.is_empty() {
+                            store_snapshot(&self.project, &self.chat_id, &self.history);
+                        }
+                        self.status = "steering the team".into();
+                        self.detail = head_chars(text.trim(), 120);
+                        return Ok(Reply {
+                            data: json!({
+                                "entries": self.transcript(),
+                                "session": self.session(),
+                                "meter": self.meter(),
+                                "generating": true,
+                                "chat_id": self.chat_id,
+                                "chats": self.chats,
+                                "status": self.status,
+                                "detail": self.detail,
+                                "last_compaction": self.last_compaction.clone(),
+                            }),
+                            events: vec![Event {
+                                name: "status",
+                                data: json!({ "status": self.status, "detail": self.detail }),
+                            }],
+                        });
+                    }
+                    return Err("already generating".into());
+                }
                 if text == "/team" {
                     return Err("usage: /team <goal>".into());
                 }
-                if let Some(goal) = text.strip_prefix("/team ") {
-                    let goal = goal.trim();
-                    if goal.is_empty() {
+                if let Some(rest) = text.strip_prefix("/team ") {
+                    let rest = rest.trim();
+                    if rest.is_empty() {
                         return Err("usage: /team <goal>".into());
                     }
+                    let mut parts = rest.splitn(2, char::is_whitespace);
+                    let first = parts.next().unwrap_or("");
+                    let tail = parts.next().unwrap_or("").trim();
+                    let (preset, goal) = if matches!(first, "web" | "app" | "review")
+                        && !tail.is_empty()
+                    {
+                        (first, tail)
+                    } else {
+                        ("web", rest)
+                    };
                     self.team = true;
                     self.code = true;
-                    text = team_prompt(goal);
+                    text = team_prompt(goal, preset);
                 }
                 let mut turn_profile: Option<ModelProfile> = None;
                 let mut turn_agent: Option<crate::agents::Agent> = None;
@@ -13241,6 +13320,7 @@ impl App {
                 spawn_agent(
                     proxy.clone(),
                     self.cancel.clone(),
+                    self.steer.clone(),
                     self.port,
                     self.history.clone(),
                     self.ctx_max,
@@ -14418,6 +14498,14 @@ impl App {
 
     pub fn agent_done(&mut self, idx: usize, mut o: AgentOutcome) -> Vec<Event> {
         self.generating = false;
+        // Keep any steering notes that arrived after the loop's last drain.
+        if let Ok(mut notes) = self.steer.lock() {
+            for note in notes.drain(..) {
+                if !note.trim().is_empty() {
+                    o.history.push(Msg::user(note));
+                }
+            }
+        }
         self.finish_memory_turn(&o.text);
         self.current_turn = None;
         o.history.retain(|m| !m.ephemeral);

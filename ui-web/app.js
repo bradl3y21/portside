@@ -100,10 +100,18 @@
     }
     for (const p of pages) p.hidden = p.dataset.page !== page;
     if (page === "chat") fitCat();
-    if (page === "team") refreshTeam();
+    if (page === "team") {
+      refreshTeam();
+      if (!state.teamChat) teamGoal?.focus();
+    }
   }
 
   for (const tab of tabs) tab.addEventListener("click", () => activate(tab.dataset.page));
+
+  function chatPageVisible() {
+    const page = document.querySelector('.page[data-page="chat"]');
+    return !!(page && !page.hidden);
+  }
 
   // ------------------------------------------------------- split panel
   const PANEL_KEY = "portside.panelWidth";
@@ -649,10 +657,126 @@
   const teamBoard = $("#team-board");
   const teamBoardList = $("#team-board-list");
   const teamBoardCount = $("#team-board-count");
+  const teamChatEl = $("#team-chat");
+  const teamDraft = $("#team-draft");
+  const teamSend = $("#team-send");
+  const teamStop = $("#team-stop");
+  const teamGoal = $("#team-goal");
+  const teamPreset = $("#team-preset");
+  const teamStart = $("#team-start");
+  const teamStartBtn = $("#team-start-btn");
+  const teamStatus = $("#team-status");
   let teamMemberId = "";
+  let teamSignature = "";
+  let teamRefreshTimer = 0;
 
   function teamMember(id) {
     return (state.team || []).find((member) => member.id === id) || null;
+  }
+
+  const teamPage = document.querySelector('.page[data-page="team"]');
+
+  function teamPageVisible() {
+    return !!(teamPage && !teamPage.hidden);
+  }
+
+  function renderTeamChrome() {
+    const active = !!state.teamChat;
+    if (teamStart) teamStart.hidden = active;
+    if (teamChatEl) teamChatEl.hidden = !active;
+    if (teamDraft) teamDraft.disabled = !active;
+    if (teamSend) {
+      teamSend.disabled = !active || (!state.generating && !(teamDraft && teamDraft.value.trim()));
+    }
+    if (teamStop) teamStop.disabled = !active || !state.generating;
+    if (teamStatus) {
+      teamStatus.textContent = !active
+        ? "no active team"
+        : state.generating
+          ? "running"
+          : "ready";
+    }
+    const hint = $("#team-hint");
+    if (hint) {
+      hint.textContent = state.generating
+        ? "Enter steers the running team · Shift+Enter newline"
+        : "Enter sends · Shift+Enter newline";
+    }
+  }
+
+  function renderTeamChat() {
+    if (!teamChatEl) return;
+    const entries = state.entries || [];
+    const near = teamChatEl.scrollHeight - teamChatEl.scrollTop - teamChatEl.clientHeight < 80;
+    teamChatEl.replaceChildren();
+    if (!entries.length) {
+      const empty = document.createElement("div");
+      empty.className = "meta team-chat-empty";
+      empty.textContent = "team chat is ready — send a message to steer the team.";
+      teamChatEl.append(empty);
+      return;
+    }
+    entries.forEach((entry, i) => teamChatEl.append(bubbleEl(entry, i)));
+    if (near) teamChatEl.scrollTop = teamChatEl.scrollHeight;
+  }
+
+  function startTeam() {
+    if (state.generating) {
+      setStatus("stop the current turn first", "");
+      return;
+    }
+    const goal = teamGoal ? teamGoal.value.trim() : "";
+    if (!goal) {
+      teamGoal?.focus();
+      return;
+    }
+    const preset = teamPreset ? teamPreset.value : "web";
+    if (teamGoal) teamGoal.value = "";
+    ipc("new_chat")
+      .then((d) => {
+        state.entries = d.entries || [];
+        setGenerating(false);
+        renderTranscript(state.entries);
+        setSession(d.session);
+        setChats(d.chats);
+        activate("team");
+        return sendPrompt(`/team ${preset} ${goal}`, true);
+      })
+      .catch(showError);
+  }
+
+  function sendTeamPrompt() {
+    if (!state.teamChat) {
+      startTeam();
+      return;
+    }
+    const text = teamDraft ? teamDraft.value.trim() : "";
+    if (!text) return;
+    if (teamDraft) {
+      teamDraft.value = "";
+      teamDraft.style.height = "";
+    }
+    sendPrompt(text, true);
+    renderTeamChrome();
+  }
+
+  function refreshTeam() {
+    if (!teamPageVisible()) return;
+    ipc("subagents")
+      .then((data) => {
+        const members = data.children || [];
+        const signature = members
+          .map((m) => [m.id, m.agent, m.status, m.description, (m.report || "").length].join(":"))
+          .join("|");
+        state.team = members;
+        if (signature !== teamSignature) {
+          teamSignature = signature;
+          renderTeam();
+          renderTeamBoard();
+        }
+        renderTeamChrome();
+      })
+      .catch(() => {});
   }
 
   function renderTeam() {
@@ -750,17 +874,6 @@
       .catch(showError);
   }
 
-  function refreshTeam() {
-    ipc("subagents")
-      .then((data) => {
-        state.team = data.children || [];
-        renderTeam();
-        renderTeamBoard();
-        if (teamMemberId) selectTeamMember(teamMemberId);
-      })
-      .catch(() => {});
-  }
-
   $("#team-refresh")?.addEventListener("click", refreshTeam);
   $("#team-cancel")?.addEventListener("click", () => {
     if (!teamMemberId) return;
@@ -787,7 +900,62 @@
       })
       .catch(showError);
   });
-  setInterval(refreshTeam, 1500);
+  $("#team-start-btn")?.addEventListener("click", startTeam);
+  $("#team-new")?.addEventListener("click", () => {
+    ipc("new_chat")
+      .then((d) => {
+        state.entries = d.entries || [];
+        draft.value = "";
+        setPending(null);
+        setGenerating(false);
+        renderTranscript(state.entries);
+        setSession(d.session);
+        setMeter(d.meter);
+        setLastCompaction(null);
+        setChats(state.chats);
+        onServer(d.server);
+        activate("team");
+        renderTeamChrome();
+        teamGoal?.focus();
+      })
+      .catch(showError);
+  });
+  teamGoal?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      startTeam();
+    }
+  });
+  $("#team-send")?.addEventListener("click", sendTeamPrompt);
+  teamDraft?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendTeamPrompt();
+    }
+  });
+  teamDraft?.addEventListener("input", () => {
+    teamDraft.style.height = "";
+    teamDraft.style.height = `${Math.min(160, Math.max(40, teamDraft.scrollHeight))}px`;
+    renderTeamChrome();
+  });
+  teamDraft?.addEventListener("blur", renderTeamChrome);
+  $("#team-stop")?.addEventListener("click", () => {
+    if (!state.teamChat) return;
+    state.stopping = true;
+    paintClock();
+    setStatus("stopping team", "waiting for the team to end the turn");
+    renderTeamChrome();
+    ipc("stop").catch(showError);
+  });
+
+  function scheduleTeamRefresh() {
+    window.clearTimeout(teamRefreshTimer);
+    teamRefreshTimer = window.setTimeout(() => {
+      if (teamPageVisible() && state.teamChat) refreshTeam();
+      scheduleTeamRefresh();
+    }, state.teamChat ? 2000 : 5000);
+  }
+  scheduleTeamRefresh();
 
   $("#agent-cancel")?.addEventListener("click", () => {
     if (!state.agentId) return;
@@ -1356,7 +1524,9 @@
     bodyY = stage.clientHeight / 2;
     addEventListener("resize", fitCat);
     if (stage && window.ResizeObserver) new ResizeObserver(fitCat).observe(stage);
-    setInterval(clipTick, 33);
+    setInterval(() => {
+      if (chatPageVisible()) clipTick();
+    }, 33);
     requestAnimationFrame(fitCat);
 
     if (hasBehavior) {
@@ -1374,7 +1544,9 @@
     cat.textContent = ART.idle;
     painted = ART.idle;
     fitCat();
-    setInterval(paint, 33);
+    setInterval(() => {
+      if (chatPageVisible()) paint();
+    }, 33);
     addEventListener("resize", fitCat);
   }
 
@@ -1588,8 +1760,7 @@
     if (!data.tool.running && /create_file|apply_patch/.test(data.tool.name)) {
       state.workspaceLoaded = false;
     }
-    const bubble = document.querySelector(`.bubble[data-idx="${data.idx}"]`);
-    if (bubble) bubble.replaceWith(bubbleEl(entry, data.idx));
+    eachBubble(data.idx, (el) => el.replaceWith(bubbleEl(entry, data.idx)));
     scrollBottom(false);
   }
 
@@ -1771,13 +1942,36 @@
       transcript.hidden = true;
       stage.hidden = false;
       fitCat();
-      return;
+    } else {
+      stage.hidden = true;
+      transcript.hidden = false;
+      state.entries.forEach((entry, i) => transcript.append(bubbleEl(entry, i)));
+      scrollBottom(true);
     }
+    if (state.teamChat) renderTeamChat();
+    else if (teamChatEl) teamChatEl.replaceChildren();
+  }
 
-    stage.hidden = true;
-    transcript.hidden = false;
-    state.entries.forEach((entry, i) => transcript.append(bubbleEl(entry, i)));
-    scrollBottom(true);
+  function transcriptRoots() {
+    return [transcript, teamChatEl].filter(Boolean);
+  }
+
+  function findBubble(root, idx) {
+    return root ? root.querySelector(`.bubble[data-idx="${idx}"]`) : null;
+  }
+
+  function eachBubble(idx, fn) {
+    for (const root of transcriptRoots()) {
+      const el = findBubble(root, idx);
+      if (el) fn(el, root);
+    }
+  }
+
+  function scrollRoot(root, force) {
+    if (!root) return;
+    if (force || root.scrollHeight - root.scrollTop - root.clientHeight < 80) {
+      root.scrollTop = root.scrollHeight;
+    }
   }
 
   function setGenerating(on) {
@@ -1798,6 +1992,7 @@
     if (clock) clock.hidden = !on;
     if (on) paintClock();
     refreshSend();
+    renderTeamChrome();
   }
 
   let turnStart = 0;
@@ -1824,9 +2019,20 @@
     $("#st-context").textContent = `${s.ctx} / ${s.max}`;
     $("#st-speed").textContent = `${s.speed} tok/s`;
     if (typeof s.team === "boolean") {
+      const entering = s.team && !state.teamChat;
       state.teamChat = s.team;
+      if (!s.team) {
+        state.team = [];
+        teamMemberId = "";
+        teamSignature = "";
+      }
+      if (state.teamChat) renderTeamChat();
+      else if (teamChatEl) teamChatEl.replaceChildren();
+      renderTeam();
       renderTeamBoard();
+      renderTeamChrome();
       if (state.teamChat) refreshTeam();
+      if (entering) activate("team");
     }
   }
 
@@ -2220,7 +2426,10 @@
           .catch(showError);
       });
 
-      row.append(b, pop, split);
+      row.append(b);
+      if (!c.team) {
+        row.append(pop, split);
+      }
       box.append(row);
     }
   }
@@ -2915,19 +3124,20 @@
     closeFiles();
   });
 
-  function sendPrompt(text) {
+  function sendPrompt(text, fromTeam = false) {
     ipc("send", { text })
       .then((d) => {
-        draft.value = "";
+        if (!fromTeam) draft.value = "";
         setPending(null);
         setGenerating(!!d.generating);
         state.chatId = d.chat_id || state.chatId;
         renderTranscript(d.entries);
         setSession(d.session);
         setLastCompaction(d.last_compaction);
-        setStatus(d.status);
+        setStatus(d.status, d.detail);
         setChats(d.chats);
-        activate("chat");
+        if (state.teamChat) activate("team");
+        else if (!fromTeam) activate("chat");
       })
       .catch(showError);
   }
@@ -3100,7 +3310,7 @@
         setLastCompaction(d.last_compaction);
         setStatus(undefined, d.detail);
         setChats(state.chats);
-        activate("chat");
+        activate(state.teamChat ? "team" : "chat");
         if (d.resume_mission) {
           window.setTimeout(() => sendPrompt(d.resume_mission), 500);
         }
@@ -3706,48 +3916,60 @@
 
   const events = {
     delta(d) {
-      let el = document.querySelector(`.bubble[data-idx="${d.idx}"]`);
-      if (!el) return;
       if (!state.firstToken) {
         state.firstToken = true;
         paintClock();
       }
 
       const entry = state.entries[d.idx];
-      if (d.fresh && entry) {
+      if (!entry) return;
+
+      if (d.fresh) {
         entry.text = "";
         entry.reasoning = "";
         entry.thought = "";
         entry.stats = "";
         entry.working = false;
         entry.tools = [];
-        el.replaceWith(bubbleEl(entry, d.idx));
-        el = document.querySelector(`.bubble[data-idx="${d.idx}"]`);
-        if (!el) return;
       }
 
       if (!d.reasoning && state.generating && repetitionDetected(d.text)) {
         stopForRepetition();
       }
 
-      if (d.reasoning) {
-        ensureThought(el).textContent += d.text;
-      } else {
-        let body = el.querySelector(".body");
-        if (!body) {
-          body = document.createElement("div");
-          body.className = "body";
-          const stats = el.querySelector(".stats");
-          el.insertBefore(body, stats || null);
+      // Create or reset the bubble in every visible transcript before the
+      // delta is appended, so the team view streams exactly like the chat.
+      for (const root of transcriptRoots()) {
+        root.querySelectorAll(".team-chat-empty").forEach((el) => el.remove());
+        let el = findBubble(root, d.idx);
+        if (!el || d.fresh) {
+          const next = bubbleEl(entry, d.idx);
+          if (el) el.replaceWith(next);
+          else root.append(next);
+          el = next;
         }
-        body.textContent += d.text;
       }
 
-      if (entry) {
-        if (d.reasoning) entry.reasoning += d.text;
-        else entry.text += d.text;
+      if (d.reasoning) entry.reasoning += d.text;
+      else entry.text += d.text;
+
+      for (const root of transcriptRoots()) {
+        const el = findBubble(root, d.idx);
+        if (!el) continue;
+        if (d.reasoning) {
+          ensureThought(el).textContent += d.text;
+        } else {
+          let body = el.querySelector(".body");
+          if (!body) {
+            body = document.createElement("div");
+            body.className = "body";
+            const stats = el.querySelector(".stats");
+            el.insertBefore(body, stats || null);
+          }
+          body.textContent += d.text;
+        }
+        scrollRoot(root, false);
       }
-      scrollBottom(false);
     },
 
     // A tool round ended. Keep its text, thought and cards visible and add a
@@ -3757,16 +3979,16 @@
       if (!entry) return;
       entry.working = true;
       entry.stats = "";
-      const el = document.querySelector(`.bubble[data-idx="${d.idx}"]`);
-      if (el) el.replaceWith(bubbleEl(entry, d.idx));
+      eachBubble(d.idx, (el) => el.replaceWith(bubbleEl(entry, d.idx)));
+      if (state.teamChat) renderTeamChat();
       scrollBottom(false);
     },
 
     roundend(d) {
       if (!d || !d.entry) return;
       state.entries[d.idx] = d.entry;
-      const el = document.querySelector(`.bubble[data-idx="${d.idx}"]`);
-      if (el) el.replaceWith(bubbleEl(d.entry, d.idx));
+      eachBubble(d.idx, (el) => el.replaceWith(bubbleEl(d.entry, d.idx)));
+      if (state.teamChat) renderTeamChat();
       scrollBottom(false);
     },
 
@@ -3777,14 +3999,15 @@
       entry.reasoning = d.reasoning;
       entry.working = false;
       if (!entry.thought && d.reasoning) entry.thought = "Thinking...";
-      const el = document.querySelector(`.bubble[data-idx="${d.idx}"]`);
-      if (el) el.replaceWith(bubbleEl(entry, d.idx));
+      eachBubble(d.idx, (el) => el.replaceWith(bubbleEl(entry, d.idx)));
+      if (state.teamChat) renderTeamChat();
       scrollBottom(false);
     },
 
     append(d) {
       state.entries.push(d.entry);
       transcript.append(bubbleEl(d.entry, d.idx));
+      if (state.teamChat) renderTeamChat();
       scrollBottom(false);
     },
 
@@ -3896,9 +4119,11 @@
     state.workspaceLoaded = false;
     if (state.code) loadWorkspaceFiles();
     renderTranscript(d.entries);
+    renderTeamChat();
+    renderTeamChrome();
     updateHint();
     const initial = location.hash.replace(/^#/, "");
-    activate(labels[initial] ? initial : "chat");
+    activate(state.teamChat ? "team" : labels[initial] ? initial : "chat");
     if (d.resume_mission) {
       window.setTimeout(() => sendPrompt(d.resume_mission), 600);
     }
