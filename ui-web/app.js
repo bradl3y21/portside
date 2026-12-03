@@ -1877,6 +1877,7 @@
     $("#approval-title").textContent = d.title || "Approval";
     $("#approval-body").textContent = d.body || "";
     $("#approval-panel").hidden = false;
+    setStatus("approval required", d.title || "");
     $("#approval-apply").focus();
   }
 
@@ -1919,6 +1920,7 @@
     const id = approvalId;
     approvalId = 0;
     $("#approval-panel").hidden = true;
+    flashComposerHint(ok ? (session ? "approval: session grant" : "approval: allow once") : "approval: denied");
     if (id) ipc("approval", { id, ok, session }).catch(showError);
   }
 
@@ -2048,7 +2050,19 @@
           .catch(showError);
       });
 
-      row.append(b, pop);
+      const split = document.createElement("button");
+      split.className = "ghost chat-window chat-split";
+      split.textContent = "◫";
+      split.title = "Split this chat beside the main window";
+      split.setAttribute("aria-label", `Split ${c.title} beside the main window`);
+      split.addEventListener("click", (event) => {
+        event.stopPropagation();
+        ipc("open_chat_window", { id: c.id, tile: true })
+          .then((d) => setStatus(d.status, d.detail || ""))
+          .catch(showError);
+      });
+
+      row.append(b, pop, split);
       box.append(row);
     }
   }
@@ -2226,6 +2240,7 @@
   const COMMANDS = [
     { name: "help", desc: "Show this command list" },
     { name: "new", desc: "Start a new chat" },
+    { name: "window", desc: "Open this chat in a separate window" },
     { name: "clear", desc: "Clear the current chat" },
     { name: "compact", desc: "Summarize older turns to free context" },
     { name: "checkpoint", desc: "Write a resumable brief for this chat" },
@@ -2594,6 +2609,14 @@
       newChat();
       return true;
     }
+    if (command === "/window") {
+      draft.value = "";
+      closeCommands();
+      ipc("open_chat_window", state.chatId ? { id: state.chatId } : {})
+        .then((d) => setStatus(d.status, d.detail || ""))
+        .catch(showError);
+      return true;
+    }
     if (command === "/stop") {
       draft.value = "";
       if (state.generating) ipc("stop").catch(showError);
@@ -2789,6 +2812,16 @@
   }
 
   $("#new-chat").addEventListener("click", newChat);
+  $("#new-window").addEventListener("click", () => {
+    ipc("open_chat_window", state.chatId ? { id: state.chatId } : {})
+      .then((d) => setStatus(d.status, d.detail || ""))
+      .catch(showError);
+  });
+  $("#new-split").addEventListener("click", () => {
+    ipc("open_chat_window", state.chatId ? { id: state.chatId, tile: true } : { tile: true })
+      .then((d) => setStatus(d.status, d.detail || ""))
+      .catch(showError);
+  });
   $("#open-project").addEventListener("click", pickProject);
   $("#settings-open-project").addEventListener("click", pickProject);
 

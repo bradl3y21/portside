@@ -12956,14 +12956,26 @@ impl App {
                 let id = args
                     .get("id")
                     .and_then(|x| x.as_str())
-                    .ok_or("open_chat_window needs an id")?;
-                let chat = store::load(&self.project, id)?;
+                    .map(str::trim)
+                    .unwrap_or("");
+                let (chat_id, chat_title) = if id.is_empty() {
+                    ("new".to_string(), "new chat".to_string())
+                } else {
+                    let chat = store::load(&self.project, id)?;
+                    (chat.id, chat.title)
+                };
+                let tile = args.get("tile").and_then(|x| x.as_bool()).unwrap_or(false);
                 let exe = std::env::current_exe().map_err(|e| e.to_string())?;
                 let mut cmd = Command::new(exe);
-                cmd.arg("web").arg("--chat").arg(&chat.id);
+                cmd.arg("web").arg("--chat").arg(&chat_id);
                 cmd.env("PORTSIDE_PROJECT", &self.settings.workspace);
                 cmd.env("PORTSIDE_PORT", self.port.to_string());
                 cmd.env("PORTSIDE_EDGE0", if self.is_edge0 { "1" } else { "0" });
+                if tile {
+                    #[cfg(windows)]
+                    crate::web::tile_main_left();
+                    cmd.env("PORTSIDE_TILE", "right");
+                }
                 #[cfg(windows)]
                 {
                     use std::os::windows::process::CommandExt;
@@ -12973,7 +12985,7 @@ impl App {
                     .spawn()
                     .map_err(|e| format!("open chat window: {e}"))?;
                 Ok(self.note_reply(
-                    format!("opened chat window for {}", chat.title),
+                    format!("opened chat window for {chat_title}"),
                     "chat window",
                     format!("pid {}", child.id()),
                 ))

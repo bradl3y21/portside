@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 use tao::{
-    dpi::LogicalSize,
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
     window::{Icon, Theme, WindowBuilder},
@@ -45,6 +45,87 @@ fn notify_window(window: &tao::window::Window) {
 
 #[cfg(not(windows))]
 fn notify_window(_window: &tao::window::Window) {}
+
+#[cfg(windows)]
+pub(crate) fn work_area() -> Option<(i32, i32, i32, i32)> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWORKAREA};
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            &mut rect as *mut RECT as *mut core::ffi::c_void,
+            0,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    Some((
+        rect.left,
+        rect.top,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+    ))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn work_area() -> Option<(i32, i32, i32, i32)> {
+    None
+}
+
+#[cfg(windows)]
+pub(crate) fn tile_main_left() {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetForegroundWindow, GetWindowRect, SetWindowPos, SWP_NOACTIVATE,
+        SWP_NOZORDER,
+    };
+    let Some((x, y, w, h)) = work_area() else {
+        return;
+    };
+    let hwnd = unsafe {
+        let title: Vec<u16> = "Portside\0".encode_utf16().collect();
+        let found = FindWindowW(std::ptr::null(), title.as_ptr());
+        if found.is_null() {
+            GetForegroundWindow()
+        } else {
+            found
+        }
+    };
+    if hwnd.is_null() {
+        return;
+    }
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            x,
+            y,
+            w / 2,
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn tile_main_left() {}
 
 fn eval_exit_if_requested() {
     if std::env::var_os("PORTSIDE_EVAL_EXIT").is_some() {
@@ -415,16 +496,21 @@ pub fn run(
         app.is_edge0 = true;
     }
     app.set_health_channel(health_tx);
-    let chat_title = if let Some(id) = chat.as_deref() {        match app.handle("open_chat", &serde_json::json!({ "id": id }), &proxy) {
-            Ok(_) => app
-                .chats
-                .iter()
-                .find(|chat| chat.id == id)
-                .map(|chat| chat.title.clone())
-                .unwrap_or_else(|| "chat".into()),
-            Err(err) => {
-                app.status = format!("open chat failed: {err}");
-                "Portside chat".into()
+    let chat_title = if let Some(id) = chat.as_deref() {
+        if id == "new" {
+            "new chat".to_string()
+        } else {
+            match app.handle("open_chat", &serde_json::json!({ "id": id }), &proxy) {
+                Ok(_) => app
+                    .chats
+                    .iter()
+                    .find(|chat| chat.id == id)
+                    .map(|chat| chat.title.clone())
+                    .unwrap_or_else(|| "chat".into()),
+                Err(err) => {
+                    app.status = format!("open chat failed: {err}");
+                    "Portside chat".into()
+                }
             }
         }
     } else {
@@ -471,6 +557,17 @@ pub fn run(
             if chat_only { 480.0 } else { 560.0 },
         ))
         .build(&event_loop)?;
+    if chat_only {
+        window.set_focus();
+    }
+    #[cfg(windows)]
+    if std::env::var("PORTSIDE_TILE").ok().as_deref() == Some("right") {
+        tile_main_left();
+        if let Some((x, y, w, h)) = work_area() {
+            window.set_outer_position(PhysicalPosition::new(x + w / 2, y));
+            window.set_inner_size(PhysicalSize::new(w / 2, h));
+        }
+    }
 
     let ipc_proxy = proxy.clone();
     let drag_proxy = proxy.clone();

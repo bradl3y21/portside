@@ -23,6 +23,11 @@ The child inherits the active project, port and engine kind through
 `PORTSIDE_PROJECT`, `PORTSIDE_PORT` and `PORTSIDE_EDGE0`, loads that exact chat
 from disk, and points its WebView at `chat.html`.
 
+The **◫** button (or **+ Split** above the chat list) does the same and also
+tiles the main window to the left half and the chat to the right half. This is
+a visual split using two windows, not a second chat pane inside the same
+WebView.
+
 ## Behavior
 
 - Uses the server that is already running; it never starts or stops a model

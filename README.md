@@ -178,10 +178,11 @@ and a streaming chat pane. Four tabs: **Chat**, **Voice**, **Models** and
   tools, element comments and a user handoff. Files searches the workspace and
   previews a file. `Ctrl+K` opens the panel command palette.
 - **Chat windows** (the ↗ button on a chat row) open a chat-only window with
-  its own process: transcript, composer, tool cards, approvals and stop. It
-  connects to the already-running local server and shares the project and chat
-  files, without copying the full app shell. Open one per chat to work on
-  several conversations at once. Details: `docs/CHAT-WINDOWS.md`.
+  its own process: transcript, composer, tool cards, approvals and stop. The ◫
+  button or **+ Split** also tiles the main window left and the chat right.
+  They connect to the already-running local server and share the project and
+  chat files, without copying the full app shell. Details:
+  `docs/CHAT-WINDOWS.md`.
 - **Shortcuts:** `Ctrl+K` palette, `Ctrl+N` new chat, `Ctrl+L` focus composer,
   `Ctrl+1..4` Chat/Voice/Models/Settings, `Ctrl+Alt+B/F/N/A/M/P` side panels,
   `Esc` closes the palette, toast or side panel.
@@ -223,7 +224,7 @@ arguments run immediately; `/search` inserts its argument prompt.
 `/help`, `/new`, `/clear`, `/compact`, `/search <query>`, `/context`, `/plan`,
 `/think`, `/undo`, `/rewind [both|code|chat] [turns]`, `/stop`, `/web`, `/voice`,
 `/models`, `/settings`, `/plugins`, `/plugin enable|disable <id>`, `/trust`,
-`/untrust`
+`/untrust`, `/window`
 
 ### Coding mode
 

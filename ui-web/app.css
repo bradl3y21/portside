@@ -1482,7 +1482,7 @@ body.is-dragging #pane, body.is-dragging #pane * { cursor: copy; }
 .modal {
   position: fixed;
   inset: 0;
-  z-index: 50;
+  z-index: 200;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1591,6 +1591,12 @@ body.is-dragging #pane, body.is-dragging #pane * { cursor: copy; }
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.approval-hint {
+  color: var(--muted);
+  font-size: 11px;
+  text-align: right;
 }
 
 .approval-actions .accent {
