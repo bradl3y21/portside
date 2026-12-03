@@ -107,7 +107,7 @@ time; llama.cpp divides the configured `-c` across slots (at `-c 102400` and two
 slots each slot has 51200 tokens). When the run ends, stops or is resumed after a
 restart, the slot count is restored or reapplied accordingly. The Team run strip
 shows the slot budget and the number of running tasks, and the Settings server
-line shows the live slot count.
+line shows the configured slot count.
 
 An external `serve` process cannot be resized by the app. Team start then
 records `server slots unchanged` and falls back to one slot.

@@ -66,7 +66,7 @@ opens the Browser / Files / Network split pane.
   reapplies the run's saved `max_parallel`. External servers are left alone and
   the run records `server slots unchanged`.
 - The Team run strip shows `N slot(s)` and the number of running tasks; the
-  Settings server line shows the live slot count. The slot budget is persisted
+  Settings server line shows the configured slot count. The slot budget is persisted
   in the run and survives a restart.
 - Read-only batches already used multiple slots. Now ready writers may also run
   in parallel, but only with the opt-in `worktrees` checkbox and only when every
