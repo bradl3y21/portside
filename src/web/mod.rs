@@ -260,6 +260,7 @@ pub enum UserEvent {
         ok: bool,
     },
     Undo(app::UndoEdit),
+    #[allow(dead_code)]
     Approval {
         id: u64,
         title: String,

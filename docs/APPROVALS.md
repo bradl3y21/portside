@@ -2,10 +2,17 @@
 
 Status: **client defaults in Settings**, 2026-12-02
 
-Portside **allows writes and shell commands by default**. The approval panel
+Portside **allows writes and shell commands by default**. An approval prompt
 appears only when the client setting or the project policy says `ask`; `deny`
-refuses without a panel. Read-only tools (`read`, `grep`, `list_files`) never
-ask. The panel has three answers: apply, **allow for session**, and reject.
+refuses without a prompt. Read-only tools (`read`, `grep`, `list_files`) never
+ask. On Windows the prompt is a native message box with three answers:
+
+- **Yes** — allow once
+- **No** — allow for this session
+- **Cancel** — deny
+
+A native dialog is used instead of a WebView modal so detached chat windows
+cannot miss the click when they lose focus.
 
 ## Client defaults
 

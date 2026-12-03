@@ -2268,6 +2268,7 @@ fn send_status(proxy: &tao::event_loop::EventLoopProxy<UserEvent>, text: String,
     let _ = proxy.send_event(UserEvent::Status { text, detail });
 }
 
+#[allow(dead_code)]
 static APPROVAL_NEXT: AtomicU64 = AtomicU64::new(1);
 /// The workspace used by permission hooks. Updated whenever a turn starts.
 static HOOK_ROOT: OnceLock<Mutex<PathBuf>> = OnceLock::new();
@@ -2314,6 +2315,8 @@ fn approve(
     title: &str,
     body: &str,
 ) -> bool {
+    #[cfg(windows)]
+    let _ = proxy;
     if let Ok(allowed) = session.lock() {
         if approval_allowed(keys, &allowed) {
             return true;
@@ -2340,24 +2343,62 @@ fn approve(
         }
         _ => body.to_string(),
     };
-    let (tx, rx) = mpsc::channel();
-    let id = APPROVAL_NEXT.fetch_add(1, Ordering::Relaxed);
-    let _ = proxy.send_event(UserEvent::Approval {
-        id,
-        title: title.to_string(),
-        body: body.chars().take(30_000).collect(),
-        reply: tx,
-    });
-    match rx.recv().unwrap_or(ApprovalAnswer::Deny) {
-        ApprovalAnswer::Deny => false,
-        ApprovalAnswer::Once => true,
-        ApprovalAnswer::Session => {
+    // A native dialog is the reliable approval surface on Windows. It works
+    // from detached chat windows and never depends on the WebView modal.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, MessageBoxW, IDCANCEL, IDNO, IDYES, MB_ICONWARNING,
+            MB_TOPMOST, MB_YESNOCANCEL,
+        };
+        let caption: Vec<u16> = "Portside approval\0".encode_utf16().collect();
+        let message = format!(
+            "{title}\n\n{body}\n\nYes = allow once\nNo = allow for this session\nCancel = deny"
+        );
+        let message: Vec<u16> = message.chars().take(60_000).collect::<String>().encode_utf16().chain(std::iter::once(0)).collect();
+        let answer = unsafe {
+            MessageBoxW(
+                GetForegroundWindow(),
+                message.as_ptr(),
+                caption.as_ptr(),
+                MB_YESNOCANCEL | MB_ICONWARNING | MB_TOPMOST,
+            )
+        };
+        if answer == IDYES {
+            return true;
+        }
+        if answer == IDNO {
             if let Ok(mut allowed) = session.lock() {
                 for key in keys {
                     allowed.insert(key.clone());
                 }
             }
-            true
+            return true;
+        }
+        let _ = IDCANCEL;
+        return false;
+    }
+    #[cfg(not(windows))]
+    {
+        let (tx, rx) = mpsc::channel();
+        let id = APPROVAL_NEXT.fetch_add(1, Ordering::Relaxed);
+        let _ = proxy.send_event(UserEvent::Approval {
+            id,
+            title: title.to_string(),
+            body: body.chars().take(30_000).collect(),
+            reply: tx,
+        });
+        match rx.recv().unwrap_or(ApprovalAnswer::Deny) {
+            ApprovalAnswer::Deny => false,
+            ApprovalAnswer::Once => true,
+            ApprovalAnswer::Session => {
+                if let Ok(mut allowed) = session.lock() {
+                    for key in keys {
+                        allowed.insert(key.clone());
+                    }
+                }
+                true
+            }
         }
     }
 }

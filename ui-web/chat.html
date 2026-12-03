@@ -34,9 +34,9 @@
       <div class="approval-title" id="approval-title">Approval</div>
       <pre class="approval-body" id="approval-body"></pre>
       <div class="approval-actions">
-        <button class="ghost" id="approval-deny">Deny</button>
-        <button class="ghost" id="approval-session">Allow for session</button>
-        <button class="primary" id="approval-allow">Allow once</button>
+        <button class="ghost" id="approval-deny" onclick="window.__psApprove&&window.__psApprove(false)">Deny</button>
+        <button class="ghost" id="approval-session" onclick="window.__psApprove&&window.__psApprove(true,true)">Allow for session</button>
+        <button class="primary" id="approval-allow" onclick="window.__psApprove&&window.__psApprove(true)">Allow once</button>
       </div>
     </div>
   </section>

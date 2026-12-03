@@ -2083,6 +2083,7 @@
   $("#approval-apply").addEventListener("click", () => answerApproval(true));
   $("#approval-session").addEventListener("click", () => answerApproval(true, true));
   $("#approval-cancel").addEventListener("click", () => answerApproval(false));
+  window.__psApprove = (ok, session = false) => answerApproval(!!ok, !!session);
 
   function onServer(s) {
     if (!s) return;

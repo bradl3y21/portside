@@ -478,12 +478,12 @@
     <div class="modal-head">
       <h2 id="approval-title">Approval</h2>
       <div class="spacer"></div>
-      <button class="ghost" id="approval-cancel">reject</button>
+      <button class="ghost" id="approval-cancel" onclick="window.__psApprove&&window.__psApprove(false)">reject</button>
     </div>
     <pre class="approval-body" id="approval-body"></pre>
     <div class="approval-actions">
-      <button class="ghost" id="approval-session" title="allow this command or file for the rest of this app session">allow for session</button>
-      <button class="accent" id="approval-apply">apply</button>
+      <button class="ghost" id="approval-session" title="allow this command or file for the rest of this app session" onclick="window.__psApprove&&window.__psApprove(true,true)">allow for session</button>
+      <button class="accent" id="approval-apply" onclick="window.__psApprove&&window.__psApprove(true)">apply</button>
     </div>
     <div class="approval-hint">Enter allows once · Esc denies</div>
   </div>

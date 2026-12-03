@@ -452,6 +452,7 @@
   $("#approval-allow").addEventListener("click", () => answerApproval(true));
   $("#approval-session").addEventListener("click", () => answerApproval(true, true));
   $("#approval-deny").addEventListener("click", () => answerApproval(false));
+  window.__psApprove = (ok, session = false) => answerApproval(!!ok, !!session);
   $("#new-chat").addEventListener("click", () => {
     ipc("new_chat")
       .then((d) => applyReply(d))
