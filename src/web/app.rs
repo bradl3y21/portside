@@ -4729,21 +4729,11 @@ fn run_team(
         return "team failed: at most six members".into();
     }
     let members: Vec<Value> = members.into_iter().take(6).collect();
-    let has_general = members.iter().any(|member| {
-        member
-            .get("agent")
-            .and_then(|v| v.as_str())
-            .map(|agent| agent == "general")
-            .unwrap_or(false)
-    });
-    let parallel = if has_general {
-        1
-    } else {
-        max_parallel
-            .clamp(1, SUBAGENT_MAX_PARALLEL)
-            .min(members.len())
-            .max(1)
-    };
+    let parallel = max_parallel
+        .clamp(1, SUBAGENT_MAX_PARALLEL)
+        .min(members.len())
+        .max(1);
+    let writer_gate = Mutex::new(());
     let reports: Mutex<Vec<Option<String>>> = Mutex::new((0..members.len()).map(|_| None).collect());
     let board = Mutex::new(String::new());
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -4752,6 +4742,7 @@ fn run_team(
             let reports = &reports;
             let next = &next;
             let board = &board;
+            let writer_gate = &writer_gate;
             let steer = &steer;
             let members = &members;
             let goal = &goal;
@@ -4796,6 +4787,11 @@ fn run_team(
                         Some(format!("team member {description} has an empty prompt"));
                     continue;
                 }
+                let _writer_guard = if agent == "general" {
+                    Some(writer_gate.lock().unwrap())
+                } else {
+                    None
+                };
                 let board_text = board.lock().unwrap().clone();
                 let steering_text = steer
                     .lock()

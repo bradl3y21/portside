@@ -39,9 +39,10 @@ The sidebar shows team chats as a team marker plus the title. Opening a team cha
 | `review` | architect (explore), reviewer (review) |
 
 The host builds the role prompts, so the model only supplies a one-line goal.
-Members work in the shared workspace, one writer at a time, and later members
-see the shared team board of earlier reports. Every member appears in the
-subagent card list and in the Team view.
+Members share a live team board of earlier reports. Read-only members run
+concurrently; general writers are serialized against each other so they cannot
+corrupt the shared workspace. Every member appears in the subagent card list and
+in the Team view.
 
 ## Team view
 
@@ -57,8 +58,9 @@ the board and steering stay together.
 
 ## Limits
 
-- Team runs are sequential when a general writer is present, to avoid write
-  conflicts in the shared workspace.
+- Read-only team members run concurrently. General writers are serialized one at
+  a time because they share the workspace; a second writer waits for the first
+  to finish.
 - The board updates from saved member metadata; it does not stream every token
   from every member live.
 - There is no separate team process or remote worker pool. The team uses the

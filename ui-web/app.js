@@ -99,7 +99,10 @@
       tab.textContent = on ? `[ ${labels[tab.dataset.page]} ]` : `  ${labels[tab.dataset.page]}  `;
     }
     for (const p of pages) p.hidden = p.dataset.page !== page;
-    if (page === "chat") fitCat();
+    if (page === "chat") {
+      fitCat();
+      if (!sidePanel.hidden && state.panelTab === "browser") showBrowser();
+    }
     if (page === "team") {
       refreshTeam();
       if (!state.teamChat) teamGoal?.focus();
@@ -206,6 +209,21 @@
   }
 
   function openPanel(tab = "browser") {
+    const chatPage = document.querySelector('.page[data-page="chat"]');
+    if (chatPage && chatPage.hidden) {
+      // Do not yank the user out of Team or another tab when a tool opens
+      // the browser. Keep the browser alive in the background; it becomes
+      // visible when the user returns to Chat.
+      if (tab === "browser") {
+        browserEnsure()
+          .then(() => {
+            browserBounds();
+            browserStatus("browser is running in the Chat panel");
+          })
+          .catch(() => {});
+      }
+      return;
+    }
     activate("chat");
     if (sidePanel.hidden) {
       sidePanel.hidden = false;
