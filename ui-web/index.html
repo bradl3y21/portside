@@ -10,6 +10,7 @@
 
 <div id="tabs" role="tablist" aria-label="Views">
   <button class="tab" role="tab" aria-selected="false" data-page="chat">[ Chat ]</button>
+  <button class="tab" role="tab" aria-selected="false" data-page="team">  Team  </button>
   <button class="tab" role="tab" aria-selected="false" data-page="voice">  Voice  </button>
   <button class="tab" role="tab" aria-selected="false" data-page="models">Models</button>
   <button class="tab" role="tab" aria-selected="false" data-page="settings">Settings</button>
@@ -59,6 +60,14 @@
       <div class="chat-col" id="chat-col">
       <div class="server-strip">
         <span id="server-state">server not running</span>
+      </div>
+
+      <div class="team-board" id="team-board" hidden>
+        <div class="team-board-head">
+          <span class="section">-- team --</span>
+          <span class="meta" id="team-board-count"></span>
+        </div>
+        <div class="team-board-list" id="team-board-list"></div>
       </div>
 
       <!-- The cat is text, not an image: 148x108 monospace glyphs. Two layers
@@ -261,6 +270,30 @@
           </div>
         </div>
       </aside>
+      </div>
+    </section>
+
+    <!-- ---------------- team -->
+    <section class="page" data-page="team" hidden>
+      <div class="team-shell">
+        <div class="files-bar network-bar">
+          <span class="meta" id="team-count">team</span>
+          <span class="panel-spacer"></span>
+          <button class="panel-icon" id="team-refresh" title="Refresh team">refresh</button>
+        </div>
+        <div class="files-body">
+          <div class="files-list" id="team-list"></div>
+          <div class="file-preview" id="team-preview">
+            <div class="file-preview-head">
+              <span id="team-title">select a team member</span>
+              <span class="panel-spacer"></span>
+              <button class="panel-icon" id="team-cancel" title="Cancel this team member">stop</button>
+              <button class="panel-icon" id="team-diff" title="Show the worktree diff">diff</button>
+              <button class="panel-icon" id="team-apply" title="Apply the worktree to the main tree">apply</button>
+            </div>
+            <pre id="team-body">team members and their reports will appear here. Start one with /team &lt;goal&gt;.</pre>
+          </div>
+        </div>
       </div>
     </section>
 

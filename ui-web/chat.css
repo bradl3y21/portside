@@ -70,6 +70,22 @@ button:disabled { opacity: .55; cursor: default; }
 
 .activity { border-top: 1px solid var(--line); padding: 6px 16px; color: var(--muted); font-size: 12px; }
 
+.team-board {
+  border-top: 1px solid var(--line);
+  padding: 8px 16px;
+  background: var(--panel);
+  max-height: 170px;
+  overflow: auto;
+}
+.team-board-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+.team-board-head .label { color: var(--accent-2); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
+.team-board-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 6px; }
+.team-card { border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; background: var(--panel-2); min-width: 0; }
+.team-card .role { margin: 0 0 2px; color: var(--accent-2); font-size: 11px; }
+.team-card .meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.team-card[data-status="running"] { border-color: var(--accent); }
+.team-card[data-status="failed"] { border-color: var(--danger); }
+
 .composer { border-top: 1px solid var(--line); padding: 10px 16px 12px; background: var(--panel); }
 #draft {
   width: 100%; max-width: 820px; display: block; margin: 0 auto; resize: none;

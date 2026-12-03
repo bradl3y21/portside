@@ -20,6 +20,9 @@ pub struct Session {
     /// Empty means a legacy flat chat, shown only during migration.
     #[serde(default)]
     pub project: String,
+    /// A chat created by `/team`, shown with a live team board.
+    #[serde(default)]
+    pub team: bool,
 }
 
 pub fn dir(project: &str) -> PathBuf {

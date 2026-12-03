@@ -674,6 +674,7 @@ body.is-resizing {
 }
 
 .chat-window:hover { color: var(--accent); }
+.ghost.is-team { color: var(--accent-2); }
 
 .chats::-webkit-scrollbar { width: 0; height: 0; }
 
@@ -682,6 +683,24 @@ body.is-resizing {
   color: var(--text-secondary);
   overflow-wrap: anywhere;
 }
+
+.team-board {
+  margin: 0 0 10px;
+  border: 1px solid var(--border-selected);
+  border-radius: 8px;
+  background: linear-gradient(180deg, #161c27, var(--panel));
+  padding: 8px 10px;
+  max-width: 820px;
+  width: calc(100% - 32px);
+  align-self: center;
+}
+.team-board-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+.team-board-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 6px; }
+.team-card { border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; background: var(--panel-2); min-width: 0; }
+.team-card .role { margin: 0 0 2px; color: var(--accent-2); }
+.team-card .meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.team-card[data-status="running"] { border-color: var(--accent); }
+.team-card[data-status="failed"] { border-color: var(--red); }
 
 .status { font-size: 13px; color: var(--muted); }
 .detail {

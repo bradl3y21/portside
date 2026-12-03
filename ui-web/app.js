@@ -39,8 +39,7 @@
   const state = {
     entries: [],
     models: [],
-    projects: [],
-    project: "",
+    projects: [],    project: "",
     projectName: "",
     chats: [],
     settings: {},
@@ -77,7 +76,8 @@
     commentName: "",
     agents: [],
     agentId: "",
-    customCommands: [],
+    team: [],
+    teamChat: false,    customCommands: [],
     customAgents: [],
     currentAgent: "build",
     processes: [],
@@ -87,7 +87,7 @@
   };
 
   // --------------------------------------------------------------- tabs
-  const labels = { chat: "Chat", voice: "Voice", models: "Models", settings: "Settings" };
+  const labels = { chat: "Chat", team: "Team", voice: "Voice", models: "Models", settings: "Settings" };
   const tabs = $$(".tab");
   const pages = $$(".page");
 
@@ -100,6 +100,7 @@
     }
     for (const p of pages) p.hidden = p.dataset.page !== page;
     if (page === "chat") fitCat();
+    if (page === "team") refreshTeam();
   }
 
   for (const tab of tabs) tab.addEventListener("click", () => activate(tab.dataset.page));
@@ -639,6 +640,155 @@
   }
 
   $("#agents-refresh")?.addEventListener("click", refreshAgents);
+
+  // ------------------------------------------------------------- team page
+  const teamList = $("#team-list");
+  const teamBody = $("#team-body");
+  const teamTitle = $("#team-title");
+  const teamCount = $("#team-count");
+  const teamBoard = $("#team-board");
+  const teamBoardList = $("#team-board-list");
+  const teamBoardCount = $("#team-board-count");
+  let teamMemberId = "";
+
+  function teamMember(id) {
+    return (state.team || []).find((member) => member.id === id) || null;
+  }
+
+  function renderTeam() {
+    if (!teamList) return;
+    const members = state.team || [];
+    if (teamCount) teamCount.textContent = `${members.length} agent(s)`;
+    teamList.replaceChildren();
+    if (!members.length) {
+      const empty = document.createElement("div");
+      empty.className = "file-row";
+      empty.textContent = "no team yet · type /team <goal> to start one";
+      teamList.append(empty);
+    }
+    for (const member of members) {
+      const row = document.createElement("button");
+      row.className = "file-row" + (member.id === teamMemberId ? " is-active" : "");
+      const age = member.age ? ` · ${member.age}s` : "";
+      row.textContent = `${member.status} · ${member.agent} · ${member.description}${age}`;
+      row.title = member.prompt || member.description;
+      row.addEventListener("click", () => selectTeamMember(member.id));
+      teamList.append(row);
+    }
+    const selected = teamMember(teamMemberId);
+    for (const [id, key] of [
+      ["#team-cancel", "can_cancel"],
+      ["#team-diff", "can_diff"],
+      ["#team-apply", "can_apply"],
+    ]) {
+      const button = $(id);
+      if (button) button.disabled = !(selected && selected[key]);
+    }
+  }
+
+  function renderTeamBoard() {
+    if (!teamBoard || !teamBoardList) return;
+    const members = state.team || [];
+    const show = state.teamChat || members.length > 0;
+    teamBoard.hidden = !show;
+    if (!show) return;
+    const running = members.filter((member) => member.status === "running").length;
+    const done = members.filter((member) => member.status === "done").length;
+    if (teamBoardCount) {
+      teamBoardCount.textContent = `${members.length} member(s) · ${running} running · ${done} done`;
+    }
+    teamBoardList.replaceChildren();
+    if (!members.length) {
+      const empty = document.createElement("div");
+      empty.className = "meta";
+      empty.textContent = "team is starting…";
+      teamBoardList.append(empty);
+      return;
+    }
+    for (const member of members) {
+      const card = document.createElement("div");
+      card.className = "team-card";
+      card.dataset.status = member.status || "";
+      const role = document.createElement("div");
+      role.className = "role";
+      role.textContent = `${member.agent} · ${member.description}`;
+      const status = document.createElement("div");
+      status.className = "meta";
+      const age = member.age ? ` · ${member.age}s` : "";
+      status.textContent = `${member.status}${age}`;
+      card.append(role, status);
+      const detail = String(member.report || "").trim().split("\n")[0];
+      if (detail) {
+        const line = document.createElement("div");
+        line.className = "meta";
+        line.textContent = detail.slice(0, 180);
+        card.append(line);
+      }
+      teamBoardList.append(card);
+    }
+  }
+
+  function selectTeamMember(id) {
+    teamMemberId = id;
+    renderTeam();
+    ipc("subagent_transcript", { id })
+      .then((data) => {
+        const member = teamMember(id);
+        if (teamTitle) teamTitle.textContent = `${member ? member.description : id} · ${data.status || ""}`;
+        if (teamBody) {
+          let text = "";
+          if (data.worktree) text += `worktree: ${data.worktree}\n`;
+          text += `\n${data.report || "(no report yet)"}\n\n--- transcript ---\n`;
+          for (const m of data.messages || []) {
+            const role = m.subagent ? "subagent" : m.role;
+            text += `\n[${role}]\n${m.content || ""}\n`;
+            if (m.reasoning) text += `(reasoning) ${m.reasoning}\n`;
+          }
+          teamBody.textContent = text;
+        }
+      })
+      .catch(showError);
+  }
+
+  function refreshTeam() {
+    ipc("subagents")
+      .then((data) => {
+        state.team = data.children || [];
+        renderTeam();
+        renderTeamBoard();
+        if (teamMemberId) selectTeamMember(teamMemberId);
+      })
+      .catch(() => {});
+  }
+
+  $("#team-refresh")?.addEventListener("click", refreshTeam);
+  $("#team-cancel")?.addEventListener("click", () => {
+    if (!teamMemberId) return;
+    ipc("subagent_cancel", { id: teamMemberId })
+      .then(() => refreshTeam())
+      .catch(showError);
+  });
+  $("#team-diff")?.addEventListener("click", () => {
+    if (!teamMemberId) return;
+    ipc("worktree_diff", { id: teamMemberId })
+      .then((data) => {
+        if (teamTitle) teamTitle.textContent = "worktree diff";
+        if (teamBody) teamBody.textContent = `${data.status || ""}\n\n${data.patch || "(no changes)"}`;
+      })
+      .catch(showError);
+  });
+  $("#team-apply")?.addEventListener("click", () => {
+    if (!teamMemberId) return;
+    if (!confirm("Apply this worktree to the main tree? The main tree must be clean.")) return;
+    ipc("worktree_apply", { id: teamMemberId })
+      .then((data) => {
+        if (teamBody) teamBody.textContent = `${data.status || ""}\n\n${data.patch || ""}`;
+        refreshTeam();
+      })
+      .catch(showError);
+  });
+  setInterval(refreshTeam, 1500);
+
   $("#agent-cancel")?.addEventListener("click", () => {
     if (!state.agentId) return;
     ipc("subagent_cancel", { id: state.agentId })
@@ -1673,6 +1823,11 @@
     $("#st-tokens").textContent = `${s.in} / ${s.out} out`;
     $("#st-context").textContent = `${s.ctx} / ${s.max}`;
     $("#st-speed").textContent = `${s.speed} tok/s`;
+    if (typeof s.team === "boolean") {
+      state.teamChat = s.team;
+      renderTeamBoard();
+      if (state.teamChat) refreshTeam();
+    }
   }
 
   function setMeter(m) {
@@ -2034,7 +2189,8 @@
       const b = document.createElement("button");
       b.className = "ghost";
       if (c.id === state.chatId) b.classList.add("is-active");
-      b.textContent = c.title;
+      if (c.team) b.classList.add("is-team");
+      b.textContent = c.team ? `team · ${c.title}` : c.title;
       b.title = c.title;
       b.addEventListener("click", () => openChat(c.id));
 
@@ -2240,6 +2396,7 @@
   const COMMANDS = [
     { name: "help", desc: "Show this command list" },
     { name: "new", desc: "Start a new chat" },
+    { name: "team", args: "goal", desc: "Autonomously build a goal with a subagent team" },
     { name: "window", desc: "Open this chat in a separate window" },
     { name: "clear", desc: "Clear the current chat" },
     { name: "compact", desc: "Summarize older turns to free context" },

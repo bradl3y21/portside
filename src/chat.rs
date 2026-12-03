@@ -1099,6 +1099,37 @@ pub fn task_tool() -> serde_json::Value {
     task_tool_with_agents(&[])
 }
 
+/// A coordinated team: one tool call fans out to several subagents with named
+/// roles, runs them concurrently and returns their reports together.
+pub fn team_tool_with_agents(_extra_agents: &[String]) -> serde_json::Value {
+    use serde_json::json;
+    json!([{
+        "type": "function",
+        "function": {
+            "name": "team",
+            "description": "Run a small team of subagents around one goal. Prefer preset=\"web\" or \
+                            preset=\"app\" for whole apps/websites; the host builds the roles and \
+                            keeps them coordinated. Advanced callers may pass members explicitly. \
+                            Use one short-line goal and never put raw newlines in JSON strings.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "goal": {
+                        "type": "string",
+                        "description": "The shared team goal in one line"
+                    },
+                    "preset": {
+                        "type": "string",
+                        "enum": ["web", "app", "review"],
+                        "description": "web: landing site or frontend; app: app with backend; review: read-only audit"
+                    }
+                },
+                "required": ["goal"]
+            }
+        }
+    }])
+}
+
 /// The task schema with user-defined subagent IDs appended to the agent enum.
 /// Only names are added, so the listing stays cheap.
 pub fn task_tool_with_agents(extra_agents: &[String]) -> serde_json::Value {

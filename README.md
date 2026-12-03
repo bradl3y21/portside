@@ -177,6 +177,9 @@ and a streaming chat pane. Four tabs: **Chat**, **Voice**, **Models** and
   The browser is an embedded WebView2 with multiple tabs, agent `browser_*`
   tools, element comments and a user handoff. Files searches the workspace and
   previews a file. `Ctrl+K` opens the panel command palette.
+- **Team chats** — start one with `/team <goal>`. The chat is marked `team ·
+  <title>` in the sidebar and shows a live team board in the conversation plus
+  a **Team** tab with member transcripts. See `docs/TEAMS.md`.
 - **Chat windows** (the ↗ button on a chat row) open a chat-only window with
   its own process: transcript, composer, tool cards, approvals and stop. The ◫
   button or **+ Split** also tiles the main window left and the chat right.
@@ -224,7 +227,7 @@ arguments run immediately; `/search` inserts its argument prompt.
 `/help`, `/new`, `/clear`, `/compact`, `/search <query>`, `/context`, `/plan`,
 `/think`, `/undo`, `/rewind [both|code|chat] [turns]`, `/stop`, `/web`, `/voice`,
 `/models`, `/settings`, `/plugins`, `/plugin enable|disable <id>`, `/trust`,
-`/untrust`, `/window`
+`/untrust`, `/window`, `/team <goal>`
 
 ### Coding mode
 

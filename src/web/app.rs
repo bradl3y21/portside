@@ -180,6 +180,8 @@ pub struct Model {
 pub struct Chat {
     pub id: String,
     pub title: String,
+    #[serde(default)]
+    pub team: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -1159,6 +1161,7 @@ pub struct App {
     pub project_name: String,
     pub chats: Vec<Chat>,
     pub chat_id: String,
+    pub team: bool,
     pub entries: Vec<Entry>,
     pub history: Vec<Msg>,
 
@@ -1755,12 +1758,18 @@ fn load_undo(workspace: &str) -> Vec<UndoEdit> {
 }
 
 fn store_snapshot(project: &str, id: &str, history: &[Msg]) {
+    let team = history
+        .iter()
+        .find(|m| m.role == "user" && !m.context)
+        .map(|m| m.content.trim_start().starts_with("Team mode."))
+        .unwrap_or(false);
     let s = store::Session {
         id: id.to_string(),
         title: store::title_of(history),
         updated: store::now(),
         msgs: history.to_vec(),
         project: project.to_string(),
+        team,
     };
     let _ = store::save(&s);
 }
@@ -4000,7 +4009,11 @@ fn run_subagent(
         .unwrap_or("explore")
         .trim();
     let docs_available = docs::DocsIndex::has_packs();
-    let worktree = if general {
+    let shared = args
+        .get("shared")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let worktree = if general && !shared {
         let Some(ws) = workspace else {
             return "subagent failed: general needs an open workspace".into();
         };
@@ -4019,7 +4032,7 @@ fn run_subagent(
     } else {
         None
     };
-    let workspace = if general {
+    let workspace = if general && !shared {
         general_ws.as_ref()
     } else {
         workspace
@@ -4510,6 +4523,253 @@ fn run_blocking_subagent(
     subagents::finish(&id, report.clone());
     let _ = subagents::save_meta(project, chat, &id);
     report
+}
+
+fn team_preset_members(goal: &str, preset: &str) -> Vec<Value> {
+    let goal = if goal.trim().is_empty() {
+        "Build the requested app or website"
+    } else {
+        goal.trim()
+    };
+    let mut members = vec![
+        json!({
+            "agent": "explore",
+            "description": "architect",
+            "prompt": format!(
+                "Inspect the workspace for this team goal: {goal}. Return the existing structure, \
+                 the file layout you recommend, the implementation order, the acceptance checks, \
+                 and the exact files the implementers should own. Do not edit."
+            )
+        }),
+        json!({
+            "agent": "general",
+            "description": "implementer",
+            "prompt": format!(
+                "Implement the core of this team goal: {goal}. Work in the shared workspace. \
+                 Build the smallest complete working version, keep files self-contained, and run \
+                 the narrowest available check. Do not touch files outside your assigned area."
+            )
+        }),
+    ];
+    match preset {
+        "review" => {
+            members.truncate(1);
+            members.push(json!({
+                "agent": "review",
+                "description": "reviewer",
+                "prompt": format!(
+                    "Review the current workspace for this goal: {goal}. Report bugs, missing \
+                     acceptance checks and security risks in severity order. Do not edit."
+                )
+            }));
+        }
+        "app" => {
+            members.push(json!({
+                "agent": "general",
+                "description": "backend",
+                "prompt": format!(
+                    "Add the data, server or persistence layer needed for this team goal: {goal}. \
+                     Own only backend or data files. Keep the API small and document every route. \
+                     Run the narrowest available check."
+                )
+            }));
+            members.push(json!({
+                "agent": "general",
+                "description": "tester",
+                "prompt": format!(
+                    "Validate this team goal end to end: {goal}. Inspect the implementation, add \
+                     or run the narrowest tests and gate command, and report exact failures. \
+                     Fix only test files unless the failure is a one-line integration issue."
+                )
+            }));
+        }
+        _ => {
+            members.push(json!({
+                "agent": "general",
+                "description": "frontend",
+                "prompt": format!(
+                    "Build the user-facing page for this team goal: {goal}. Own HTML/CSS/JS or the \
+                     equivalent frontend files, make it responsive and accessible, and check the \
+                     result in the local preview when available."
+                )
+            }));
+        }
+    }
+    members
+}
+
+fn run_team(
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+    args: Value,
+    port: u16,
+    workspace: Option<Workspace>,
+    gate: Option<GateConfig>,
+    permissions: Permissions,
+    project: String,
+    chat: String,
+    session: Arc<Mutex<HashSet<String>>>,
+    cancel: Arc<AtomicBool>,
+    web_on: bool,
+    profile: ModelProfile,
+    max_parallel: usize,
+) -> String {
+    let goal = args
+        .get("goal")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let preset = args
+        .get("preset")
+        .and_then(|v| v.as_str())
+        .unwrap_or("web")
+        .trim()
+        .to_ascii_lowercase();
+    let members = team_preset_members(&goal, &preset);
+    if members.len() < 2 {
+        return "team failed: add at least two members".into();
+    }
+    if members.len() > 6 {
+        return "team failed: at most six members".into();
+    }
+    let members: Vec<Value> = members.into_iter().take(6).collect();
+    let has_general = members.iter().any(|member| {
+        member
+            .get("agent")
+            .and_then(|v| v.as_str())
+            .map(|agent| agent == "general")
+            .unwrap_or(false)
+    });
+    let parallel = if has_general {
+        1
+    } else {
+        max_parallel
+            .clamp(1, SUBAGENT_MAX_PARALLEL)
+            .min(members.len())
+            .max(1)
+    };
+    let reports: Mutex<Vec<Option<String>>> = Mutex::new((0..members.len()).map(|_| None).collect());
+    let board = Mutex::new(String::new());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..parallel {
+            let reports = &reports;
+            let next = &next;
+            let board = &board;
+            let members = &members;
+            let goal = &goal;
+            let proxy = proxy.clone();
+            let cancel = cancel.clone();
+            let session = session.clone();
+            let permissions = permissions.clone();
+            let project = project.clone();
+            let chat = chat.clone();
+            let workspace = workspace.clone();
+            let gate = gate.clone();
+            scope.spawn(move || loop {
+                let slot = next.fetch_add(1, Ordering::Relaxed);
+                if slot >= members.len() {
+                    break;
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    reports.lock().unwrap()[slot] = Some("team member cancelled".into());
+                    continue;
+                }
+                let member = &members[slot];
+                let agent = member
+                    .get("agent")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("explore")
+                    .trim()
+                    .to_string();
+                let description = member
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("team member")
+                    .trim()
+                    .to_string();
+                let prompt = member
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if prompt.is_empty() {
+                    reports.lock().unwrap()[slot] =
+                        Some(format!("team member {description} has an empty prompt"));
+                    continue;
+                }
+                let board_text = board.lock().unwrap().clone();
+                let child_args = json!({
+                    "agent": agent,
+                    "description": format!("team: {description}"),
+                    "prompt": format!(
+                        "Team goal: {goal}\n\nTeam board so far:\n{}\n\nYour role: {description}\n\n{prompt}",
+                        if board_text.trim().is_empty() {
+                            "(no teammate has reported yet)"
+                        } else {
+                            board_text.trim()
+                        }
+                    ),
+                    "background": false,
+                    "shared": true
+                });
+                let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_blocking_subagent(
+                        &proxy,
+                        &child_args,
+                        port,
+                        workspace.as_ref(),
+                        gate.as_ref(),
+                        &permissions,
+                        &project,
+                        &chat,
+                        &session,
+                        &cancel,
+                        web_on,
+                        profile,
+                    )
+                }))
+                .unwrap_or_else(|_| "team member failed: panicked".into());
+                {
+                    let mut shared = board.lock().unwrap();
+                    if !shared.is_empty() {
+                        shared.push_str("\n\n");
+                    }
+                    shared.push_str(&format!(
+                        "## {description}\n{}",
+                        head_chars(out.trim(), 4000)
+                    ));
+                }
+                reports.lock().unwrap()[slot] = Some(out);
+            });
+        }
+    });
+    let mut out = format!(
+        "TEAM REPORT\ngoal: {}\nmembers: {}\n",
+        if goal.is_empty() { "(none)" } else { &goal },
+        members.len()
+    );
+    let reports = reports.into_inner().unwrap();
+    for (i, member) in members.iter().enumerate() {
+        let description = member
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("team member");
+        let agent = member
+            .get("agent")
+            .and_then(|v| v.as_str())
+            .unwrap_or("explore");
+        out.push_str(&format!("\n## {description} ({agent})\n"));
+        match &reports[i] {
+            Some(report) => {
+                out.push_str(&head_chars(report.trim(), 8000));
+                out.push('\n');
+            }
+            None => out.push_str("(no report)\n"),
+        }
+    }
+    out
 }
 
 fn spawn_background_subagent(
@@ -7862,6 +8122,23 @@ print("EXPORTED", path, len(selected), "objects")
     }
 }
 
+fn team_prompt(goal: &str) -> String {
+    let goal = goal.trim();
+    format!(
+        "Team mode. Goal: {goal}\n\n\
+         Work autonomously until this is a working app or website. Initialize the mission first: \
+         goal, acceptance criteria, numbered features and the baseline commit.\n\n\
+         Then call team(goal=..., preset=\"web\") for a website, or team(goal=..., preset=\"app\") \
+         for a full app. Do not pass member prompts; the host supplies the team roles and runs \
+         them together.\n\n\
+         After the team returns, inspect every changed file, run the configured gate, fix \
+         failures, run quality_report, then call task(agent=\"review\") with the diff summary, \
+         gate verdict, quality verdict and screenshot paths.\n\n\
+         Continue across rounds without asking me; only stop for a genuine blocker. Do not claim \
+         success without gate and review evidence."
+    )
+}
+
 fn spawn_agent(
     proxy: tao::event_loop::EventLoopProxy<UserEvent>,
     cancel: Arc<AtomicBool>,
@@ -8085,6 +8362,9 @@ fn spawn_agent(
             if let Some(items) = chat::task_tool_with_agents(&custom_subagent_ids).as_array() {
                 tool_list.extend(items.iter().cloned());
             }
+            if let Some(items) = chat::team_tool_with_agents(&custom_subagent_ids).as_array() {
+                tool_list.extend(items.iter().cloned());
+            }
             if let Some(items) = chat::subagent_control_tool().as_array() {
                 tool_list.extend(items.iter().cloned());
             }
@@ -8215,6 +8495,11 @@ fn spawn_agent(
                      When several investigations are independent, issue several task calls in \
                      the same turn: they run concurrently up to the configured limit, and only \
                      their reports return. Do not batch tasks that depend on each other. \
+                     Call team(goal=..., preset=\"web\") to coordinate a small team around one \
+                     goal; the host builds the roles, runs them together, and returns a combined \
+                     TEAM REPORT while every member stays visible in the subagent pane. Use \
+                     preset=\"app\" for a full app and preset=\"review\" \
+                     for a read-only audit. \
                      For work you do not need immediately, set background=true: the agent keeps \
                      working while the child runs, then task_wait or task_status collects the \
                      report. Use task_cancel to stop a background child. \
@@ -9184,7 +9469,7 @@ fn spawn_agent(
                     .tool_calls
                     .iter()
                     .enumerate()
-                    .filter(|(_, call)| call.name == "task")
+                    .filter(|(_, call)| call.name == "task" || call.name == "team")
                     .map(|(i, _)| i)
                     .collect();
                 if !task_indices.is_empty() {
@@ -9236,7 +9521,23 @@ fn spawn_agent(
                                     .unwrap_or(false);
                                 let out = std::panic::catch_unwind(
                                     std::panic::AssertUnwindSafe(|| {
-                                        if background {
+                                        if call.name == "team" {
+                                            run_team(
+                                                proxy.clone(),
+                                                args.clone(),
+                                                port,
+                                                ws.cloned(),
+                                                gate.cloned(),
+                                                permissions.clone(),
+                                                project.clone(),
+                                                chat.clone(),
+                                                session.clone(),
+                                                cancel.clone(),
+                                                web_on,
+                                                profile,
+                                                subagent_parallel,
+                                            )
+                                        } else if background {
                                             spawn_background_subagent(
                                                 proxy.clone(),
                                                 port,
@@ -10112,6 +10413,7 @@ impl App {
             .map(|s| Chat {
                 id: s.id,
                 title: s.title,
+                team: s.team,
             })
             .collect();
         let code = settings.code && !project_id.is_empty();
@@ -10139,6 +10441,7 @@ impl App {
             project_name,
             chats,
             chat_id: String::new(),
+            team: false,
             entries: Vec::new(),
             history: Vec::new(),
             status: "offline".into(),
@@ -10240,6 +10543,7 @@ impl App {
             .map(|s| Chat {
                 id: s.id,
                 title: s.title,
+                team: s.team,
             })
             .collect();
     }
@@ -10255,6 +10559,7 @@ impl App {
             "ctx": self.ctx.to_string(),
             "speed": self.speed,
             "max": self.ctx_max.to_string(),
+            "team": self.team,
         })
     }
 
@@ -10359,6 +10664,7 @@ impl App {
             "chats": self.chats.clone(),
             "chat_id": self.chat_id,
             "entries": self.entries,
+            "team": self.team,
             "server": self.server(),
             "session": self.session(),
             "meter": self.meter(),
@@ -10467,6 +10773,7 @@ impl App {
         self.entries.clear();
         self.history.clear();
         self.chat_id.clear();
+        self.team = false;
         self.stats_in = 0;
         self.stats_out = 0;
         self.last_prompt_tokens = 0;
@@ -10792,6 +11099,7 @@ impl App {
             .map(|s| Chat {
                 id: s.id,
                 title: s.title,
+                team: s.team,
             })
             .collect();
         Ok(Reply {
@@ -11955,6 +12263,18 @@ impl App {
                     .unwrap_or("")
                     .trim()
                     .to_string();
+                if text == "/team" {
+                    return Err("usage: /team <goal>".into());
+                }
+                if let Some(goal) = text.strip_prefix("/team ") {
+                    let goal = goal.trim();
+                    if goal.is_empty() {
+                        return Err("usage: /team <goal>".into());
+                    }
+                    self.team = true;
+                    self.code = true;
+                    text = team_prompt(goal);
+                }
                 let mut turn_profile: Option<ModelProfile> = None;
                 let mut turn_agent: Option<crate::agents::Agent> = None;
                 let mut turn_permissions = self.permissions.clone();
@@ -13001,6 +13321,7 @@ impl App {
                 self.history = s.msgs.clone();
                 self.entries = entries_from(&s.msgs);
                 self.chat_id = s.id.clone();
+                self.team = s.team;
                 let mut in_tok = 0u64;
                 let mut out_tok = 0u64;
                 for m in &s.msgs {
