@@ -33,9 +33,12 @@ mod web;
 mod winimg;
 mod workspace;
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::json;
 
 fn usage() {
     println!(
@@ -62,6 +65,10 @@ fn usage() {
          \x20 llm-client chat --once \"prompt\"          one turn, then exit\n\
          \x20   in-chat: /exit /clear /system TEXT /temp F\n\
          \n\
+         HEADLESS\n\
+         \x20 llm-client -p \"prompt\" [--output-format text|json|stream-json]\n\
+         \x20                              [--port N] [--system TEXT] [--temperature F]\n\
+         \n\
          GUI\n\
          \x20 llm-client web [--page N] [--autostart] [--ask TEXT]   WebView2 shell\n\
          \n\
@@ -72,6 +79,7 @@ fn usage() {
 
 struct Opts {
     once: Option<String>,
+    output_format: String,
     system: Option<String>,
     temperature: f32,
     show_reasoning: bool,
@@ -107,6 +115,7 @@ fn default_dest() -> PathBuf {
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts {
         once: None,
+        output_format: "text".into(),
         system: None,
         temperature: 0.7,
         show_reasoning: true,
@@ -188,6 +197,14 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             }
             "--once" => {
                 o.once = Some(val(1)?);
+                i += 2;
+            }
+            "--output-format" => {
+                let format = val(1)?;
+                if !matches!(format.as_str(), "text" | "json" | "stream-json") {
+                    return Err("--output-format needs text, json or stream-json".into());
+                }
+                o.output_format = format;
                 i += 2;
             }
             "--system" => {
@@ -539,6 +556,100 @@ fn cmd_chat(o: &Opts) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_print(o: &Opts, prompt: &str) -> Result<(), String> {
+    let prompt = prompt.trim();
+    if prompt.is_empty() {
+        return Err("-p needs a prompt".into());
+    }
+    if !server::health(o.port) {
+        return Err(format!(
+            "no server answering on :{}; run `llm-client serve <model.gguf>` first",
+            o.port
+        ));
+    }
+    let mut msgs: Vec<chat::Msg> = Vec::new();
+    let mut system = o.system.clone().unwrap_or_default();
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let project = instructions::load(&cwd);
+    let block = project.prompt_block();
+    if !block.trim().is_empty() {
+        if !system.trim().is_empty() {
+            system.push_str("\n\n");
+        }
+        system.push_str(&block);
+    }
+    if !system.trim().is_empty() {
+        msgs.push(chat::Msg::system(system));
+    }
+    msgs.push(chat::Msg::user(prompt));
+    let started = Instant::now();
+    let mut out = String::new();
+    let stats = chat::stream(o.port, &msgs, o.temperature, None, |delta, reasoning| {
+        if !reasoning {
+            out.push_str(delta);
+            if o.output_format == "text" {
+                print!("{delta}");
+                let _ = std::io::stdout().flush();
+            }
+        }
+        if o.output_format == "stream-json" {
+            println!(
+                "{}",
+                json!({
+                    "type": "assistant_delta",
+                    "text": delta,
+                    "reasoning": reasoning
+                })
+            );
+            let _ = std::io::stdout().flush();
+        }
+    })?;
+    let duration_ms = started.elapsed().as_millis() as u64;
+    match o.output_format.as_str() {
+        "text" => {
+            println!();
+            println!(
+                "[{} tok, {:.1} tok/s, first {:.2}s]",
+                stats.completion_tokens,
+                stats.tok_per_s(),
+                stats.first_token_ms as f64 / 1000.0
+            );
+        }
+        "json" => println!(
+            "{}",
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "duration_ms": duration_ms,
+                "result": out,
+                "usage": {
+                    "input_tokens": stats.approx_prompt_tokens,
+                    "output_tokens": stats.completion_tokens
+                },
+                "session_id": format!("portside-{}", std::process::id())
+            })
+        ),
+        "stream-json" => println!(
+            "{}",
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "duration_ms": duration_ms,
+                "result": out,
+                "usage": {
+                    "input_tokens": stats.approx_prompt_tokens,
+                    "output_tokens": stats.completion_tokens
+                },
+                "session_id": format!("portside-{}", std::process::id())
+            })
+        ),
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
 fn cmd_status() -> Result<(), String> {
     match server::read_state() {
         None => {
@@ -634,6 +745,26 @@ fn main() -> ExitCode {
     if argv.is_empty() || argv[0] == "help" || argv[0] == "-h" || argv[0] == "--help" {
         usage();
         return ExitCode::SUCCESS;
+    }
+    if argv[0] == "-p" || argv[0] == "--print" {
+        let Some(prompt) = argv.get(1) else {
+            eprintln!("error: -p needs a prompt");
+            return ExitCode::FAILURE;
+        };
+        let opts = match parse_opts(&argv[2..]) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        return match cmd_print(&opts, prompt) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
     let cmd = argv[0].clone();
     let opts = match parse_opts(&argv[1..]) {

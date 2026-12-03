@@ -1,6 +1,6 @@
 # Claude Code parity target
 
-Status: **Phase 1 + Phase 2 PreToolUse/PostToolUse implemented**, 2026-12-03.
+Status: **Phase 1, Phase 2 lifecycle hooks and Phase 3 one-shot headless implemented**, 2026-12-03.
 
 Claude Code is the second reference harness after OpenCode V2. Portside is not
 trying to clone the terminal UI; it is pulling the parts that make Claude Code
@@ -106,9 +106,9 @@ Sources:
 | Commands | `.claude/commands`, `$ARGUMENTS`, `$1..$9`, `!` blocks, `allowed-tools` | `.opencode`/`.portside` commands + `$ARGUMENTS`, `$1..$9`, `!` blocks; now `.claude/commands` and `argument-hint` / `allowed-tools` parsing | **Phase 1** |
 | Subagents | `.claude/agents`, tools, permissionMode, memory, auto-delegation | Markdown agents, modes, model/steps/hidden/permissions; now `.claude/agents` defaults to `subagent` and parses `tools`, `permissionMode`, `memory` | **Phase 1** |
 | Skills | `.claude/skills`, progressive disclosure, preloading | `.portside`/`.claude`/`.agents` skills, progressive disclosure, `skill` tool | **near parity** |
-| Hooks | Full lifecycle, command/HTTP/MCP/prompt/agent hooks | `PreToolUse`/`PostToolUse` command hooks with JSON stdin, exit code 2 and permission decisions; remaining events and hook types next | **Phase 2 partial** |
+| Hooks | Full lifecycle, command/HTTP/MCP/prompt/agent hooks | `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop` and `PreCompact` command hooks with JSON stdin, exit code 2 and permission decisions; remaining events and hook types next | **Phase 2 partial** |
 | Settings | Layered JSON, permissions allow/deny/ask | `settings.json` + `.portside.json`, client/project permission modes, deny prefixes, command scanner | **partial** |
-| Headless | `-p`, JSON/stream-JSON, SDK | CLI chat and `serve`, no single-shot JSON mode | **gap: Phase 3** |
+| Headless | `-p`, JSON/stream-JSON, SDK | `llm-client -p` with text/json/stream-json, project instructions and usage; tool loop and session flags next | **Phase 3 partial** |
 | Checkpoints | Automatic snapshots, `/rewind` | Per-turn rollback/redo, checkpoints, git view | **partial** |
 | Plugins | Marketplaces, plugin components | None | **gap: Phase 4** |
 
@@ -163,10 +163,14 @@ Implemented:
 5. Both events run through a wrapper around the real `run_tool`, so GUI,
    subagents and text tool calls use the same gate.
 
+Also implemented: `UserPromptSubmit` (block or append context),
+`Stop` (append feedback; cannot force another round yet) and `PreCompact`
+(cancel compaction or add a hook note to the summary prompt).
+
 Still next:
 
-- `UserPromptSubmit`, `Stop`, `PreCompact`, `SessionStart` and the remaining
-  lifecycle events.
+- `SessionStart`, `SessionEnd`, `PostToolUseFailure`, `PostToolBatch`,
+  `PermissionRequest`, `SubagentStart`, `SubagentStop` and the rest.
 - HTTP, MCP tool, prompt and agent hook types.
 - Hook timeouts and `${CLAUDE_PROJECT_DIR}` placeholder expansion.
 - Merge `permissions.allow/deny/ask` from Claude settings into the existing
@@ -179,7 +183,14 @@ no hook configuration adds zero prompt tokens.
 
 ## Phase 3 - headless JSON
 
-Add `llm-client -p "prompt"` with:
+Implemented one-shot `llm-client -p "prompt"` with `--output-format
+text|json|stream-json`, `--system`, `--temperature`, `--port` and project
+instructions (`CLAUDE.md` / `AGENTS.md` / rules). It runs against an
+already-running server and emits usage in the JSON result.
+
+Still next:
+
+Add the shared tool loop to `-p` with:
 
 - `--output-format text|json|stream-json`
 - `--allowedTools` / `--disallowedTools`
@@ -188,8 +199,8 @@ Add `llm-client -p "prompt"` with:
 - `--max-turns`
 - JSON result with `result`, `session_id`, `usage` and tool events.
 
-This shares the same tool runner and permission checks as the GUI. **Zero idle
-prefill cost** for the desktop app.
+The tool loop must share the same runner and permission checks as the GUI.
+**Zero idle prefill cost** for the desktop app.
 
 ## Phase 4 - checkpoints, settings and plugins
 

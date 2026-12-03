@@ -2010,8 +2010,11 @@ fn compact_history(
     port: u16,
     history: &mut Vec<Msg>,
     keep_turns: usize,
+    hook_root: &Path,
+    trigger: &str,
 ) -> Result<CompactReport, String> {
     let started = Instant::now();
+    let hook_note = crate::hooks::pre_compact(hook_root, trigger, history.len())?;
     let Some((split, keep_user)) =
         compaction_cut(history, keep_turns, COMPACT_KEEP_MESSAGES)
     else {
@@ -2021,6 +2024,13 @@ fn compact_history(
         return Ok(CompactReport::unchanged(history.len(), started));
     }
     let mut transcript = String::new();
+    if let Some(note) = hook_note {
+        if !note.trim().is_empty() {
+            transcript.push_str("[PreCompact hook] ");
+            transcript.push_str(note.trim());
+            transcript.push_str("\n\n");
+        }
+    }
     for m in &history[..split] {
         if m.role == "system" {
             continue;
@@ -7547,6 +7557,10 @@ fn spawn_agent(
     extra_tokens: u32,
 ) {
     std::thread::spawn(move || {
+        let hook_root = workspace
+            .as_ref()
+            .map(|ws| ws.root().to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(&project));
         let mut permissions = permissions;
         if let Some(agent) = &agent {
             permissions.rules.extend(agent.permissions.iter().cloned());
@@ -7564,7 +7578,7 @@ fn spawn_agent(
                 Some(format!("{} messages, about {} tokens", msgs.len(), total)),
             );
             let started = Instant::now();
-            match compact_history(port, &mut msgs, 3) {
+            match compact_history(port, &mut msgs, 3, &hook_root, "auto") {
                 Ok(report) if report.after < report.before => {
                     let detail = format!("{} -> {} messages", report.before, report.after);
                     send_status(&proxy, "compacted".into(), Some(detail.clone()));
@@ -8135,7 +8149,7 @@ fn spawn_agent(
                         "compacting context...".into(),
                         Some(format!("{} messages, about {} tokens", msgs.len(), total)),
                     );
-                    match compact_history(port, &mut msgs, 3) {
+                    match compact_history(port, &mut msgs, 3, &hook_root, "auto") {
                         Ok(report) if report.after < report.before => {
                             let detail =
                                 format!("{} -> {} messages", report.before, report.after);
@@ -9609,6 +9623,22 @@ fn spawn_agent(
         match result {
             Ok(()) => {
                 let stopped = cancel.load(Ordering::Relaxed);
+                // Claude's Stop hook is observational in this slice: its
+                // additionalContext or block reason is kept in the answer so
+                // the next turn sees it. It cannot force another round yet.
+                if !stopped {
+                    let stop = crate::hooks::stop(&hook_root, &final_text);
+                    if let Some(context) = stop.context {
+                        if !context.trim().is_empty() {
+                            final_text.push_str("\n\n[hook] ");
+                            final_text.push_str(context.trim());
+                        }
+                    }
+                    if let Some(reason) = stop.block {
+                        final_text.push_str("\n\n[hook] ");
+                        final_text.push_str(&reason);
+                    }
+                }
                 let mut m = Msg::assistant(final_text.clone());
                 m.reasoning = final_reasoning.clone();
                 m.thought_ms = final_ms;
@@ -12024,12 +12054,14 @@ impl App {
                     let proxy = proxy.clone();
                     let port = self.port;
                     let mut history = self.history.clone();
+                    let hook_root = PathBuf::from(&self.settings.workspace);
                     self.compacting = true;
                     self.compaction_started = Some(Instant::now());
                     self.status = "compacting...".into();
                     self.detail = format!("{count} messages");
                     std::thread::spawn(move || {
-                        let result = compact_history(port, &mut history, 3);
+                        let result =
+                            compact_history(port, &mut history, 3, &hook_root, "manual");
                         let _ = proxy.send_event(UserEvent::Compacted { history, result });
                     });
                     return Ok(Reply {
@@ -12098,6 +12130,23 @@ impl App {
                     }
                 }
 
+                if !text.is_empty() && !text.starts_with('/') {
+                    let hook_root = if self.settings.workspace.trim().is_empty() {
+                        Path::new(".")
+                    } else {
+                        Path::new(&self.settings.workspace)
+                    };
+                    let hook = crate::hooks::user_prompt_submit(hook_root, &text);
+                    if let Some(reason) = hook.block {
+                        return Err(reason);
+                    }
+                    if let Some(context) = hook.context {
+                        if !context.trim().is_empty() {
+                            text.push_str("\n\n[hook] ");
+                            text.push_str(context.trim());
+                        }
+                    }
+                }
                 let search_query = text
                     .strip_prefix("/search ")
                     .map(|q| q.trim().to_string())

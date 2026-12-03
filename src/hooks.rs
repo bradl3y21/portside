@@ -273,6 +273,71 @@ pub fn pre_tool_use(root: &Path, tool: &str, args: &Value) -> Outcome {
     result
 }
 
+pub fn user_prompt_submit(root: &Path, prompt: &str) -> Outcome {
+    let input = json!({
+        "hook_event_name": "UserPromptSubmit",
+        "cwd": root.display().to_string(),
+        "prompt": prompt
+    });
+    let mut result = Outcome::default();
+    for run in run_event(root, "UserPromptSubmit", None, &input) {
+        if let Some(reason) = run.block {
+            result.block = Some(format!("blocked by UserPromptSubmit hook: {reason}"));
+            return result;
+        }
+        if let Some(context) = run.context {
+            result
+                .context
+                .get_or_insert_with(String::new)
+                .push_str(&context);
+        }
+    }
+    result
+}
+
+pub fn stop(root: &Path, last_assistant_message: &str) -> Outcome {
+    let input = json!({
+        "hook_event_name": "Stop",
+        "cwd": root.display().to_string(),
+        "stop_hook_active": false,
+        "last_assistant_message": last_assistant_message
+    });
+    let mut result = Outcome::default();
+    for run in run_event(root, "Stop", None, &input) {
+        if let Some(reason) = run.block {
+            result.block = Some(format!("Stop hook: {reason}"));
+            return result;
+        }
+        if let Some(context) = run.context {
+            result
+                .context
+                .get_or_insert_with(String::new)
+                .push_str(&context);
+        }
+    }
+    result
+}
+
+pub fn pre_compact(root: &Path, trigger: &str, history_len: usize) -> Result<Option<String>, String> {
+    let input = json!({
+        "hook_event_name": "PreCompact",
+        "cwd": root.display().to_string(),
+        "trigger": trigger,
+        "custom_instructions": "",
+        "history_len": history_len
+    });
+    let mut note = None;
+    for run in run_event(root, "PreCompact", None, &input) {
+        if let Some(reason) = run.block {
+            return Err(format!("blocked by PreCompact hook: {reason}"));
+        }
+        if let Some(context) = run.context {
+            note.get_or_insert_with(String::new).push_str(&context);
+        }
+    }
+    Ok(note)
+}
+
 pub fn post_tool_use(root: &Path, tool: &str, args: &Value, output: &str) -> String {
     let input = json!({
         "hook_event_name": "PostToolUse",
@@ -370,6 +435,75 @@ mod tests {
         assert!(out.contains("changed"));
         assert!(out.contains("formatted"));
         assert_eq!(post_tool_use(&dir, "Read", &json!({}), "changed"), "changed");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn user_prompt_submit_denies() {
+        let dir = temp("prompt");
+        let hook = hook_cmd(
+            &dir,
+            "prompt.cmd",
+            "echo {\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"prompt nope\"}}",
+        );
+        let hook_path = hook.display().to_string().replace('\\', "/");
+        fs::write(
+            dir.join(".claude/settings.local.json"),
+            format!(
+                "{{\"hooks\":{{\"UserPromptSubmit\":[{{\"hooks\":[{{\"type\":\"command\",\"command\":\"{}\"}}]}}]}}}}",
+                hook_path
+            ),
+        )
+        .unwrap();
+        let out = user_prompt_submit(&dir, "hello");
+        assert!(out.block.unwrap().contains("prompt nope"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stop_adds_context() {
+        let dir = temp("stop");
+        let hook = hook_cmd(
+            &dir,
+            "stop.cmd",
+            "echo {\"hookSpecificOutput\":{\"hookEventName\":\"Stop\",\"additionalContext\":\"tests passed\"}}",
+        );
+        let hook_path = hook.display().to_string().replace('\\', "/");
+        fs::write(
+            dir.join(".claude/settings.local.json"),
+            format!(
+                "{{\"hooks\":{{\"Stop\":[{{\"hooks\":[{{\"type\":\"command\",\"command\":\"{}\"}}]}}]}}}}",
+                hook_path
+            ),
+        )
+        .unwrap();
+        let out = stop(&dir, "done");
+        assert!(out.context.unwrap().contains("tests passed"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pre_compact_can_block() {
+        let dir = temp("precompact");
+        let hook = hook_cmd(
+            &dir,
+            "compact.cmd",
+            "echo do not compact 1>&2\r\nexit /b 2",
+        );
+        let hook_path = hook.display().to_string().replace('\\', "/");
+        fs::write(
+            dir.join(".claude/settings.local.json"),
+            format!(
+                "{{\"hooks\":{{\"PreCompact\":[{{\"hooks\":[{{\"type\":\"command\",\"command\":\"{}\"}}]}}]}}}}",
+                hook_path
+            ),
+        )
+        .unwrap();
+        let err = pre_compact(&dir, "auto", 12).unwrap_err();
+        assert!(err.contains("do not compact"));
         let _ = fs::remove_dir_all(dir);
     }
 

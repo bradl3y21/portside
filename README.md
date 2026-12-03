@@ -34,7 +34,7 @@ Full details, silent-install switches and troubleshooting: `docs/INSTALL.md`.
 
 More screenshots: [browser, tools/MCP and projects](docs/SCREENSHOTS.md).
 
-Status: active. CLI, supervisor, WebView2 shell, projects, the coding console, embedded browser/split panel, subagent panel, custom commands/agents, Android device loop, LSP tools, managed background processes and harness evals work. Current state and roadmap: `docs/ROADMAP.md`. OpenCode V2 parity plan: `docs/OPENCODE-PARITY.md`. Claude Code parity: hierarchical `CLAUDE.md` memory with `@imports`, `.claude/commands` and `.claude/agents`, plus `PreToolUse`/`PostToolUse` command hooks; plan: `docs/CLAUDE-CODE-PARITY.md`; hooks: `docs/HOOKS.md`. Commands/agents: `docs/COMMANDS-AGENTS.md`.
+Status: active. CLI, supervisor, WebView2 shell, projects, the coding console, embedded browser/split panel, subagent panel, custom commands/agents, Android device loop, LSP tools, managed background processes and harness evals work. Current state and roadmap: `docs/ROADMAP.md`. OpenCode V2 parity plan: `docs/OPENCODE-PARITY.md`. Claude Code parity: hierarchical `CLAUDE.md` memory with `@imports`, `.claude/commands`, `.claude/agents`, `PreToolUse`/`PostToolUse`/`UserPromptSubmit`/`Stop`/`PreCompact` hooks, and headless `-p` text/JSON/stream-JSON. Plan: `docs/CLAUDE-CODE-PARITY.md`; hooks: `docs/HOOKS.md`; headless: `docs/HEADLESS.md`. Commands/agents: `docs/COMMANDS-AGENTS.md`.
 
 Repositories:
 
@@ -74,6 +74,8 @@ llm-client logs [port]
 
 llm-client chat [--port N] [--system TEXT] [--temperature F] [--no-reasoning]
 llm-client chat --once "prompt"
+llm-client -p "prompt" [--output-format text|json|stream-json] [--port N]
+  [--system TEXT] [--temperature F]              one-shot, scriptable
 ```
 
 In-chat: `/exit`, `/clear`, `/system TEXT`, `/temp F`. Reasoning streams first,

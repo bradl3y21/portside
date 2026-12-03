@@ -1,7 +1,8 @@
 # Claude Code hooks
 
-Status: **Phase 2 implemented**, 2026-12-03. `PreToolUse` and `PostToolUse`
-command hooks run before and after every Portside tool call.
+Status: **Phase 2 implemented**, 2026-12-03. Portside runs
+`PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop` and `PreCompact`
+command hooks.
 
 Hooks are deterministic gates. Unlike `CLAUDE.md`, which is guidance, a hook
 that exits with code 2 stops the tool call. Hooks are off unless a settings file
@@ -163,12 +164,50 @@ exit 0
 If `cargo fmt` exits 0 with no JSON, the tool result is unchanged. If it prints
 formatter feedback, that text is appended for the model.
 
+## Prompt and turn events
+
+### `UserPromptSubmit`
+
+Runs after a plain prompt or a `.claude/commands` expansion is ready, before the
+model request. `permissionDecision: deny` rejects the prompt; `additionalContext`
+is appended to the prompt.
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          { "type": "command", "command": "powershell.exe",
+            "args": ["-NoProfile", "-File", ".claude/hooks/check-prompt.ps1"] }
+        ]
+      }
+    ]
+  }
+}
+```
+
+### `Stop`
+
+Runs after a successful turn, with `last_assistant_message`. `additionalContext`
+and a block reason are appended to the final answer as `[hook] ...` so the next
+turn sees them. A Stop hook **cannot force another agent round in this slice**.
+
+### `PreCompact`
+
+Runs before automatic or manual compaction. Exit code 2 or `decision: "block"`
+cancels compaction. `additionalContext` is included in the summary prompt as a
+`[PreCompact hook]` note.
+
 ## Limits
 
-- Only `PreToolUse` and `PostToolUse` run today.
-- Only `command` hooks run; HTTP, MCP tool, prompt and agent hooks are skipped.
-- `UserPromptSubmit`, `Stop`, `SessionStart`, `PreCompact` and the other
+- `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop` and `PreCompact` run.
+- `SessionStart`, `SessionEnd`, `PostToolUseFailure`, `PostToolBatch`,
+  `PermissionRequest`, `SubagentStart`, `SubagentStop` and the remaining
   lifecycle events are not implemented yet.
+- Only `command` hooks run; HTTP, MCP tool, prompt and agent hooks are skipped.
+- Stop hooks are observational: they append feedback but cannot force another
+  round. A slow hook slows the turn or tool call.
 - No timeout enforcement. A slow hook slows the tool call.
 - No workspace-trust dialog. Committed project hooks need
   `.portside/trust-hooks`; a personal `settings.local.json` and global settings
@@ -181,6 +220,9 @@ formatter feedback, that text is appended for the model.
 - `PreToolUse` JSON decision denies `Bash` and does not touch `Read`.
 - `PostToolUse` appends `additionalContext` to the tool result.
 - Exit code 2 blocks with stderr as the reason.
+- `UserPromptSubmit` denies a prompt by JSON decision.
+- `Stop` appends `additionalContext`.
+- `PreCompact` blocks compaction by exit code 2.
 - Committed project hooks stay inert until `.portside/trust-hooks` exists.
-- A wrapper around the real `run_tool` runs both events for every tool call.
-- `cargo test`: **191 passed, 5 ignored, 0 failed** (2026-12-03).
+- A wrapper around the real `run_tool` runs both tool events for every call.
+- `cargo test`: **194 passed, 5 ignored, 0 failed** (2026-12-03).
