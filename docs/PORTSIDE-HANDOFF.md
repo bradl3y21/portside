@@ -17,7 +17,7 @@ tools, not an IDE.
 - Latest release: **v0.1.20** —
   `https://github.com/bradl3y21/portside/releases/tag/v0.1.20`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `a549ee7`; public commit: TBD.
+- Source commit: `a549ee7`; public commit: `670d82a`.
 - `cargo test`: **230 passed, 5 ignored, 0 failed**.
 - Binary: **13,817,344 bytes (13.18 MiB)** of a **30 MB** budget.
 
