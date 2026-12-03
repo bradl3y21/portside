@@ -25,19 +25,17 @@ model** to fetch Qwen2.5-Coder 3B (~2 GB) during setup.
 | Component | Installed | Requirements |
 | --- | --- | --- |
 | Portside client | The client exe, launcher, Start Menu shortcut and uninstaller | Windows 10/11 x64 and the WebView2 runtime (already present on current Windows) |
-| llama.cpp MoE-Tier | Prebuilt `llama-server` with the `--moe-pack` expert cache; CUDA lite engine plus the CUDA 13.5 runtime when the GPU is supported, full CUDA build fallback, CPU otherwise | An NVIDIA GPU with a current driver for the CUDA engine; no CUDA toolkit needed (the runtime DLLs are bundled) |
+| llama.cpp MoE-Tier | Prebuilt `llama-server` with the `--moe-pack` expert cache; CUDA when an NVIDIA GPU is present, CPU otherwise | An NVIDIA GPU with a current driver for the CUDA engine; no CUDA toolkit needed (the runtime DLLs are bundled) |
 | Edge0/Strata | Source clone; built with CUDA when the toolchain is present | CUDA 13, Visual Studio, CMake, Ninja, Python 3.10+ and uv for the automatic build |
 | Knowledge hub | Importers, manifests and the license audit; the starter DevDocs core set is built locally | Python 3.10+ to run the tooling; no packs are published |
 | Starter model (task) | Qwen2.5-Coder 3B GGUF under `%USERPROFILE%\models` | ~2 GB download; needs network access |
 
-The llama.cpp engine is downloaded from the `llama-moe-tier` release. For
-Turing, Ampere, Ada and Blackwell GPUs the installer downloads the lite CUDA
-engine plus the official CUDA 13.5 runtime (`cublas64_13.dll`,
-`cublasLt64_13.dll`, `cudart64_13.dll`) and copies the DLLs next to
-`llama-server.exe`. Other NVIDIA GPUs fall back to the full CUDA engine, then to
-the CPU engine. A CUDA toolkit install is not required. If every download
-fails, the installer clones the source and builds it when Visual Studio C++
-Build Tools, CMake and Ninja are available.
+The llama.cpp engine is downloaded from the `llama-moe-tier` release. The CUDA
+asset bundles `cublas64_13.dll`, `cublasLt64_13.dll` and `cudart64_13.dll`, so a
+CUDA toolkit install is not required. It covers Turing, Ampere, Ada, Hopper and
+Blackwell GPUs. If the download fails, the installer falls back to the CPU
+engine, then to cloning the source and building it when Visual Studio C++ Build
+Tools, CMake and Ninja are available.
 
 Edge0/Strata is cloned, and built with CUDA when the toolchain is found. The
 build uses the pinned ggml source, creates the `.venv` and builds

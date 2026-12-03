@@ -18,15 +18,11 @@ contains generated packs.
 The `engine-v0.1.0` release in `llama-moe-tier` carries the prebuilt Windows
 engines:
 
-- `llama-moe-tier-win-x64-cuda13.zip` - lite CUDA engine for Turing, Ampere,
-  Ada and Blackwell;
-- `llama-moe-tier-win-x64-cuda13-full.zip` - full CUDA engine for the older
-  NVIDIA architectures;
-- `cudart-llama-bin-win-cuda-13.5-x64.zip` - official CUDA 13.5 runtime DLLs;
+- `llama-moe-tier-win-x64-cuda13.zip` - self-contained CUDA engine for Turing,
+  Ampere, Ada, Hopper and Blackwell, with the CUDA 13.5 runtime DLLs bundled;
 - `llama-moe-tier-win-x64-cpu.zip` - CPU fallback.
 
-The installer copies the CUDA DLLs next to `llama-server.exe`; users do not need
-the CUDA toolkit. Source builds remain the last fallback.
+Users do not need the CUDA toolkit. Source builds remain the last fallback.
 
 ## Knowledge packs
 

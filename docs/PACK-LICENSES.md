@@ -7,7 +7,7 @@ Status: **audited**, 2026-12-03. Source of truth: each local pack's
 ## Publishing rule
 
 Generated packs are **not** part of the client repository or any published
-knowledge-hub repository. A private GitHub repository does not grant
+knowledge-hub repository. A GitHub repository does not grant
 redistribution rights. Publish the importers, manifests and this audit only;
 build packs locally from the official sources.
 

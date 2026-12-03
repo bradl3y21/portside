@@ -46,9 +46,6 @@ $LlamaRepo = "https://github.com/bradl3y21/llama-moe-tier.git"
 $LlamaRepoSlug = "bradl3y21/llama-moe-tier"
 $LlamaReleaseTag = "engine-v0.1.0"
 $LlamaCudaAsset = "llama-moe-tier-win-x64-cuda13.zip"
-$LlamaCudaFullAsset = "llama-moe-tier-win-x64-cuda13-full.zip"
-$LlamaCudaRuntimeAsset = "cudart-llama-bin-win-cuda-13.5-x64.zip"
-$LlamaCudaArchs = @("7.5", "8.6", "8.9", "12.0")
 $LlamaCpuAsset = "llama-moe-tier-win-x64-cpu.zip"
 $Edge0Repo = "https://github.com/bradl3y21/edge0-strata.git"
 $HubRepo = "https://github.com/bradl3y21/portside-knowledge-hub.git"
@@ -202,33 +199,6 @@ function Download-ReleaseAsset([string]$Repo, [string]$Tag, [string]$Asset, [str
     return $null
 }
 
-function Get-NvidiaComputeCapability {
-    $smi = $null
-    $cmd = Get-Command nvidia-smi -ErrorAction SilentlyContinue
-    if ($cmd) {
-        $smi = $cmd.Source
-    } else {
-        foreach ($path in @(
-            "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe",
-            "$env:SystemRoot\System32\nvidia-smi.exe"
-        )) {
-            if (Test-Path $path) {
-                $smi = $path
-                break
-            }
-        }
-    }
-    if (-not $smi) {
-        return ""
-    }
-    $out = & $smi --query-gpu=compute_cap --format=csv,noheader 2>$null |
-        Select-Object -First 1
-    if ($out) {
-        return $out.Trim()
-    }
-    return ""
-}
-
 function Install-LlamaEngine([string]$Root, [switch]$BuildIfMissing) {
     $engine = Join-Path $Root "engines\llama-moe-tier"
     $exe = Join-Path $engine "build\bin\llama-server.exe"
@@ -239,17 +209,12 @@ function Install-LlamaEngine([string]$Root, [switch]$BuildIfMissing) {
 
     $assets = @()
     if ((Has-Nvidia) -and (-not $ForceCpu)) {
-        $cc = Get-NvidiaComputeCapability
-        if ($cc -and ($LlamaCudaArchs -contains $cc)) {
-            $assets += @{ Name = $LlamaCudaAsset; Runtime = $LlamaCudaRuntimeAsset }
-        }
-        $assets += @{ Name = $LlamaCudaFullAsset; Runtime = "" }
+        $assets += $LlamaCudaAsset
     }
-    $assets += @{ Name = $LlamaCpuAsset; Runtime = "" }
+    $assets += $LlamaCpuAsset
 
     Write-Step "llama.cpp engine"
-    foreach ($entry in $assets) {
-        $asset = $entry.Name
+    foreach ($asset in $assets) {
         Write-Note "downloading $asset"
         $zip = Download-ReleaseAsset $LlamaRepoSlug $LlamaReleaseTag $asset $env:TEMP
         if (-not $zip) {
@@ -262,35 +227,12 @@ function Install-LlamaEngine([string]$Root, [switch]$BuildIfMissing) {
         } finally {
             Remove-Item $zip -Force -ErrorAction SilentlyContinue
         }
-
-        if ($entry.Runtime) {
-            Write-Note "downloading $($entry.Runtime)"
-            $runtimeZip = Download-ReleaseAsset $LlamaRepoSlug $LlamaReleaseTag $entry.Runtime $env:TEMP
-            if ($runtimeZip) {
-                $runtimeDir = Join-Path $env:TEMP ("portside-cudart-" + [guid]::NewGuid().ToString("N"))
-                try {
-                    Expand-Archive -Path $runtimeZip -DestinationPath $runtimeDir -Force
-                    $binDir = Join-Path $engine "build\bin"
-                    New-Item -ItemType Directory -Force -Path $binDir | Out-Null
-                    Get-ChildItem $runtimeDir -File -Filter "*.dll" |
-                        Copy-Item -Destination $binDir -Force
-                } catch {
-                    Write-Note "could not extract the CUDA runtime"
-                } finally {
-                    Remove-Item $runtimeZip -Force -ErrorAction SilentlyContinue
-                    Remove-Item $runtimeDir -Recurse -Force -ErrorAction SilentlyContinue
-                }
-            } else {
-                Write-Note "CUDA runtime download failed"
-            }
-        }
-
         if (Test-Path $exe) {
             $ok = $false
             try {
                 $devices = & $exe --list-devices 2>&1 | Out-String
                 $ok = ($LASTEXITCODE -eq 0)
-                if ($asset -ne $LlamaCpuAsset) {
+                if ($asset -eq $LlamaCudaAsset) {
                     $ok = $ok -and ($devices -match "CUDA")
                 }
             } catch {
