@@ -24,6 +24,16 @@ component you do not want.
 
 Full details, silent-install switches and troubleshooting: `docs/INSTALL.md`.
 
+## Screenshots
+
+| Chat | Models |
+| --- | --- |
+| ![Portside chat](docs/screenshots/chat.png) | ![Portside models](docs/screenshots/models.png) |
+| Browser panel | Voice |
+| ![Portside browser panel](docs/screenshots/browser.png) | ![Portside voice](docs/screenshots/voice.png) |
+
+More screenshots: [browser, tools/MCP and projects](docs/SCREENSHOTS.md).
+
 Status: active. CLI, supervisor, WebView2 shell, projects, the coding console, embedded browser/split panel, subagent panel, custom commands/agents, Android device loop, LSP tools, managed background processes and harness evals work. Current state and roadmap: `docs/ROADMAP.md`. OpenCode V2 parity plan: `docs/OPENCODE-PARITY.md`. Commands/agents: `docs/COMMANDS-AGENTS.md`.
 
 Repositories:
