@@ -1,4 +1,4 @@
-# Portside — handoff
+# Portside â€” handoff
 
 **Scope: the app only.** This is the working copy at
 `C:\Users\magnu\Documents\Default Project\llm-client - Copy`; the clean public
@@ -15,10 +15,10 @@ tools, not an IDE.
 ## Current release
 
 - Public repo: `https://github.com/bradl3y21/portside`
-- Latest release: **v0.7.0** —
+- Latest release: **v0.7.0** â€”
   `https://github.com/bradl3y21/portside/releases/tag/v0.7.0`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `8580ce6`; public commit: `TBD`.
+- Source commit: `8580ce6`; public commit: `04fe67a`.
 - `cargo test`: **282 passed, 5 ignored, 0 failed**.
 - Context engine: **v2, 23 Python tests passed**.
 - Binary: **14,382,080 bytes (13.72 MiB)** of a **30 MB** budget.
@@ -79,7 +79,7 @@ cd "C:\Users\magnu\Documents\Default Project\llm-client - Copy"
 .\target\release\llm-client.exe web
 ```
 
-Build (close the app first — the exe is locked while running):
+Build (close the app first â€” the exe is locked while running):
 
 ```powershell
 cargo build --release
@@ -108,7 +108,7 @@ opens the Browser / Files / Network split pane.
 ## Latest session: real parallel teams
 
 - The Team tab is no longer a serialized task organizer. A durable run now
-  borrows `settings.team_parallel` server slots (Settings → **team server
+  borrows `settings.team_parallel` server slots (Settings â†’ **team server
   slots**, default 2, max 4) by restarting the app-owned Tiel server with
   `--parallel N`. Normal chat still starts at one slot and the full context.
 - When the run finishes, stops or fails, the runner restores one slot. A resume
@@ -543,7 +543,7 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
 5. **Physical Android device pass**; the fake-adb loop passes, but real
    rendering, logcat and performance still need hardware.
 6. **LSP rename/code actions/formatters**; diagnostics and navigation exist.
-7. **Grow the eval matrix** to 20–50 tasks and record real-model baselines.
+7. **Grow the eval matrix** to 20â€“50 tasks and record real-model baselines.
 8. **Deeper semantic map**: LSP symbol ranking is in; tree-sitter/PageRank and
    symbol-aware search across files are next.
 9. **Per-child live token counts** in the Agents panel.
@@ -564,3 +564,4 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
   eval.
 - `blender-addon` is a separate product. Do not touch it.
 - Do not hand-edit `projects.json`; the UI owns the list.
+
