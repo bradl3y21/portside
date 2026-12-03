@@ -720,7 +720,7 @@ Tiel run had shown 100,409 / 65,536. Every agent browser action opens the
 Browser panel. The Tiel security eval is recorded in
 `evals/security-citizen-portal/RESULT.md`: no SECURITY_PASS; model stalled after
 its self-authored gate produced 19 failures, many of them test-client bugs.
-Current handoff: `docs/PORTSIDE-HANDOFF.md`.
+Current state: `README.md` and this roadmap.
 
 Browser complete v2.0 (2026-12-01 08:40): multiple independent WebView2 tabs
 with a tab strip and `browser_tabs`; explicit user handoff pauses agent tools;

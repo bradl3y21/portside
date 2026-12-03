@@ -1,6 +1,6 @@
 ﻿# Session Handoff â€” Portside / Blender Addon Stress Test
 
-> **Current state:** see `docs/HANDOFF-CURRENT.md` (2026-12-01). This file is the
+> **Current state:** see `docs/ROADMAP.md`. This file is the
 > historical session log.
 
 Date: 2026-11-29 14:45 (updated 2026-12-01 05:35)  
