@@ -58,6 +58,15 @@ one report. It is not enough for a multi-day project:
 - After a passing `project` review, a read-only replanner can add up to
   `budget.max_replans` new task batches. It returns `{"tasks":[]}` to finish;
   each added batch gets a fresh review and gate.
+- Every task has a wall-clock and completion-token budget (`max_secs`,
+  `max_tokens`; phase defaults are 20 min / 30k for writers and 10 min / 15k for
+  read-only roles). A budget stop returns `TASK BUDGET REACHED`, or
+  `VERDICT: UNKNOWN` for a reviewer, never a pass.
+- A writer only resets its no-progress timer by editing an owned file. Test-file
+  churn triggers the report nudge; the task budgets are the backstop.
+- The `Edge0 plan` handoff stops the app-owned Tiel server, loads Edge0 on
+  `e_port`, runs the planner, then ejects Edge0 and reloads Tiel before writers.
+  A failed load restores Tiel and continues with the preset planner.
 - Isolated writer worktrees are opt-in (the Team tab `worktrees` checkbox). They
   need a clean git tree with a HEAD commit. Each writer patch is applied to the
   main tree with `git apply --3way`, committed as `team: <title>`, and the
@@ -105,6 +114,7 @@ TeamTask {
   agent: explore | general | review | <project agent>,
   prompt, depends_on: [task-id], files: [path],
   acceptance: [string],
+  max_secs, max_tokens,   // per-task budgets; 0 = phase default
   status: Pending | Ready | Running | Done | Failed | Blocked | Skipped,
   attempts, max_attempts, owner, report, evidence: [string],
   started, finished,
@@ -221,6 +231,9 @@ new task and no new evidence blocks the run instead of spinning.
 ## Budgets and safety
 
 - Per subagent: existing 4 hour wall clock, repeated-call guard, stall guard.
+- Per task: wall clock and completion-token budget. Writers 20 min / 30k;
+  research, verify and review 10 min / 15k. A budget stop is an explicit report,
+  not a silent crash.
 - Per team: wall clock (default 7 days), max tasks (200), attempts per task (3),
   consecutive failures (3), supervisor cycles (20), replan passes (3), idle time
   (1 hour).
@@ -267,14 +280,20 @@ and renders durable state; it does not depend on a model turn being open.
 9. **Done** - opt-in isolated writer worktrees: clean-tree check, `git apply
    --3way`, one `team:` commit per writer, worktree cleanup, and a blocked run
    with the worktree kept on conflict.
+10. **Done** - per-task wall-clock/token budgets and owned-file progress, so a
+    writer testing its own harness cannot run for hours without a report.
+11. **Done** - Edge0 planning handoff: stop app-owned Tiel, load Edge0, plan,
+    eject Edge0, reload Tiel before writers; failed load restores Tiel.
 
 ## Next
 
 - **Worktree conflict UX**: a three-way conflict currently blocks the run and
   keeps the worktree. Add a resolution/apply view and a retry step.
+- **Budget controls**: expose per-task time/token limits in Settings and show
+  remaining budget on the task card.
 - **Planner refinement**: ownership checks across replans and a larger graph
   beyond one planner pass.
-- **Mixed-model settings**: expose the Edge0 team toggle/port in Settings and
-  optionally start Edge0 for a run instead of requiring it to be healthy first.
+- **Mixed-model settings**: an explicit Edge0 team toggle/port and auto-start
+  instead of discovering a pack and requiring an app-owned server.
 - **Token/cost budget**, auto-start on login, and a notification policy for
   multi-day runs.

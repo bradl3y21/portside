@@ -230,9 +230,12 @@ its newest ten results (twelve for a reviewer), because a child's whole job is
 to inspect a file set and a two-result window made it re-read the same files
 forever. Reviewers get a final no-tools round after eight tool rounds; a
 read-only child with no new evidence for six rounds, or a writer with no edit
-for ten, is nudged to report instead of burning the four hour wall clock. The
-forced report turn disables the thinking pass; if the reviewer still returns
-nothing, it is recorded as `VERDICT: UNKNOWN`, never a fake pass.
+for ten, is nudged to report instead of burning the four hour wall clock. A
+writer's timer only counts edits to files the task owns, so editing its own test
+harness does not reset it. The forced report turn disables the thinking pass; if
+the reviewer still returns nothing, it is recorded as `VERDICT: UNKNOWN`, never
+a fake pass. A writer's first empty answer is retried with an explicit write
+instruction, then a no-tools report turn.
 Everything else is a one-line stub such as
   `[pruned tool result: read: old file header â€” 1200 chars]`.
 

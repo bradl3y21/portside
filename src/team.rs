@@ -140,6 +140,12 @@ pub struct TeamTask {
     pub files: Vec<String>,
     #[serde(default)]
     pub acceptance: Vec<String>,
+    /// Per-task wall-clock and completion-token budgets. Zero means use the
+    /// phase default from `budget()`.
+    #[serde(default)]
+    pub max_secs: u64,
+    #[serde(default)]
+    pub max_tokens: u32,
     #[serde(default)]
     pub status: TaskStatus,
     #[serde(default)]
@@ -159,6 +165,27 @@ pub struct TeamTask {
 impl TeamTask {
     pub fn is_writer(&self) -> bool {
         self.phase == Phase::Implement || self.phase == Phase::Fix
+    }
+
+    /// Resolve the task budget. Writers get the longest window because they
+    /// edit and test; planners, researchers and reviewers are bounded tighter.
+    pub fn budget(&self) -> (u64, u32) {
+        let (default_secs, default_tokens) = match self.phase {
+            Phase::Implement | Phase::Fix => (1200, 30_000),
+            Phase::Review | Phase::Verify | Phase::Research => (600, 15_000),
+        };
+        (
+            if self.max_secs > 0 {
+                self.max_secs
+            } else {
+                default_secs
+            },
+            if self.max_tokens > 0 {
+                self.max_tokens
+            } else {
+                default_tokens
+            },
+        )
     }
 
     pub fn is_ready(&self, done: &HashSet<String>) -> bool {
@@ -200,6 +227,12 @@ pub struct TeamRun {
     /// planned; a project run starts with one read-only planner task.
     #[serde(default = "default_planned")]
     pub planned: bool,
+    /// The project planner may run on Edge0, then the app ejects it and loads
+    /// the main Tiel model for writers and review.
+    #[serde(default)]
+    pub plan_with_edge0: bool,
+    #[serde(default)]
+    pub edge_planned: bool,
     /// Writers run in isolated git worktrees and their patches are applied to
     /// the main tree one at a time. Default false keeps the shared-workspace
     /// path, which needs no clean tree and no commits.
@@ -260,6 +293,8 @@ impl TeamRun {
             budget: TeamBudget::default(),
             tasks,
             planned,
+            plan_with_edge0: false,
+            edge_planned: false,
             isolate_writers: false,
             board: Vec::new(),
             gate: String::new(),
@@ -608,6 +643,8 @@ impl TeamRun {
             depends_on: depends_on.to_vec(),
             files: files.to_vec(),
             acceptance: acceptance.to_vec(),
+            max_secs: 0,
+            max_tokens: 0,
             status: TaskStatus::Pending,
             attempts: 0,
             owner: "fixer".into(),
@@ -637,6 +674,8 @@ impl TeamRun {
                 "Return VERDICT: PASS, VERDICT: FAIL or VERDICT: UNKNOWN".into(),
                 "Cite files and lines for every finding".into(),
             ],
+            max_secs: 0,
+            max_tokens: 0,
             status: TaskStatus::Pending,
             attempts: 0,
             owner: "reviewer".into(),
@@ -670,6 +709,8 @@ impl TeamRun {
                 "Return exact paths, commands and results".into(),
                 "Do not edit files".into(),
             ],
+            max_secs: 0,
+            max_tokens: 0,
             status: TaskStatus::Pending,
             attempts: 0,
             owner: "verifier".into(),
@@ -772,6 +813,8 @@ impl TeamRun {
                 "Return {\"tasks\":[]} when the goal is fully met".into(),
                 "Return only additional tasks with new ids".into(),
             ],
+            max_secs: 0,
+            max_tokens: 0,
             status: TaskStatus::Pending,
             attempts: 0,
             owner: "replanner".into(),
@@ -956,6 +999,8 @@ pub fn plan_task(goal: &str) -> TeamTask {
             "Use ids t1..tN and dependency ids from the same plan".into(),
             "End with a review task that depends on every writer".into(),
         ],
+        max_secs: 0,
+        max_tokens: 0,
         status: TaskStatus::Pending,
         attempts: 0,
         owner: "planner".into(),
@@ -1097,6 +1142,8 @@ pub fn parse_plan(report: &str, goal: &str) -> Vec<TeamTask> {
             depends_on,
             files,
             acceptance,
+            max_secs: 0,
+            max_tokens: 0,
             status: TaskStatus::Pending,
             attempts: 0,
             owner,
@@ -1337,6 +1384,8 @@ fn task(
         depends_on: depends_on.iter().map(|dep| dep.to_string()).collect(),
         files: files.iter().map(|file| file.to_string()).collect(),
         acceptance: Vec::new(),
+        max_secs: 0,
+        max_tokens: 0,
         status: TaskStatus::Pending,
         attempts: 0,
         owner: owner.into(),
@@ -1657,6 +1706,19 @@ mod tests {
         assert!(run.validate().is_ok());
         assert!(run.tasks.iter().any(|task| task.phase == Phase::Review));
         assert!(run.next_batch(4).iter().any(|id| id == "t1"));
+    }
+
+    #[test]
+    fn task_budgets_default_by_phase_and_allow_overrides() {
+        let web = sample("goal", "web");
+        let implement = web.tasks.iter().find(|task| task.id == "implement").unwrap();
+        assert_eq!(implement.budget(), (1200, 30_000));
+        let review = web.tasks.iter().find(|task| task.phase == Phase::Review).unwrap();
+        assert_eq!(review.budget(), (600, 15_000));
+        let mut custom = implement.clone();
+        custom.max_secs = 60;
+        custom.max_tokens = 100;
+        assert_eq!(custom.budget(), (60, 100));
     }
 
     #[test]

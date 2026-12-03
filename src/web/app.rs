@@ -1559,6 +1559,35 @@ fn model_label(p: &Path) -> String {
     }
 }
 
+/// Find an Edge0 pack without relying on the UI model list, which stops at 60
+/// entries. The pack is normally a direct child of the models root.
+fn find_edge0_pack(root: &Path) -> Option<PathBuf> {
+    let rd = std::fs::read_dir(root).ok()?;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_dir() && edge0::is_pack(&path) {
+            return Some(path);
+        }
+    }
+    let rd = std::fs::read_dir(root).ok()?;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Ok(inner) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        for child in inner.flatten() {
+            let child = child.path();
+            if child.is_dir() && edge0::is_pack(&child) {
+                return Some(child);
+            }
+        }
+    }
+    None
+}
+
 fn scan_models() -> Vec<Model> {
     let mut found = Vec::new();
     scan(&models_root(), &mut found, 0);
@@ -4211,10 +4240,77 @@ fn canonical_tool_args(raw: &str) -> String {
     }
 }
 
-/// A tool call that can change the workspace counts as progress even when its
-/// arguments repeat. Read-only calls only make progress when they are new.
-fn tool_makes_progress(name: &str) -> bool {
-    matches!(name, "write" | "edit" | "create_file" | "apply_patch")
+/// Normalize a workspace path for ownership comparisons.
+fn normalized_tool_path(path: &str) -> String {
+    path.replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+/// A writer only makes progress when it edits a file the task owns. Editing its
+/// own test harness does not reset the stall timer. An empty ownership list
+/// keeps the old behavior for callers that do not declare files.
+fn tool_makes_progress(name: &str, arguments: &str, owned: &[String]) -> bool {
+    if !matches!(name, "write" | "edit" | "create_file" | "apply_patch") {
+        return false;
+    }
+    if owned.is_empty() {
+        return true;
+    }
+    let Some(path) = serde_json::from_str::<Value>(arguments)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("path")
+                .or_else(|| value.get("file"))
+                .and_then(|path| path.as_str())
+                .map(str::to_string)
+        })
+    else {
+        return true;
+    };
+    let path = normalized_tool_path(&path);
+    owned.iter().any(|file| {
+        let file = normalized_tool_path(file);
+        path == file || path.ends_with(&format!("/{file}")) || file.ends_with(&format!("/{path}"))
+    })
+}
+
+/// A writer that returns an empty answer has not done the task. Its first retry
+/// must ask for the writes, not for a summary. Reviewers always ask for a
+/// verdict; other agents ask for a report.
+fn empty_answer_nudge(review: bool, general: bool, retry: u8) -> &'static str {
+    if review {
+        "Do not call any more tools. Write the final review now: start with VERDICT: PASS, \
+         VERDICT: FAIL or VERDICT: UNKNOWN, then your findings."
+    } else if general && retry == 1 {
+        "You have not written the task files yet. Use write or edit now to complete the task, run \
+         the narrowest check, and return a report. Do not return an empty message."
+    } else if general {
+        "Do not call any more tools. Return your report now with what you changed and what is \
+         still missing."
+    } else if retry == 1 {
+        "Return your report now: summarize your findings in plain text. You may use tools if you \
+         still need evidence."
+    } else {
+        "Do not call any more tools. Return your report now: summarize your findings in plain text."
+    }
+}
+
+/// A task-level budget stop is a report, not a silent crash. A reviewer gets
+/// UNKNOWN so the supervisor does not mistake it for a pass.
+fn subagent_budget_report(review: bool, reason: &str, last_text: &str) -> String {
+    let body = if last_text.trim().is_empty() {
+        "No report text was produced before the budget was reached."
+    } else {
+        last_text.trim()
+    };
+    if review {
+        format!("VERDICT: UNKNOWN\n\nTASK BUDGET REACHED: {reason}\n\n{body}")
+    } else {
+        format!("TASK BUDGET REACHED: {reason}\n\n{body}")
+    }
 }
 
 fn subagent_stalled(round: u32, last_progress: u32, writer: bool) -> bool {
@@ -4317,6 +4413,25 @@ fn run_subagent(
         .and_then(|v| v.as_u64())
         .unwrap_or(4096)
         .clamp(512, 16_384) as u32;
+    let budget_secs = args
+        .get("budget_secs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let budget_tokens = args
+        .get("budget_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let owned_files: Vec<String> = args
+        .get("owned_files")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
     let docs_available = docs::DocsIndex::has_packs();
     let shared = args
         .get("shared")
@@ -4440,6 +4555,8 @@ fn run_subagent(
         .and_then(|agent| agent.steps)
         .unwrap_or(SUBAGENT_MAX_ROUNDS);
     let began = Instant::now();
+    let task_began = Instant::now();
+    let mut task_tokens = 0u64;
     let mut last_call_sig = String::new();
     let mut repeated_calls = 0u32;
     let mut empty_retries = 0u8;
@@ -4455,6 +4572,28 @@ fn run_subagent(
         if began.elapsed() > Duration::from_secs(SUBAGENT_MAX_SECS) {
             save_child_transcript(project, chat, child_id, &msgs);
             return "subagent failed: stopped by the 4 hour safety limit".into();
+        }
+        if budget_secs > 0 && task_began.elapsed() >= Duration::from_secs(budget_secs) {
+            save_child_transcript(project, chat, child_id, &msgs);
+            return finish_subagent_report(
+                subagent_budget_report(
+                    review,
+                    &format!("time budget {}s reached", budget_secs),
+                    &last_text,
+                ),
+                worktree.as_deref(),
+            );
+        }
+        if budget_tokens > 0 && task_tokens >= budget_tokens {
+            save_child_transcript(project, chat, child_id, &msgs);
+            return finish_subagent_report(
+                subagent_budget_report(
+                    review,
+                    &format!("token budget {budget_tokens} reached ({task_tokens} used)"),
+                    &last_text,
+                ),
+                worktree.as_deref(),
+            );
         }
         if cancel.load(Ordering::Relaxed) {
             save_child_transcript(project, chat, child_id, &msgs);
@@ -4492,8 +4631,9 @@ fn run_subagent(
         } else {
             Some(&tools)
         };
-        let turn_no_think =
-            no_think || review_forces_no_think(review, report_only, empty_retries);
+        let turn_no_think = no_think
+            || review_forces_no_think(review, report_only, empty_retries)
+            || empty_retries >= 1;
         let turn_think_budget = if turn_no_think { None } else { think_budget };
         let turn = match chat::stream_turn(
             port,
@@ -4512,6 +4652,7 @@ fn run_subagent(
                 return format!("subagent failed: {e}");
             }
         };
+        task_tokens = task_tokens.saturating_add(turn.stats.completion_tokens as u64);
         let (clean, text_calls) = chat::parse_text_tool_calls(&turn.text);
         let mut calls = if report_only {
             Vec::new()
@@ -4534,17 +4675,10 @@ fn run_subagent(
                 // with tools still available, then a no-tools turn.
                 if empty_retries < 2 {
                     empty_retries += 1;
-                    let nudge = if review {
-                        "Do not call any more tools. Write the final review now: start with \
-                         VERDICT: PASS, VERDICT: FAIL or VERDICT: UNKNOWN, then your findings."
-                    } else if report_only {
+                    let nudge = if report_only && !review {
                         "Do not call any more tools. Return your report now with what you found."
-                    } else if empty_retries == 1 {
-                        "Return your report now: summarize your findings in plain text. You may \
-                         use tools if you still need evidence."
                     } else {
-                        "Do not call any more tools. Return your report now: summarize your \
-                         findings in plain text."
+                        empty_answer_nudge(review, general, empty_retries)
                     };
                     msgs.push(Msg::user(nudge));
                     save_child_transcript(project, chat, child_id, &msgs);
@@ -4576,7 +4710,9 @@ fn run_subagent(
             }
             *count += 1;
         }
-        let mutating = calls.iter().any(|c| tool_makes_progress(&c.name));
+        let mutating = calls
+            .iter()
+            .any(|c| tool_makes_progress(&c.name, &c.arguments, &owned_files));
         if mutating || (!general && new_evidence) {
             last_progress_round = round;
         }
@@ -4769,6 +4905,8 @@ fn team_run_json(run: &team::TeamRun) -> Value {
                 "owner": task.owner,
                 "status": team::task_status_name(task.status),
                 "attempts": task.attempts,
+                "budget_secs": task.budget().0,
+                "budget_tokens": task.budget().1,
                 "depends_on": task.depends_on,
                 "files": task.files,
                 "acceptance": task.acceptance,
@@ -4807,6 +4945,8 @@ fn team_run_json(run: &team::TeamRun) -> Value {
         "gate_pending": run.gate_pending,
         "gate_passed": run.gate_passed,
         "isolate_writers": run.isolate_writers,
+        "plan_with_edge0": run.plan_with_edge0,
+        "edge_planned": run.edge_planned,
         "review": truncate_for_model(&run.review, 8000),
         "steering": run.steering,
         "last_error": run.last_error,
@@ -5359,6 +5499,11 @@ struct TeamRunContext {
     /// A second healthy server (Edge0) used for planning and review when
     /// configured. Writers stay on the main port.
     edge_port: Option<u16>,
+    /// Model paths and ports for the optional Edge0 planning handoff.
+    main_model: String,
+    edge_model: Option<String>,
+    edge_target_port: Option<u16>,
+    can_handoff: bool,
     workspace: Option<Workspace>,
     gate: Option<GateConfig>,
     permissions: Permissions,
@@ -5540,7 +5685,7 @@ fn team_process_result(
     false
 }
 
-fn team_runner(ctx: TeamRunContext, run_id: String, control: TeamControl) {
+fn team_runner(mut ctx: TeamRunContext, run_id: String, control: TeamControl) {
     loop {
         if control.state.load(Ordering::Relaxed) == TEAM_STOP {
             if let Some(mut run) = team::load(&ctx.project, &run_id) {
@@ -5553,6 +5698,47 @@ fn team_runner(ctx: TeamRunContext, run_id: String, control: TeamControl) {
         let Some(mut run) = team::load(&ctx.project, &run_id) else {
             break;
         };
+        // Edge0 plans, then the runner ejects it and reloads the main Tiel
+        // model before any writer starts. The planner task is the only one
+        // that may use the swapped-in Edge0 server.
+        if run.plan_with_edge0 && !run.edge_planned {
+            run.edge_planned = true;
+            let plan_pending = run
+                .task("plan")
+                .map(|task| task.status == team::TaskStatus::Pending)
+                .unwrap_or(false);
+            if plan_pending && ctx.can_handoff && ctx.edge_port.is_none() {
+                if let (Some(edge), Some(port)) = (ctx.edge_model.clone(), ctx.edge_target_port)
+                {
+                    let _ = ctx.proxy.send_event(UserEvent::Status {
+                        text: "team: loading Edge0 for planning".into(),
+                        detail: Some("Tiel is stopped to free VRAM".into()),
+                    });
+                    match team_switch_model(&ctx, &edge, port) {
+                        Ok(()) => ctx.edge_port = Some(port),
+                        Err(e) => {
+                            let main = ctx.main_model.clone();
+                            let main_port = ctx.port;
+                            if team_switch_model(&ctx, &main, main_port).is_ok() {
+                                ctx.edge_port = None;
+                                run.last_error = format!(
+                                    "Edge0 planning handoff failed: {e}; continued on Tiel"
+                                );
+                            } else {
+                                run.block(&format!(
+                                    "Edge0 handoff failed and Tiel could not be restored: {e}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = team::save(&run);
+            if run.status == team::RunStatus::Blocked {
+                notify_team(&ctx, &run_id, "blocked", &run.last_error);
+                break;
+            }
+        }
         // A project run starts with one planner task. Expand it before the
         // normal status checks so a planner that blocked still falls back to
         // the preset instead of ending the whole run.
@@ -5568,6 +5754,21 @@ fn team_runner(ctx: TeamRunContext, run_id: String, control: TeamControl) {
                     team_expand_plan(&mut run, &report);
                     let _ = team::save(&run);
                 }
+            }
+        }
+        let active_port = ctx.edge_port.unwrap_or(ctx.port);
+        if !server::health(active_port) {
+            let _ = ctx.proxy.send_event(UserEvent::Status {
+                text: format!("team: waiting for model on :{active_port}"),
+                detail: Some("the server is still loading".into()),
+            });
+            if !wait_for_health(active_port, 180) {
+                run.block(&format!(
+                    "the model on :{active_port} did not become healthy"
+                ));
+                let _ = team::save(&run);
+                notify_team(&ctx, &run_id, "blocked", &run.last_error);
+                break;
             }
         }
         if control.state.load(Ordering::Relaxed) == TEAM_PAUSE {
@@ -5746,7 +5947,24 @@ fn team_runner(ctx: TeamRunContext, run_id: String, control: TeamControl) {
                     stop_after_task = true;
                     break;
                 }
-                if team_process_result(&ctx, &run_id, &mut run, &task, &out) {
+                let blocked = team_process_result(&ctx, &run_id, &mut run, &task, &out);
+                if task.id == "plan" && ctx.edge_port.is_some() {
+                    let main = ctx.main_model.clone();
+                    let main_port = ctx.port;
+                    if let Err(e) = team_switch_model(&ctx, &main, main_port) {
+                        run.block(&format!("could not reload Tiel after planning: {e}"));
+                        let _ = team::save(&run);
+                        notify_team(&ctx, &run_id, "blocked", &run.last_error);
+                        stop_after_task = true;
+                        break;
+                    }
+                    ctx.edge_port = None;
+                    let _ = ctx.proxy.send_event(UserEvent::Status {
+                        text: "team: Tiel loaded for implementation".into(),
+                        detail: Some("Edge0 was ejected after planning".into()),
+                    });
+                }
+                if blocked {
                     stop_after_task = true;
                     break;
                 }
@@ -5755,6 +5973,10 @@ fn team_runner(ctx: TeamRunContext, run_id: String, control: TeamControl) {
         if stop_after_task || run.status == team::RunStatus::Blocked {
             break;
         }
+    }
+    if ctx.edge_port.is_some() {
+        let _ = team_switch_model(&ctx, &ctx.main_model, ctx.port);
+        ctx.edge_port = None;
     }
     let mut map = team_controls().lock().unwrap();
     if let Some(existing) = map.get(&run_id) {
@@ -5994,14 +6216,67 @@ fn team_task_args(run: &team::TeamRun, task: &team::TeamTask) -> Value {
         prompt.push_str("\n\n");
     }
     prompt.push_str(&task.prompt);
+    let (mut budget_secs, mut budget_tokens) = task.budget();
+    if task.id == "plan" && run.plan_with_edge0 {
+        // Edge0's thinking pass is slow; give the one Edge0 planner a longer
+        // window than a normal research task.
+        budget_secs = 1800;
+        budget_tokens = 24_000;
+    }
     json!({
         "agent": task.agent,
         "description": format!("team: {}", task.owner),
         "prompt": prompt,
         "shared": task.is_writer() && !run.isolate_writers,
         "background": false,
-        "max_tokens": if task.id == "plan" { 8192 } else { 4096 }
+        "max_tokens": if task.id == "plan" { 8192 } else { 4096 },
+        "budget_secs": budget_secs,
+        "budget_tokens": budget_tokens,
+        "owned_files": task.files
     })
+}
+
+fn wait_for_health(port: u16, secs: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline {
+        if server::health(port) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    false
+}
+
+/// Ask the app to stop the owned server and start another model, then wait for
+/// that port to become healthy. Edge0's first load can take a couple of
+/// minutes, so the wait is deliberately longer than a normal health poll.
+fn team_switch_model(
+    ctx: &TeamRunContext,
+    model: &str,
+    target_port: u16,
+) -> Result<(), String> {
+    let (tx, rx) = mpsc::channel();
+    ctx.proxy
+        .send_event(UserEvent::TeamModel {
+            model: model.to_string(),
+            reply: tx,
+        })
+        .map_err(|e| format!("model switch event failed: {e}"))?;
+    match rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(e),
+        Err(e) => return Err(format!("model switch did not answer: {e}")),
+    }
+    let deadline = Instant::now() + Duration::from_secs(240);
+    while Instant::now() < deadline {
+        if server::health(target_port) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    Err(format!(
+        "the model on :{target_port} did not become healthy"
+    ))
 }
 
 fn notify_team(ctx: &TeamRunContext, run_id: &str, status: &str, detail: &str) {
@@ -12087,6 +12362,31 @@ impl App {
         self.tell_health();
     }
 
+    /// Swap the owned server to another model for a team handoff. The current
+    /// server is stopped first so Edge0 and Tiel never compete for VRAM.
+    pub fn switch_team_model(&mut self, model: &str) -> Result<(), String> {
+        let model = model.trim();
+        if model.is_empty() {
+            return Err("no model path for the team handoff".into());
+        }
+        if self.sel_model == model && server::health(self.port) {
+            return Ok(());
+        }
+        if self.child.is_none() && server::health(self.port) {
+            return Err(
+                "the current model server is external; stop it before the team can swap models"
+                    .into(),
+            );
+        }
+        if self.child.is_some() || self.ready {
+            let _ = self.stop_server();
+        }
+        self.sel_model = model.to_string();
+        self.recompute();
+        self.start_server()?;
+        Ok(())
+    }
+
     /// Start the selected engine. Owns the child (and, for Edge0, the Job) so
     /// Stop and window close can reap the whole tree.
     pub fn start_server(&mut self) -> Result<Reply, String> {
@@ -12334,10 +12634,34 @@ impl App {
             .parse::<u16>()
             .ok()
             .filter(|port| *port != self.port && server::health(*port));
+        let edge_target_port = self
+            .settings
+            .e_port
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port != self.port);
+        let edge_model = self
+            .models
+            .iter()
+            .find(|model| model.meta.starts_with("edge0"))
+            .map(|model| model.path.clone())
+            .or_else(|| {
+                find_edge0_pack(&models_root()).map(|path| path.display().to_string())
+            });
+        let main_model = self.sel_model.clone();
+        let can_handoff = !self.is_edge0
+            && self.child.is_some()
+            && edge_model.is_some()
+            && edge_target_port.is_some();
         Ok(TeamRunContext {
             proxy,
             port: self.port,
             edge_port,
+            main_model,
+            edge_model,
+            edge_target_port,
+            can_handoff,
             workspace: Some(workspace),
             gate: self.gate.clone(),
             permissions: self.permissions.clone(),
@@ -14999,6 +15323,10 @@ impl App {
                         .workspace()
                         .map(|ws| team_worktree_ready(ws.root()))
                         .unwrap_or(false);
+                let edge_plan = args
+                    .get("edge_plan")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
                 if let Some(active) = team::active(&self.project)
                     .into_iter()
                     .max_by_key(|run| run.updated)
@@ -15054,6 +15382,11 @@ impl App {
                 }
                 run.start();
                 let ctx = self.team_context(proxy.clone())?;
+                run.plan_with_edge0 = edge_plan && preset == "project" && ctx.can_handoff;
+                if edge_plan && !run.plan_with_edge0 {
+                    run.last_error =
+                        "Edge0 planning handoff unavailable; planning on Tiel".into();
+                }
                 let run = start_team_runner(ctx, run)?;
                 Ok(Reply {
                     data: json!({
@@ -17166,6 +17499,54 @@ mod context_tests {
     }
 
     #[test]
+    fn writer_progress_only_counts_owned_files() {
+        let owned = vec!["app.js".to_string(), "src/main.js".to_string()];
+        assert!(tool_makes_progress("edit", r#"{"path":"app.js"}"#, &owned));
+        assert!(tool_makes_progress(
+            "write",
+            r#"{"path":"src/main.js"}"#,
+            &owned
+        ));
+        assert!(tool_makes_progress(
+            "edit",
+            r#"{"path":"C:\\work\\src\\main.js"}"#,
+            &owned
+        ));
+        assert!(!tool_makes_progress(
+            "edit",
+            r#"{"path":"test-app.js"}"#,
+            &owned
+        ));
+        assert!(tool_makes_progress(
+            "edit",
+            r#"{"path":"test-app.js"}"#,
+            &[]
+        ));
+        assert!(!tool_makes_progress("read", r#"{"path":"app.js"}"#, &owned));
+    }
+
+    #[test]
+    fn task_budget_reports_are_explicit_and_never_pass() {
+        let text = subagent_budget_report(false, "time budget 60s reached", "partial work");
+        assert!(text.starts_with("TASK BUDGET REACHED"));
+        assert!(text.contains("partial work"));
+        let review = subagent_budget_report(true, "token budget reached", "");
+        assert!(review.starts_with("VERDICT: UNKNOWN"));
+        assert!(!review.to_ascii_uppercase().contains("VERDICT: PASS"));
+    }
+
+    #[test]
+    fn writer_empty_retry_asks_for_writes_not_a_summary() {
+        let first = empty_answer_nudge(false, true, 1);
+        assert!(first.contains("write"));
+        assert!(first.contains("edit"));
+        assert!(!first.contains("summarize"));
+        let second = empty_answer_nudge(false, true, 2);
+        assert!(second.contains("Do not call"));
+        assert!(empty_answer_nudge(true, false, 1).starts_with("Do not call"));
+    }
+
+    #[test]
     fn parallel_batches_are_only_read_only_work() {
         let mut run = team::TeamRun::new("p-team", "c-team", "goal", "web", "C:\\work");
         run.tasks.push(team::TeamTask {
@@ -17177,6 +17558,8 @@ mod context_tests {
             depends_on: Vec::new(),
             files: Vec::new(),
             acceptance: Vec::new(),
+            max_secs: 0,
+            max_tokens: 0,
             status: team::TaskStatus::Pending,
             attempts: 0,
             owner: "auditor".into(),
@@ -17194,6 +17577,8 @@ mod context_tests {
             depends_on: Vec::new(),
             files: Vec::new(),
             acceptance: Vec::new(),
+            max_secs: 0,
+            max_tokens: 0,
             status: team::TaskStatus::Pending,
             attempts: 0,
             owner: "planner".into(),
@@ -17278,9 +17663,9 @@ mod context_tests {
         ));
         assert!(!subagent_stalled(SUBAGENT_WRITER_STALL_ROUNDS - 1, 0, true));
         assert!(subagent_stalled(SUBAGENT_WRITER_STALL_ROUNDS, 0, true));
-        assert!(tool_makes_progress("write"));
-        assert!(tool_makes_progress("edit"));
-        assert!(!tool_makes_progress("read"));
+        assert!(tool_makes_progress("write", "", &[]));
+        assert!(tool_makes_progress("edit", "", &[]));
+        assert!(!tool_makes_progress("read", "", &[]));
     }
 
     #[test]

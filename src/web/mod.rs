@@ -238,6 +238,10 @@ pub enum UserEvent {
         status: String,
         detail: String,
     },
+    TeamModel {
+        model: String,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
     BrowserJob(app::BrowserJob),
     BrowserIpc {
         page: u64,
@@ -854,6 +858,21 @@ pub fn run(
                             "run_id": run_id,
                             "status": status,
                             "detail": detail,
+                        }),
+                    ),
+                );
+            }
+
+            Event::UserEvent(UserEvent::TeamModel { model, reply }) => {
+                let result = app.switch_team_model(&model);
+                let _ = reply.send(result);
+                eval(
+                    &webview,
+                    event_js(
+                        "status",
+                        &serde_json::json!({
+                            "status": app.status,
+                            "detail": app.detail,
                         }),
                     ),
                 );

@@ -84,6 +84,13 @@ app restart. The chat `/team` command remains the model-driven path.
 - The project gate runs before the first review. A gate failure adds a fix task;
   a review `VERDICT: FAIL` adds a fix and another review; `UNKNOWN` adds a
   read-only verification task. Cycle and task budgets bound the loop.
+- Every task has a wall-clock and completion-token budget: writers default to
+  20 min / 30k tokens; research, verify and review to 10 min / 15k. A budget
+  stop returns an explicit `TASK BUDGET REACHED` report (a reviewer gets
+  `VERDICT: UNKNOWN`), never a silent pass.
+- A writer's stall timer only resets when it edits a file the task owns. Editing
+  or re-running its own test harness for ten rounds triggers the report nudge;
+  the task budgets are the backstop.
 - A run left active by a closed app is marked interrupted on the next Team tab
   poll and auto-resumed when the server is healthy. The interrupted task is
   retried with its attempt recorded.
@@ -104,6 +111,22 @@ the main port, planner/reviewer tasks route there with the Edge0 profile while
 writers stay on the main Tiel port. If Edge0 is not running, those tasks fall
 back to the main model. Member records show `model:port` in the Team and Agents
 lists.
+
+### Edge0 planning handoff
+
+The `Edge0 plan` checkbox on a `project` run means: stop the app-owned Tiel
+server, load Edge0 on `e_port`, run the planner there, then stop Edge0 and reload
+Tiel before any writer starts. This frees VRAM instead of keeping both models
+resident.
+
+- The app must own the current server (use Start/autostart, not an external
+  `serve` process).
+- A failed Edge0 load restores Tiel and continues with the compact planner on
+  Tiel; it does not block the run.
+- If Edge0 was already healthy, the plan uses it; review/writers return to Tiel
+  without stopping an external Edge0.
+- The handoff is shown as `Edge0 plan` in the run strip and `model:port` on the
+  planner member.
 
 ### Replanning after a milestone
 
@@ -186,9 +209,18 @@ the board and steering stay together.
 - A `project` run on Tiel planned 8 tasks in one compact JSON graph; the host
   validated it, ran all writers and a verify task, and finished with
   `VERDICT: PASS`.
+- A team-built context engine under `tools/context_engine` passed its gate and
+  review: 12/12 Python tests, `GATE PASS`, `VERDICT: PASS`.
+- A writer that stayed in its own Node test harness was stopped by the
+  owned-file stall guard: it nudged the writer, got a partial report, and the
+  run completed.
+- The Edge0 planning handoff loaded Edge0 on port 8000, ran the planner, hit its
+  then-600s budget, ejected Edge0, reloaded Tiel and continued with the preset
+  graph. The Edge0 planner budget is now 1800s.
 - A worktree-mode project run applied its first two writers as `team:` commits
   and kept `git status` clean; the third writer remained in its own Node test
   harness, which is recorded as a remaining task-level guard risk.
 - Parallel-batch policy, Edge0 planner/reviewer routing, milestone replanning
   and worktree apply/commit each have deterministic tests.
-- `cargo test`: **244 passed, 5 ignored, 0 failed** (2026-12-03).
+- `cargo test`: **248 passed, 5 ignored, 0 failed**; context engine: **12
+  Python tests passed** (2026-12-03).

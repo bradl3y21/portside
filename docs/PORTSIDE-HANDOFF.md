@@ -5,7 +5,8 @@
 snapshot is `C:\Users\magnu\Documents\Default Project\portside-public`. It does
 not cover The Quiet Reach, Blender, or any game asset work.
 
-Updated 2026-12-03 after the durable team orchestrator.
+Updated 2026-12-03 after team budgets, the Edge0 planning handoff and the
+team-built context engine.
 
 Portside is a local Windows client for local models: one small Rust binary and
 the WebView2 runtime Windows already has. It is a coding console with reviewable
@@ -14,12 +15,13 @@ tools, not an IDE.
 ## Current release
 
 - Public repo: `https://github.com/bradl3y21/portside`
-- Latest release: **v0.4.0** —
-  `https://github.com/bradl3y21/portside/releases/tag/v0.4.0`
+- Latest release: **v0.5.0** —
+  `https://github.com/bradl3y21/portside/releases/tag/v0.5.0`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `befa6de`; public commit: `b5d06c7`.
-- `cargo test`: **244 passed, 5 ignored, 0 failed**.
-- Binary: **14,158,336 bytes (13.51 MiB)** of a **30 MB** budget.
+- Source commit: `bc3d7b4`; public commit: TBD.
+- `cargo test`: **248 passed, 5 ignored, 0 failed**.
+- Context engine: **12 Python tests passed**.
+- Binary: **14,200,320 bytes (13.54 MiB)** of a **30 MB** budget.
 
 ## Run
 
@@ -54,7 +56,35 @@ opens the Browser / Files / Network split pane.
 | App log | `%LOCALAPPDATA%\llm-client\logs\app.log` |
 | Crash log | `%LOCALAPPDATA%\llm-client\crash.log` |
 
-## Latest session: parallel readers, Edge0 routing, replanning and worktrees
+## Latest session: task budgets, Edge0 handoff and the context engine
+
+- Every team task now has a wall-clock and completion-token budget. Writers
+  default to 20 min / 30k; research, verify and review to 10 min / 15k. A budget
+  stop is an explicit `TASK BUDGET REACHED` report (a reviewer gets `VERDICT:
+  UNKNOWN`), never a pass.
+- A writer's no-progress timer only resets when it edits an owned file. The
+  stuck Node-test writer was nudged after ten test-only rounds and returned a
+  partial report; the run continued.
+- A writer that returns an empty answer is now told to write, not summarize, and
+  the empty retry disables the thinking pass. This fixed the context-engine
+  writer's empty reports.
+- The `Edge0 plan` checkbox stops the app-owned Tiel server, loads Edge0 on
+  `e_port`, runs the planner, ejects Edge0 and reloads Tiel before writers. Live:
+  Edge0 loaded on 8000, the plan hit its then-600s budget, Edge0 was ejected,
+  Tiel came back healthy and the fallback graph continued. The Edge0 planner
+  budget is now 1800s.
+- The handoff fixed two latent bugs: `server.py` paths were relative while the
+  process cwd was the pack, and a team could start tasks before the server was
+  healthy (HTTP 503 `Loading model`). Both are now guarded; the runner waits for
+  the active port and falls back on a failed Edge0 load.
+- A `project` team built a real context engine under `tools/context_engine`:
+  12/12 Python tests, `GATE PASS`, `VERDICT: PASS`. It stores blobs by hash,
+  budget-selects context items, renders a compact team board, persists JSONL and
+  summarizes deterministically.
+- `cargo test`: **248 passed, 5 ignored, 0 failed**; context engine: **12 Python
+  tests passed** (2026-12-03).
+
+## Previous session: parallel readers, Edge0 routing, replanning and worktrees
 
 - Read-only research/verify tasks now run in parallel up to the server slots;
   writers still run alone. `--parallel 2` exposes two slots to the scheduler.
@@ -70,8 +100,8 @@ opens the Browser / Files / Network split pane.
   run and keeps the worktree.
 - Live worktree run: the first two writers landed as `team:` commits on the
   main tree and `git status` stayed clean; the third writer stayed in its own
-  Node test harness. That is a real remaining risk: a writer can keep editing
-  its own test file, so a task-level time/test-loop guard is next.
+  Node test harness. This became the owned-file stall guard and task budgets
+  recorded in the latest session.
 - `cargo test`: **244 passed, 5 ignored, 0 failed** (2026-12-03).
 
 ## Previous session: durable team orchestrator
@@ -127,8 +157,9 @@ opens the Browser / Files / Network split pane.
 
 ## Size and tests
 
-- Binary: **14,158,336 bytes (13.51 MiB)** of a **30 MB** budget.
-- `cargo test`: **244 passed, 5 ignored, 0 failed** (2026-12-03).
+- Binary: **14,200,320 bytes (13.54 MiB)** of a **30 MB** budget.
+- `cargo test`: **248 passed, 5 ignored, 0 failed** (2026-12-03).
+- Context engine: **12 Python tests passed** (2026-12-03).
 
 ## Private publishing
 
@@ -276,10 +307,11 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
   supervisor, pause/resume/stop/steer and restart resume. Presets are `web`,
   `app`, `review` and `project` (a planner generates the graph). Read-only
   research runs in parallel up to server slots, planner/reviewer tasks use a
-  healthy Edge0 on `e_port`, milestone replanning extends a project, and the
-  opt-in `worktrees` mode applies each writer as a `team:` commit. Team
-  interaction stays in the Team tab. See `docs/TEAMS.md` and
-  `docs/TEAM-ORCHESTRATOR.md`.
+  healthy Edge0 on `e_port`, the `Edge0 plan` handoff ejects Edge0 and reloads
+  Tiel before writers, milestone replanning extends a project, and the opt-in
+  `worktrees` mode applies each writer as a `team:` commit. Tasks have
+  wall-clock/token budgets and an owned-file stall guard. Team interaction stays
+  in the Team tab. See `docs/TEAMS.md` and `docs/TEAM-ORCHESTRATOR.md`.
 - MCP: stdio and streamable HTTP servers from `mcp.json` (headers/session IDs,
   JSON or SSE responses), `mcp__<server>__<tool>` in both chat and code,
   deny-by-src policy, and the composer `mcp` chip.
@@ -353,9 +385,10 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
 3. **Edge0 runs long.** The 1024-round absolute ceiling plus a 32-round
    no-progress checkpoint keep a long turn bounded; auto-continue can run up to
    32 mission turns. Compaction is still a single blocking call.
-4. **Edge0 routing needs Edge0 already running.** Planner/reviewer tasks use a
-   healthy server on `settings.e_port`; there is no Settings toggle or
-   auto-start yet, and tasks fall back to the main model if it is absent.
+4. **The Edge0 planning handoff needs an app-owned Tiel server.** External
+   `serve` processes cannot be swapped; the checkbox then falls back to Tiel.
+   There is no Settings toggle or auto-start yet. Edge0's thinking pass is slow
+   (minutes); the planner budget is 1800s and a failed load restores Tiel.
 5. **Durable runs need the app open.** A closed app is recovered on the next
    launch and auto-resumes when the Team tab polls and the server is healthy,
    but a Windows reboot or a long sleep needs the app relaunched. There is no
@@ -371,10 +404,10 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
 8. **Parallel readers need server slots.** With Tiel's `--parallel 1` the
    read-only batch is still serial; `--parallel 2` exposes two slots, but each
    slot gets half of the configured context.
-9. **A writer can stay in its own test loop.** The live worktree run's third
-   writer kept editing `test-app.js` and re-running Node. Edits count as
-   progress, so the 4 hour subagent cap and Stop are the backstop; a task-level
-   time/test-loop guard is next.
+9. **The writer test-loop guard is bounded.** A writer that only edits outside
+   its owned files is nudged after ten rounds, and each task has time/token
+   budgets. A writer that touches an owned file occasionally can still run to
+   the budget; there is no per-goal cost cap yet.
 10. **The old client crash is unreproduced.** No dump was found. If it recurs,
     inspect `%LOCALAPPDATA%\llm-client\logs\app.log`,
     `%LOCALAPPDATA%\llm-client\logs\server-8081.log` and Windows Event Viewer.
@@ -383,10 +416,11 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
 
 1. **Worktree conflict resolution UI**: show the applied commit, the kept
    worktree and allow a retry/abort after a three-way conflict.
-2. **Task-level time/token budget** and a writer test-loop guard, so one writer
-   cannot spend hours on its own harness.
-3. **Edge0 Settings toggle and auto-start**, plus per-child model overrides for
-   custom agents.
+2. **Budget and Edge0 Settings**: expose per-task time/token limits and the
+   Edge0 handoff toggle/port, with optional auto-start.
+3. **Port the context engine into Rust**: use its hash-addressed storage,
+   budget selection and board rendering for chat/team compaction, with the
+   Python module as the reference and test fixture.
 4. **Planner ownership validation across replan batches**, and a larger graph
    than one compact planner pass.
 5. **Physical Android device pass**; the fake-adb loop passes, but real

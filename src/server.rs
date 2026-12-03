@@ -492,7 +492,9 @@ pub fn find_edge0_strata() -> Option<(PathBuf, PathBuf)> {
                 .iter()
                 .map(|root| root.join(".venv").join("Scripts").join("python.exe"))
                 .find(|p| p.is_file())
-        });
+        })
+        .filter(|path| path.is_file())
+        .and_then(|path| fs::canonicalize(path).ok());
     let srv = srv_keys
         .iter()
         .find_map(|key| std::env::var(key).ok().map(PathBuf::from))
@@ -501,9 +503,11 @@ pub fn find_edge0_strata() -> Option<(PathBuf, PathBuf)> {
                 .iter()
                 .map(|root| root.join("serve").join("server.py"))
                 .find(|p| p.is_file())
-        });
+        })
+        .filter(|path| path.is_file())
+        .and_then(|path| fs::canonicalize(path).ok());
     match (py, srv) {
-        (Some(py), Some(srv)) if py.is_file() && srv.is_file() => Some((py, srv)),
+        (Some(py), Some(srv)) => Some((py, srv)),
         _ => None,
     }
 }

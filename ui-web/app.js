@@ -922,7 +922,7 @@
     if (teamRunProgress) {
       teamRunProgress.textContent = `${run.summary || ""}${
         run.isolate_writers ? " · isolated worktrees" : ""
-      }`;
+      }${run.plan_with_edge0 ? " · Edge0 plan" : ""}`;
     }
     const tasks = run.tasks || [];
     const current =
@@ -1007,8 +1007,9 @@
     }
     const preset = teamPreset ? teamPreset.value : "web";
     const isolate = !!$("#team-isolate")?.checked;
+    const edgePlan = !!$("#team-edge")?.checked;
     if (teamGoal) teamGoal.value = "";
-    ipc("team_start", { goal, preset, isolate })
+    ipc("team_start", { goal, preset, isolate, edge_plan: edgePlan })
       .then((d) => {
         state.teamRun = d.run || null;
         state.teamChat = true;
