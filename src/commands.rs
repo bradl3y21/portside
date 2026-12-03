@@ -1,9 +1,10 @@
 //! User-defined slash commands.
 //!
-//! Commands are Markdown files under `.opencode/commands` or
-//! `.portside/commands` and an optional global `~/.config/opencode/commands`
-//! directory. The body is a prompt template; `$ARGUMENTS` and `$1`..`$9` are
-//! expanded before the normal send path. Bodies never enter the system prompt.
+//! Commands are Markdown files under `.claude/commands`,
+//! `.opencode/commands` or `.portside/commands` and optional global
+//! `~/.claude/commands` and `~/.config/opencode/commands` directories. The body
+//! is a prompt template; `$ARGUMENTS` and `$1`..`$9` are expanded before the
+//! normal send path. Bodies never enter the system prompt.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -21,6 +22,10 @@ pub struct Command {
     pub description: String,
     pub agent: String,
     pub model: String,
+    pub argument_hint: String,
+    /// Claude Code's `allowed-tools` frontmatter, parsed for the composer and
+    /// permission layer. The command body still never enters the system prompt.
+    pub allowed_tools: Vec<String>,
     pub subagent: bool,
     #[serde(skip)]
     pub template: String,
@@ -89,6 +94,24 @@ fn global_commands_dir() -> Option<PathBuf> {
     dir.is_dir().then_some(dir)
 }
 
+fn global_claude_commands_dir() -> Option<PathBuf> {
+    let home = std::env::var("USERPROFILE")
+        .ok()
+        .or_else(|| std::env::var("HOME").ok())?;
+    let dir = PathBuf::from(home).join(".claude").join("commands");
+    dir.is_dir().then_some(dir)
+}
+
+fn split_tools(value: &str) -> Vec<String> {
+    value
+        .split([',', ' '])
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .take(32)
+        .map(ToString::to_string)
+        .collect()
+}
+
 fn load_file(path: &Path, name: &str) -> Option<Command> {
     let text = fs::read_to_string(path).ok()?;
     let (fields, body) = frontmatter(&text);
@@ -110,6 +133,11 @@ fn load_file(path: &Path, name: &str) -> Option<Command> {
         description,
         agent: fields.get("agent").cloned().unwrap_or_default(),
         model: fields.get("model").cloned().unwrap_or_default(),
+        argument_hint: fields.get("argument-hint").cloned().unwrap_or_default(),
+        allowed_tools: fields
+            .get("allowed-tools")
+            .map(|value| split_tools(value))
+            .unwrap_or_default(),
         subagent: fields
             .get("subagent")
             .map(|value| matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "1"))
@@ -164,7 +192,11 @@ pub fn load(workspace: &Path) -> Vec<Command> {
     if let Some(dir) = global_commands_dir() {
         roots.push(dir);
     }
+    if let Some(dir) = global_claude_commands_dir() {
+        roots.push(dir);
+    }
     roots.push(workspace.join(".opencode").join("commands"));
+    roots.push(workspace.join(".claude").join("commands"));
     roots.push(workspace.join(".portside").join("commands"));
 
     let mut by_name: BTreeMap<String, Command> = BTreeMap::new();
@@ -312,10 +344,16 @@ mod tests {
     fn loads_nested_global_and_project_commands() {
         let dir = temp("load");
         fs::create_dir_all(dir.join(".opencode/commands/team")).unwrap();
+        fs::create_dir_all(dir.join(".claude/commands/team")).unwrap();
         fs::create_dir_all(dir.join(".portside/commands")).unwrap();
         fs::write(
             dir.join(".opencode/commands/team/review.md"),
             "---\ndescription: Review a change\nagent: plan\n---\nReview $ARGUMENTS.",
+        )
+        .unwrap();
+        fs::write(
+            dir.join(".claude/commands/team/audit.md"),
+            "---\ndescription: Claude-style audit\nargument-hint: [path]\nallowed-tools: Read, Grep, Bash\n---\nAudit $ARGUMENTS.",
         )
         .unwrap();
         fs::write(
@@ -325,6 +363,9 @@ mod tests {
         .unwrap();
         let commands = load(&dir);
         assert!(commands.iter().any(|c| c.name == "team/review"));
+        let audit = commands.iter().find(|c| c.name == "team/audit").unwrap();
+        assert_eq!(audit.argument_hint, "[path]");
+        assert_eq!(audit.allowed_tools.join(","), "Read,Grep,Bash");
         let plan = commands.iter().find(|c| c.name == "plan").unwrap();
         assert_eq!(plan.description, "Plan $1 with $2.");
         let _ = fs::remove_dir_all(dir);

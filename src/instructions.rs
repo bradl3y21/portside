@@ -4,6 +4,7 @@
 //! prompt. Skills are progressive disclosure: only name + description are
 //! listed; the body loads when the model calls the `skill` tool.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -11,6 +12,9 @@ const MAX_INSTRUCTIONS: usize = 6000;
 const MAX_RULES: usize = 5000;
 const MAX_DESCRIPTION: usize = 320;
 const MAX_SKILL_BODY: usize = 8000;
+const MAX_CLAUDE_MD: usize = 8000;
+const MAX_IMPORT_DEPTH: usize = 4;
+const MAX_IMPORT_BYTES: usize = 24_000;
 
 #[derive(Clone, Debug)]
 pub struct Skill {
@@ -36,7 +40,7 @@ impl ProjectContext {
     pub fn prompt_block(&self) -> String {
         let mut out = String::new();
         if !self.instructions.trim().is_empty() {
-            out.push_str("Project instructions from AGENTS.md (follow these):\n");
+            out.push_str("Project instructions (follow these):\n");
             out.push_str(&head(&self.instructions, MAX_INSTRUCTIONS));
             out.push_str("\n\n");
         }
@@ -154,6 +158,138 @@ fn load_skills(root: &Path) -> Vec<Skill> {
     skills
 }
 
+fn user_home() -> Option<PathBuf> {
+    std::env::var("USERPROFILE")
+        .ok()
+        .or_else(|| std::env::var("HOME").ok())
+        .map(PathBuf::from)
+}
+
+fn expand_imports(
+    text: &str,
+    base: &Path,
+    depth: usize,
+    seen: &mut HashSet<PathBuf>,
+) -> String {
+    if depth > MAX_IMPORT_DEPTH {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut in_fence = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if in_fence || line.contains('`') {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut rendered = String::new();
+        let mut last = 0;
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] != b'@' || (index > 0 && !bytes[index - 1].is_ascii_whitespace()) {
+                index += 1;
+                continue;
+            }
+            let mut end = index + 1;
+            while end < bytes.len() {
+                if bytes[end].is_ascii_whitespace() && bytes[end - 1] != b'\\' {
+                    break;
+                }
+                end += 1;
+            }
+            let raw = line[index + 1..end].trim_matches(['"', '\'']);
+            let cleaned = raw.replace("\\ ", " ");
+            let path = if let Some(rest) = cleaned.strip_prefix('~') {
+                user_home().map(|home| {
+                    home.join(rest.trim_start_matches(['\\', '/']))
+                })
+            } else {
+                Some(base.join(&cleaned))
+            };
+            let Some(path) = path else {
+                index = end;
+                continue;
+            };
+            let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if !path.is_file() || seen.contains(&key) {
+                index = end;
+                continue;
+            }
+            let Ok(imported) = fs::read_to_string(&path) else {
+                index = end;
+                continue;
+            };
+            seen.insert(key);
+            rendered.push_str(&line[last..index]);
+            let expanded = expand_imports(
+                imported.trim_start_matches('\u{feff}'),
+                path.parent().unwrap_or(base),
+                depth + 1,
+                seen,
+            );
+            rendered.push_str(&head(&expanded, MAX_IMPORT_BYTES));
+            if !rendered.ends_with('\n') {
+                rendered.push('\n');
+            }
+            last = end;
+            index = end;
+        }
+        rendered.push_str(&line[last..]);
+        out.push_str(&rendered);
+        out.push('\n');
+    }
+    out
+}
+
+fn load_claude_md(root: &Path) -> String {
+    let mut out = String::new();
+    let mut seen = HashSet::new();
+    let push = |path: &Path, out: &mut String, seen: &mut HashSet<PathBuf>| {
+        let Ok(text) = fs::read_to_string(path) else {
+            return;
+        };
+        let expanded = expand_imports(
+            text.trim_start_matches('\u{feff}'),
+            path.parent().unwrap_or(root),
+            0,
+            seen,
+        );
+        if expanded.trim().is_empty() {
+            return;
+        }
+        out.push_str(&format!("From {}:\n", path.display()));
+        out.push_str(expanded.trim());
+        out.push_str("\n\n");
+    };
+
+    if let Some(home) = user_home() {
+        let global = home.join(".claude").join("CLAUDE.md");
+        if global.is_file() {
+            push(&global, &mut out, &mut seen);
+        }
+    }
+
+    let mut dirs: Vec<PathBuf> = root.ancestors().take(6).map(Path::to_path_buf).collect();
+    dirs.reverse();
+    for dir in dirs {
+        for rel in ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"] {
+            let path = dir.join(rel);
+            if path.is_file() {
+                push(&path, &mut out, &mut seen);
+            }
+        }
+    }
+    head(&out, MAX_CLAUDE_MD)
+}
+
 fn load_rules(root: &Path) -> String {
     let dir = root.join(".portside").join("rules");
     let Ok(entries) = fs::read_dir(&dir) else {
@@ -183,10 +319,22 @@ fn load_rules(root: &Path) -> String {
 }
 
 pub fn load(root: &Path) -> ProjectContext {
+    let agents = fs::read_to_string(root.join("AGENTS.md"))
+        .map(|text| text.trim().to_string())
+        .unwrap_or_default();
+    let claude = load_claude_md(root);
+    let mut instructions = String::new();
+    if !agents.is_empty() {
+        instructions.push_str("From AGENTS.md:\n");
+        instructions.push_str(&agents);
+        instructions.push_str("\n\n");
+    }
+    if !claude.trim().is_empty() {
+        instructions.push_str("From CLAUDE.md files:\n");
+        instructions.push_str(claude.trim());
+    }
     ProjectContext {
-        instructions: fs::read_to_string(root.join("AGENTS.md"))
-            .map(|text| text.trim().to_string())
-            .unwrap_or_default(),
+        instructions,
         rules: load_rules(root),
         skills: load_skills(root),
     }
@@ -218,7 +366,18 @@ mod tests {
         fs::create_dir_all(dir.join(".portside/rules")).unwrap();
         fs::create_dir_all(dir.join(".portside/skills/deploy")).unwrap();
         fs::create_dir_all(dir.join(".claude/skills/review")).unwrap();
+        fs::create_dir_all(dir.join("docs")).unwrap();
         fs::write(dir.join("AGENTS.md"), "Use tabs, not spaces.\n").unwrap();
+        fs::write(
+            dir.join("CLAUDE.md"),
+            "Prefer small diffs.\nSee @docs/testing.md for tests.\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("docs/testing.md"),
+            "Run cargo test before declaring done.\n",
+        )
+        .unwrap();
         fs::write(dir.join(".portside/rules/testing.md"), "Run cargo test before done.\n").unwrap();
         fs::write(
             dir.join(".portside/skills/deploy/SKILL.md"),
@@ -232,6 +391,8 @@ mod tests {
         .unwrap();
         let ctx = load(&dir);
         assert!(ctx.instructions.contains("Use tabs"));
+        assert!(ctx.instructions.contains("Prefer small diffs"));
+        assert!(ctx.instructions.contains("Run cargo test before declaring done"));
         assert!(ctx.rules.contains("cargo test"));
         assert_eq!(ctx.skills.len(), 2);
         let block = ctx.prompt_block();

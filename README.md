@@ -34,7 +34,7 @@ Full details, silent-install switches and troubleshooting: `docs/INSTALL.md`.
 
 More screenshots: [browser, tools/MCP and projects](docs/SCREENSHOTS.md).
 
-Status: active. CLI, supervisor, WebView2 shell, projects, the coding console, embedded browser/split panel, subagent panel, custom commands/agents, Android device loop, LSP tools, managed background processes and harness evals work. Current state and roadmap: `docs/ROADMAP.md`. OpenCode V2 parity plan: `docs/OPENCODE-PARITY.md`. Commands/agents: `docs/COMMANDS-AGENTS.md`.
+Status: active. CLI, supervisor, WebView2 shell, projects, the coding console, embedded browser/split panel, subagent panel, custom commands/agents, Android device loop, LSP tools, managed background processes and harness evals work. Current state and roadmap: `docs/ROADMAP.md`. OpenCode V2 parity plan: `docs/OPENCODE-PARITY.md`. Claude Code parity: hierarchical `CLAUDE.md` memory with `@imports`, plus `.claude/commands` and `.claude/agents`; plan: `docs/CLAUDE-CODE-PARITY.md`. Commands/agents: `docs/COMMANDS-AGENTS.md`.
 
 Repositories:
 

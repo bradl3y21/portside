@@ -1,9 +1,10 @@
 //! User-defined agents.
 //!
-//! Agents are Markdown files under `.opencode/agents` or `.portside/agents`.
-//! The frontmatter carries the display and selection fields; the body is the
-//! agent's system prompt. Only subagent-capable agents are offered through the
-//! `task` tool, and only their name and description are advertised.
+//! Agents are Markdown files under `.claude/agents`, `.opencode/agents` or
+//! `.portside/agents`. The frontmatter carries the display and selection
+//! fields; the body is the agent's system prompt. Only subagent-capable agents
+//! are offered through the `task` tool, and only their name and description are
+//! advertised.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -27,6 +28,9 @@ pub struct Agent {
     pub model: String,
     pub steps: Option<u32>,
     pub hidden: bool,
+    pub tools: Vec<String>,
+    pub permission_mode: String,
+    pub memory: String,
     #[serde(skip)]
     pub permissions: Vec<Rule>,
 }
@@ -148,7 +152,25 @@ fn global_agents_dir() -> Option<PathBuf> {
     dir.is_dir().then_some(dir)
 }
 
-fn load_file(path: &Path, id: &str) -> Option<Agent> {
+fn global_claude_agents_dir() -> Option<PathBuf> {
+    let home = std::env::var("USERPROFILE")
+        .ok()
+        .or_else(|| std::env::var("HOME").ok())?;
+    let dir = PathBuf::from(home).join(".claude").join("agents");
+    dir.is_dir().then_some(dir)
+}
+
+fn split_tools(value: &str) -> Vec<String> {
+    value
+        .split([',', ' '])
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .take(32)
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn load_file(path: &Path, id: &str, default_mode: &str) -> Option<Agent> {
     let text = fs::read_to_string(path).ok()?;
     let (fields, permissions, body) = frontmatter(&text);
     if id.trim().is_empty() {
@@ -168,7 +190,7 @@ fn load_file(path: &Path, id: &str) -> Option<Agent> {
         .get("mode")
         .map(|value| value.to_ascii_lowercase())
         .filter(|value| matches!(value.as_str(), "primary" | "subagent" | "all"))
-        .unwrap_or_else(|| "primary".into());
+        .unwrap_or_else(|| default_mode.into());
     let steps = fields
         .get("steps")
         .and_then(|value| value.trim().parse::<u32>().ok())
@@ -177,6 +199,16 @@ fn load_file(path: &Path, id: &str) -> Option<Agent> {
         .get("hidden")
         .map(|value| matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "1"))
         .unwrap_or(false);
+    let tools = fields
+        .get("tools")
+        .map(|value| split_tools(value))
+        .unwrap_or_default();
+    let permission_mode = fields
+        .get("permissionMode")
+        .or_else(|| fields.get("permission_mode"))
+        .cloned()
+        .unwrap_or_default();
+    let memory = fields.get("memory").cloned().unwrap_or_default();
     Some(Agent {
         id: id.to_string(),
         description,
@@ -185,11 +217,14 @@ fn load_file(path: &Path, id: &str) -> Option<Agent> {
         model: fields.get("model").cloned().unwrap_or_default(),
         steps,
         hidden,
+        tools,
+        permission_mode,
+        memory,
         permissions,
     })
 }
 
-fn walk_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Agent>) {
+fn walk_dir(root: &Path, dir: &Path, depth: usize, default_mode: &str, out: &mut Vec<Agent>) {
     if depth > 6 || out.len() >= MAX_AGENTS {
         return;
     }
@@ -203,7 +238,7 @@ fn walk_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Agent>) {
             return;
         }
         if path.is_dir() {
-            walk_dir(root, &path, depth + 1, out);
+            walk_dir(root, &path, depth + 1, default_mode, out);
             continue;
         }
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
@@ -218,7 +253,7 @@ fn walk_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Agent>) {
             .map(|part| part.as_os_str().to_string_lossy().to_string())
             .collect::<Vec<_>>()
             .join("/");
-        if let Some(agent) = load_file(&path, &id) {
+        if let Some(agent) = load_file(&path, &id, default_mode) {
             out.push(agent);
         }
     }
@@ -227,17 +262,21 @@ fn walk_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Agent>) {
 /// Load global then project agents. Later sources override earlier ones, and
 /// project `.portside/agents` wins over `.opencode/agents`.
 pub fn load(workspace: &Path) -> Vec<Agent> {
-    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut roots: Vec<(PathBuf, &'static str)> = Vec::new();
     if let Some(dir) = global_agents_dir() {
-        roots.push(dir);
+        roots.push((dir, "primary"));
     }
-    roots.push(workspace.join(".opencode").join("agents"));
-    roots.push(workspace.join(".portside").join("agents"));
+    if let Some(dir) = global_claude_agents_dir() {
+        roots.push((dir, "subagent"));
+    }
+    roots.push((workspace.join(".opencode").join("agents"), "primary"));
+    roots.push((workspace.join(".claude").join("agents"), "subagent"));
+    roots.push((workspace.join(".portside").join("agents"), "primary"));
 
     let mut by_id: BTreeMap<String, Agent> = BTreeMap::new();
-    for root in roots {
+    for (root, default_mode) in roots {
         let mut found = Vec::new();
-        walk_dir(&root, &root, 0, &mut found);
+        walk_dir(&root, &root, 0, default_mode, &mut found);
         for agent in found {
             by_id.insert(agent.id.clone(), agent);
         }
@@ -300,6 +339,25 @@ mod tests {
         assert!(planner.hidden);
         assert_eq!(planner.mode, "primary");
         assert_eq!(subagent_ids(&agents), vec!["team/reviewer"]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn loads_claude_agents_as_subagents() {
+        let dir = temp("claude");
+        fs::create_dir_all(dir.join(".claude/agents")).unwrap();
+        fs::write(
+            dir.join(".claude/agents/reviewer.md"),
+            "---\ndescription: Reviews changes\ntools: Read, Grep, Bash\npermissionMode: plan\nmemory: project\n---\nReview only.\n",
+        )
+        .unwrap();
+        let agents = load(&dir);
+        let reviewer = find(&agents, "reviewer").unwrap();
+        assert_eq!(reviewer.mode, "subagent");
+        assert_eq!(reviewer.tools.join(","), "Read,Grep,Bash");
+        assert_eq!(reviewer.permission_mode, "plan");
+        assert_eq!(reviewer.memory, "project");
+        assert!(subagent_ids(&agents).contains(&"reviewer".into()));
         let _ = fs::remove_dir_all(dir);
     }
 
