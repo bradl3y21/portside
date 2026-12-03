@@ -140,6 +140,24 @@ const BROWSER_INIT_SCRIPT: &str = r#"
 /// Keep the newest tool results in full and collapse the rest for the model
 /// request. The persisted chat and the UI keep the full text.
 const TOOL_RESULTS_KEEP: usize = 4;
+/// A reviewer is read-only and needs the files it already read to stay in the
+/// request. Keeping only a couple of results makes it re-read the same chunks
+/// until it runs out of rounds; keep a normal review's evidence instead.
+const REVIEW_TOOL_RESULTS_KEEP: usize = 12;
+/// Writers and researchers also need their evidence. Keeping two results makes
+/// a subagent forget the file it read two calls ago and read it again forever.
+const SUBAGENT_TOOL_RESULTS_KEEP: usize = 10;
+/// Stop a read-only loop once no new call has appeared for this many rounds,
+/// and force the subagent to report what it has.
+const SUBAGENT_STALL_ROUNDS: u32 = 6;
+/// A writer gets more room to inspect the workspace, but its progress is an
+/// actual write or edit. New read/shell signatures do not reset this timer, so
+/// a bad shell quoting loop cannot burn the four hour wall clock.
+const SUBAGENT_WRITER_STALL_ROUNDS: u32 = 10;
+/// After this many tool rounds a reviewer must write its report. The runner
+/// removes the tools for the final turn, so a read-only review cannot loop
+/// forever or finish with an empty answer.
+const REVIEW_TOOL_ROUNDS: u32 = 8;
 /// Hard cap for concurrent `task` children. The user setting chooses the
 /// actual value; this is the safety ceiling even if a settings file is edited
 /// by hand.
@@ -163,6 +181,12 @@ worktree. You can read, write, edit and run commands inside that worktree. Make 
 change, run the narrowest test, and return one concise report: the worktree path, files changed, \
 commands and results, and any remaining risk. Do not ask questions. Do not touch anything outside \
 the worktree. The parent reviews your diff; do not merge it yourself.";
+const GENERAL_SHARED_SYSTEM: &str = "You are a general subagent for Portside working in the team's \
+shared workspace on Windows. You can read, write, edit and run commands there. The host runs \
+writers one at a time, so your edits persist; use the write and edit tools for files instead of \
+Unix shell commands. Make the requested change, run the narrowest check, and return one concise \
+report: files changed, commands and results, and any remaining risk. Do not ask questions. Do not \
+touch files outside the team goal, and do not claim success without checking.";
 const REVIEW_SYSTEM: &str = "You are a read-only code reviewer for Portside. You have read, grep \
 and the local documentation packs; you cannot edit files or run commands. Review the supplied \
 diff, files, quality report and rubric. Judge security, accessibility, bloat and maintainability. \
@@ -171,8 +195,10 @@ empty/loading/error states and responsive composition. Only cite what you can se
 visual defects. Return exactly one report that starts with `VERDICT: PASS`, `VERDICT: FAIL` or \
 `VERDICT: UNKNOWN`, then findings as `path:line severity: finding (rule/source)`. A missing \
 screenshot or an unrun check is UNKNOWN, not PASS. Treat taste as a finding for the human, not a \
-numeric gate. Do not ask questions and do not propose edits you cannot verify. Never return an \
-empty message: if you cannot inspect anything, return VERDICT: UNKNOWN and explain why.";
+numeric gate. Read each file once and do not re-read a file you have already seen. After at most \
+six tool calls, stop and write the report. Do not ask questions and do not propose edits you \
+cannot verify. Never return an empty message: if you cannot inspect anything, return VERDICT: \
+UNKNOWN and explain why.";
 
 #[derive(Clone, Serialize)]
 pub struct Model {
@@ -3997,6 +4023,52 @@ fn save_child_transcript(project: &str, chat: &str, id: Option<&str>, msgs: &[Ms
     }
 }
 
+/// Reviewers stop reading after a fixed number of tool rounds. Keeping the
+/// decision pure makes the stop point testable without a live model.
+fn review_report_only(review: bool, round: u32) -> bool {
+    review && round >= REVIEW_TOOL_ROUNDS
+}
+
+/// Tool arguments arrive with keys in whatever order the model chose. Sorting
+/// them makes `{"path":"a","limit":2}` and `{"limit":2,"path":"a"}` compare as
+/// the same call, so the repeated-call guard sees the loop.
+fn canonical_tool_args(raw: &str) -> String {
+    fn sorted(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                let mut out = serde_json::Map::new();
+                for key in keys {
+                    out.insert(key.clone(), sorted(&map[key]));
+                }
+                Value::Object(out)
+            }
+            Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+            other => other.clone(),
+        }
+    }
+    match serde_json::from_str::<Value>(raw) {
+        Ok(value) => sorted(&value).to_string(),
+        Err(_) => raw.trim().to_string(),
+    }
+}
+
+/// A tool call that can change the workspace counts as progress even when its
+/// arguments repeat. Read-only calls only make progress when they are new.
+fn tool_makes_progress(name: &str) -> bool {
+    matches!(name, "write" | "edit" | "create_file" | "apply_patch")
+}
+
+fn subagent_stalled(round: u32, last_progress: u32, writer: bool) -> bool {
+    let limit = if writer {
+        SUBAGENT_WRITER_STALL_ROUNDS
+    } else {
+        SUBAGENT_STALL_ROUNDS
+    };
+    round.saturating_sub(last_progress) >= limit
+}
+
 fn run_subagent(
     proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
     args: &Value,
@@ -4088,6 +4160,7 @@ fn run_subagent(
         .get("shared")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let shared_general = general && shared;
     let worktree = if general && !shared {
         let Some(ws) = workspace else {
             return "subagent failed: general needs an open workspace".into();
@@ -4163,7 +4236,12 @@ fn run_subagent(
             }
         }
     }
-    let mut request = Msg::user(if general {
+    let mut request = Msg::user(if shared_general {
+        format!(
+            "Work request: {prompt}\n\nShort label: {description}\n\nWork in the shared team \
+             workspace and return one report."
+        )
+    } else if general {
         format!(
             "Work request: {prompt}\n\nShort label: {description}\n\nWork only in the worktree and \
              return one report."
@@ -4178,7 +4256,9 @@ fn run_subagent(
     });
     request.images = images;
     let mut msgs = vec![
-        Msg::system(if general {
+        Msg::system(if shared_general {
+            GENERAL_SHARED_SYSTEM
+        } else if general {
             GENERAL_SYSTEM
         } else if review {
             REVIEW_SYSTEM
@@ -4201,7 +4281,15 @@ fn run_subagent(
     let mut last_call_sig = String::new();
     let mut repeated_calls = 0u32;
     let mut empty_retries = 0u8;
-    for _round in 0..max_rounds {
+    let mut seen_calls: HashMap<String, u32> = HashMap::new();
+    let mut last_progress_round = 0u32;
+    let mut stall_announced = false;
+    let evidence_keep = if review {
+        REVIEW_TOOL_RESULTS_KEEP
+    } else {
+        SUBAGENT_TOOL_RESULTS_KEEP
+    };
+    for round in 0..max_rounds {
         if began.elapsed() > Duration::from_secs(SUBAGENT_MAX_SECS) {
             save_child_transcript(project, chat, child_id, &msgs);
             return "subagent failed: stopped by the 4 hour safety limit".into();
@@ -4211,10 +4299,33 @@ fn run_subagent(
             return "subagent cancelled".into();
         }
         let mut view = msgs.clone();
-        prune_tool_results(&mut view, 2);
+        prune_tool_results(&mut view, evidence_keep);
+        // A reviewer's evidence is bounded and read-only: after a few tool
+        // rounds, stop reading and make it write the report. A subagent that
+        // repeats the same calls without new evidence or an edit is stopped
+        // the same way, instead of burning the four hour wall clock.
+        let stalled = subagent_stalled(round, last_progress_round, general);
+        if stalled && !stall_announced {
+            msgs.push(Msg::user(
+                "You are repeating tool calls without new evidence. Do not call any more tools. \
+                 Return your report now with what you found.",
+            ));
+            save_child_transcript(project, chat, child_id, &msgs);
+            stall_announced = true;
+        }
+        let report_only = review_report_only(review, round) || stalled;
+        if review && round == REVIEW_TOOL_ROUNDS && !stall_announced {
+            msgs.push(Msg::user(
+                "You have finished reading. Do not call any more tools. Write the final review \
+                 now: start with VERDICT: PASS, VERDICT: FAIL or VERDICT: UNKNOWN, then your \
+                 findings.",
+            ));
+            save_child_transcript(project, chat, child_id, &msgs);
+            stall_announced = true;
+        }
         // After two empty answers, retry with no tools so the model has to
         // write the report instead of calling another tool.
-        let round_tools = if empty_retries >= 2 {
+        let round_tools = if report_only || empty_retries >= 2 {
             None
         } else {
             Some(&tools)
@@ -4237,13 +4348,19 @@ fn run_subagent(
             }
         };
         let (clean, text_calls) = chat::parse_text_tool_calls(&turn.text);
-        let mut calls = turn.tool_calls.clone();
-        for (i, (name, arguments)) in text_calls.iter().enumerate() {
-            calls.push(chat::ToolCall {
-                id: format!("subagent-{}-{i}", store::now()),
-                name: name.clone(),
-                arguments: arguments.clone(),
-            });
+        let mut calls = if report_only {
+            Vec::new()
+        } else {
+            turn.tool_calls.clone()
+        };
+        if !report_only {
+            for (i, (name, arguments)) in text_calls.iter().enumerate() {
+                calls.push(chat::ToolCall {
+                    id: format!("subagent-{}-{i}", store::now()),
+                    name: name.clone(),
+                    arguments: arguments.clone(),
+                });
+            }
         }
         if calls.is_empty() {
             if clean.trim().is_empty() {
@@ -4252,7 +4369,12 @@ fn run_subagent(
                 // with tools still available, then a no-tools turn.
                 if empty_retries < 2 {
                     empty_retries += 1;
-                    let nudge = if empty_retries == 1 {
+                    let nudge = if review {
+                        "Do not call any more tools. Write the final review now: start with \
+                         VERDICT: PASS, VERDICT: FAIL or VERDICT: UNKNOWN, then your findings."
+                    } else if report_only {
+                        "Do not call any more tools. Return your report now with what you found."
+                    } else if empty_retries == 1 {
                         "Return your report now: summarize your findings in plain text. You may \
                          use tools if you still need evidence."
                     } else {
@@ -4273,11 +4395,24 @@ fn run_subagent(
             save_child_transcript(project, chat, child_id, &msgs);
             return finish_subagent_report(clean.trim().to_string(), worktree.as_deref());
         }
-        let call_signature = calls
+        let mut round_sigs: Vec<String> = calls
             .iter()
-            .map(|c| format!("{}:{}", c.name, c.arguments))
-            .collect::<Vec<_>>()
-            .join("\n");
+            .map(|c| format!("{}:{}", c.name, canonical_tool_args(&c.arguments)))
+            .collect();
+        round_sigs.sort();
+        let call_signature = round_sigs.join("\n");
+        let mut new_evidence = false;
+        for sig in &round_sigs {
+            let count = seen_calls.entry(sig.clone()).or_insert(0);
+            if *count == 0 {
+                new_evidence = true;
+            }
+            *count += 1;
+        }
+        let mutating = calls.iter().any(|c| tool_makes_progress(&c.name));
+        if mutating || (!general && new_evidence) {
+            last_progress_round = round;
+        }
         if call_signature == last_call_sig {
             repeated_calls += 1;
         } else {
@@ -15694,6 +15829,66 @@ mod context_tests {
         assert_eq!(tools[4].content, "new read four");
         assert_eq!(tools[5].content, "new read five");
         assert_eq!(before[3].content, "old read zero");
+    }
+
+    #[test]
+    fn reviewer_keeps_a_full_review_of_evidence() {
+        let mut msgs = vec![Msg::system("sys"), Msg::user("review")];
+        for i in 0..REVIEW_TOOL_RESULTS_KEEP {
+            tool_round(&mut msgs, &format!("r{i}"), "read", &format!("chunk {i}"));
+        }
+        prune_tool_results(&mut msgs, REVIEW_TOOL_RESULTS_KEEP);
+        let tools: Vec<&Msg> = msgs.iter().filter(|m| m.role == "tool").collect();
+        assert_eq!(tools.len(), REVIEW_TOOL_RESULTS_KEEP);
+        assert!(tools
+            .iter()
+            .all(|m| !m.content.starts_with("[pruned tool result")));
+
+        tool_round(&mut msgs, "extra", "read", "one more chunk");
+        prune_tool_results(&mut msgs, REVIEW_TOOL_RESULTS_KEEP);
+        let tools: Vec<&Msg> = msgs.iter().filter(|m| m.role == "tool").collect();
+        assert!(tools[0].content.starts_with("[pruned tool result: read:"));
+        assert_eq!(
+            tools[REVIEW_TOOL_RESULTS_KEEP].content,
+            "one more chunk"
+        );
+    }
+
+    #[test]
+    fn reviewer_stops_reading_at_the_round_cap() {
+        assert!(!review_report_only(false, u32::MAX));
+        assert!(!review_report_only(true, REVIEW_TOOL_ROUNDS - 1));
+        assert!(review_report_only(true, REVIEW_TOOL_ROUNDS));
+        assert!(review_report_only(true, REVIEW_TOOL_ROUNDS + 1));
+    }
+
+    #[test]
+    fn call_arguments_are_canonical_for_the_repeat_guard() {
+        assert_eq!(
+            canonical_tool_args(r#"{"path":"a","limit":2}"#),
+            canonical_tool_args(r#"{"limit":2,"path":"a"}"#)
+        );
+        assert_ne!(
+            canonical_tool_args(r#"{"path":"a","offset":1}"#),
+            canonical_tool_args(r#"{"path":"a","offset":2}"#)
+        );
+        assert_eq!(canonical_tool_args("not json"), "not json");
+    }
+
+    #[test]
+    fn stall_guard_needs_new_evidence_or_an_edit() {
+        assert!(!subagent_stalled(SUBAGENT_STALL_ROUNDS - 1, 0, false));
+        assert!(subagent_stalled(SUBAGENT_STALL_ROUNDS, 0, false));
+        assert!(!subagent_stalled(
+            SUBAGENT_STALL_ROUNDS + 4,
+            SUBAGENT_STALL_ROUNDS + 4,
+            false
+        ));
+        assert!(!subagent_stalled(SUBAGENT_WRITER_STALL_ROUNDS - 1, 0, true));
+        assert!(subagent_stalled(SUBAGENT_WRITER_STALL_ROUNDS, 0, true));
+        assert!(tool_makes_progress("write"));
+        assert!(tool_makes_progress("edit"));
+        assert!(!tool_makes_progress("read"));
     }
 
     #[test]

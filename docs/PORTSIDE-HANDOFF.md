@@ -5,7 +5,7 @@
 snapshot is `C:\Users\magnu\Documents\Default Project\portside-public`. It does
 not cover The Quiet Reach, Blender, or any game asset work.
 
-Updated 2026-12-03 after the phase-based team release.
+Updated 2026-12-03 after the subagent evidence and team-reviewer repair.
 
 Portside is a local Windows client for local models: one small Rust binary and
 the WebView2 runtime Windows already has. It is a coding console with reviewable
@@ -14,12 +14,12 @@ tools, not an IDE.
 ## Current release
 
 - Public repo: `https://github.com/bradl3y21/portside`
-- Latest release: **v0.1.19** —
-  `https://github.com/bradl3y21/portside/releases/tag/v0.1.19`
+- Latest release: **v0.1.20** —
+  `https://github.com/bradl3y21/portside/releases/tag/v0.1.20`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `2690e4f`; public commit: `ca8106d`.
-- `cargo test`: **217 passed, 5 ignored, 0 failed**.
-- Binary: **13,812,224 bytes (13.17 MiB)** of a **30 MB** budget.
+- Source commit: `a549ee7`; public commit: TBD.
+- `cargo test`: **230 passed, 5 ignored, 0 failed**.
+- Binary: **13,817,344 bytes (13.18 MiB)** of a **30 MB** budget.
 
 ## Run
 
@@ -54,32 +54,31 @@ opens the Browser / Files / Network split pane.
 | App log | `%LOCALAPPDATA%\llm-client\logs\app.log` |
 | Crash log | `%LOCALAPPDATA%\llm-client\crash.log` |
 
-## Latest session: phase-based teams
+## Latest session: reviewer and subagent loop repair
 
-- `team` now runs **research → implement → review**. Read-only research runs in
-  parallel; general writers run one at a time in preset order; reviewers run in
-  parallel after the writers. Every phase sees the shared board of earlier
-  reports.
-- `web` and `app` presets include a reviewer. `review` remains research then
-  review. Empty subagent reports get two retries, the second with tools disabled.
-- The Team tab keeps the exact `hello.txt` emblem, start form, transcript,
-  steering composer, Stop, live board and member report/diff/apply view.
-- Browser tools no longer switch away from Team. The native browser is hidden
-  when Chat is not active, and screenshots are captured from an offscreen
-  webview so they work in the background.
-- Verified in live Tiel runs: phase order and board handoff, steering reached
-  writers and added `steering-ok`, review ran with `Screenshots attached: 0`
-  without image-input errors, and a background browser screenshot saved while
-  Team stayed active.
-- Caveat: the web-preset reviewer returned empty reports in some earlier runs.
-  The retry logic was added for that; the final web run was interrupted when the
-  client was closed, so that exact path still needs a clean end-to-end pass.
+- The web-preset reviewer completed on Tiel with `VERDICT: PASS` in a clean
+  four-phase run: architect 8s, implementer 29s, frontend 15s, reviewer 57s.
+- Root cause of the empty reviewer reports: a subagent request kept only its two
+  newest tool results. A reviewer that read six file chunks forgot the first
+  chunks and re-read them forever; Tiel then returned an empty message.
+- Fix: subagents keep their newest ten tool results (twelve for a reviewer),
+  reviewers get a final no-tools report round after eight tool rounds, and a
+  no-progress stall guard stops six read-only rounds with no new evidence or ten
+  writer rounds with no edit. Tool arguments are canonicalized before the
+  repeated-call comparison.
+- Shared team writers now get an accurate Windows/shared-workspace system prompt
+  instead of the isolated-worktree prompt; the earlier run had burned rounds on
+  `ls`/`head` and created a stray file with bad shell quoting.
+- Empty reports still get two retries, the second with tools disabled. A failed
+  member is reported as `failed`, never as an empty success.
+- The Team tab emblem, phase board, steering, browser-offscreen behavior and the
+  rest of the phase-based team release are unchanged.
 - The old crash report was not reproduced and no new dump was found.
 
 ## Size and tests
 
-- Binary: **13,812,224 bytes (13.17 MiB)** of a **30 MB** budget.
-- `cargo test`: **217 passed, 5 ignored, 0 failed** (2026-12-03).
+- Binary: **13,817,344 bytes (13.18 MiB)** of a **30 MB** budget.
+- `cargo test`: **230 passed, 5 ignored, 0 failed** (2026-12-03).
 
 ## Private publishing
 
@@ -294,30 +293,33 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
 3. **Edge0 runs long.** The 1024-round absolute ceiling plus a 32-round
    no-progress checkpoint keep a long turn bounded; auto-continue can run up to
    32 mission turns. Compaction is still a single blocking call.
-4. **The web-preset reviewer can return an empty report.** The team runner now
-   retries empty reports twice, the second time with tools disabled, but the
-   final web run was interrupted before that path was re-verified end to end.
-   The `review` preset passed with `Screenshots attached: 0` on Tiel.
+4. **Reviewer evidence is bounded on purpose.** A reviewer keeps its twelve
+   newest tool results and must report after eight tool rounds. A workspace that
+   needs more evidence gets `UNKNOWN`, not an endless re-read loop.
 5. **The old client crash is unreproduced.** No dump was found. If it recurs,
    inspect `%LOCALAPPDATA%\llm-client\logs\app.log`,
    `%LOCALAPPDATA%\llm-client\logs\server-8081.log` and Windows Event Viewer.
 
 ## Next, in order
 
-1. **Physical Android device pass**; the fake-adb loop passes, but real
+1. **Long-horizon team orchestrator**: a durable task graph, background runner,
+   resume after app restart and a supervisor loop that turns failed reviews into
+   new bounded tasks. Design: `docs/TEAM-ORCHESTRATOR.md`. The current team is
+   still one synchronous tool call that returns one report.
+2. **Physical Android device pass**; the fake-adb loop passes, but real
    rendering, logcat and performance still need hardware.
-2. **LSP rename/code actions/formatters**; diagnostics and navigation exist.
-3. **Grow the eval matrix** to 20–50 tasks and record real-model baselines.
-4. **Deeper semantic map**: LSP symbol ranking is in; tree-sitter/PageRank and
+3. **LSP rename/code actions/formatters**; diagnostics and navigation exist.
+4. **Grow the eval matrix** to 20–50 tasks and record real-model baselines.
+5. **Deeper semantic map**: LSP symbol ranking is in; tree-sitter/PageRank and
    symbol-aware search across files are next.
-5. **Worktree merge conflict handling**; Diff/Apply/Remove exists, but Apply
+6. **Worktree merge conflict handling**; Diff/Apply/Remove exists, but Apply
    refuses a dirty main tree and has no three-way UI.
-6. **Per-child model/profile and live token counts** in the Agents panel.
-7. **Mission queue**: unfinished missions resume on boot/chat open; a queue
+7. **Per-child model/profile and live token counts** in the Agents panel.
+8. **Mission queue**: unfinished missions resume on boot/chat open; a queue
    that runs multiple missions while the parent chat stays idle is next.
-8. **iOS via remote Mac/CI**; local iOS on Windows is not possible.
-9. **REA provider setup and evidence UI**; the preset exposes 14 core tools and
-   a target path, but deep native analysis still needs Hopper/Ghidra/IDA.
+9. **iOS via remote Mac/CI**; local iOS on Windows is not possible.
+10. **REA provider setup and evidence UI**; the preset exposes 14 core tools and
+    a target path, but deep native analysis still needs Hopper/Ghidra/IDA.
 
 ## Rules
 

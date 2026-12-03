@@ -74,9 +74,10 @@ The child gets:
 - `web_search`, `web_fetch` and `research` when web tools are on;
 - no `write`, `edit`, `shell`, `run_gate`, `todo` or nested `task`;
 - no practical round cap for default subagents; custom agents may still set
-  `steps`. Runaway work is stopped by a 4 hour wall-clock safety limit and a
-  repeated-tool-call guard, plus Stop. The answer cap is 4k (a 4k thinking
-  budget when the parent profile supports thinking).
+  `steps`. Runaway work is stopped by a 4 hour wall-clock safety limit, a
+  repeated-tool-call guard, a no-progress stall guard (six read-only rounds
+  with no new evidence; ten writer rounds with no edit) and Stop. The answer
+  cap is 4k (a 4k thinking budget when the parent profile supports thinking).
 
 Only the child's final text is inserted as the `task` tool result. The child's
 reads and tool outputs never enter the parent transcript.
@@ -223,15 +224,17 @@ background review that is still running is not a pass.
 
 ## Tool-result pruning
 
-The persisted history is untouched. The request view keeps:
-
-- the newest four tool results in full;
-- every gate result in full;
-- everything else as a one-line stub such as
+The persisted history is untouched. The main chat request keeps the newest
+four tool results in full; every gate result stays in full. A subagent keeps
+its newest ten results (twelve for a reviewer), because a child's whole job is
+to inspect a file set and a two-result window made it re-read the same files
+forever. Reviewers get a final no-tools round after eight tool rounds; a
+read-only child with no new evidence for six rounds, or a writer with no edit
+for ten, is nudged to report instead of burning the four hour wall clock.
+Everything else is a one-line stub such as
   `[pruned tool result: read: old file header â€” 1200 chars]`.
 
-This is what keeps a 40-probe research spiral from burying the failing gate
-result. The UI and checkpoints still contain the complete results.
+The UI and checkpoints still contain the complete results.
 
 ## Security
 

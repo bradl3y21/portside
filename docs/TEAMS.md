@@ -94,7 +94,14 @@ the board and steering stay together.
   reached the writers and added `steering-ok` to the generated footer.
 - The review preset's reviewer returned a report with `Screenshots attached: 0`
   on Tiel, which does not report image support; no image-input error occurred.
+- A clean web team on Tiel completed all four phases: architect (research,
+  8s), implementer (29s), frontend (15s), reviewer (57s, `VERDICT: PASS`).
+  The reviewer had previously looped on re-reading files because only its two
+  newest tool results stayed in the request.
+- Reviewers now keep twelve tool results and get a final no-tools report round
+  after eight tool rounds. Read-only children stop after six rounds without new
+  evidence; writers stop after ten rounds without an edit.
 - Browser tool activity and a background `browser_screenshot` ran while the
   Team tab stayed active. The native browser was hidden offscreen for capture
   and the screenshot file was written.
-- `cargo test`: **217 passed, 5 ignored, 0 failed** (2026-12-03).
+- `cargo test`: **230 passed, 5 ignored, 0 failed** (2026-12-03).
