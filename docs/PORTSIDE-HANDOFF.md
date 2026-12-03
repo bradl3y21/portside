@@ -18,7 +18,7 @@ tools, not an IDE.
 - Latest release: **v0.5.0** —
   `https://github.com/bradl3y21/portside/releases/tag/v0.5.0`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `bc3d7b4`; public commit: TBD.
+- Source commit: `bc3d7b4`; public commit: `96886c9`.
 - `cargo test`: **248 passed, 5 ignored, 0 failed**.
 - Context engine: **12 Python tests passed**.
 - Binary: **14,200,320 bytes (13.54 MiB)** of a **30 MB** budget.
@@ -204,7 +204,7 @@ bundle a model. Setup and troubleshooting: `docs/INSTALL.md`.
 
 The engine release is `engine-v0.1.0` in `llama-moe-tier`: the CUDA asset
 bundles the CUDA 13.5 runtime and was verified on an RTX 5080; the CPU asset is
-the fallback. The client installer release is `v0.4.0`. The public snapshot was
+the fallback. The client installer release is `v0.5.0`. The public snapshot was
 verified with a fresh clone plus `cargo check`, and the no-gh/no-git install
 path was verified with HTTP zip downloads.
 
@@ -212,6 +212,8 @@ path was verified with HTTP zip downloads.
 
 Public commits (clean snapshot):
 
+- `96886c9` task budgets, owned-file writer guard, Edge0 planning handoff and
+  the team-built context engine;
 - `b5d06c7` parallel readers, Edge0 planner/reviewer routing, milestone
   replanning and opt-in writer worktrees;
 - `fb7bd13` project planner: compact JSON graph, host validation and fallback;
