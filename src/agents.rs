@@ -29,8 +29,10 @@ pub struct Agent {
     pub steps: Option<u32>,
     pub hidden: bool,
     pub tools: Vec<String>,
+    pub disallowed_tools: Vec<String>,
     pub permission_mode: String,
     pub memory: String,
+    pub skills: Vec<String>,
     #[serde(skip)]
     pub permissions: Vec<Rule>,
 }
@@ -203,6 +205,15 @@ fn load_file(path: &Path, id: &str, default_mode: &str) -> Option<Agent> {
         .get("tools")
         .map(|value| split_tools(value))
         .unwrap_or_default();
+    let disallowed_tools = fields
+        .get("disallowedTools")
+        .or_else(|| fields.get("disallowed_tools"))
+        .map(|value| split_tools(value))
+        .unwrap_or_default();
+    let skills = fields
+        .get("skills")
+        .map(|value| split_tools(value))
+        .unwrap_or_default();
     let permission_mode = fields
         .get("permissionMode")
         .or_else(|| fields.get("permission_mode"))
@@ -218,13 +229,22 @@ fn load_file(path: &Path, id: &str, default_mode: &str) -> Option<Agent> {
         steps,
         hidden,
         tools,
+        disallowed_tools,
         permission_mode,
         memory,
+        skills,
         permissions,
     })
 }
 
-fn walk_dir(root: &Path, dir: &Path, depth: usize, default_mode: &str, out: &mut Vec<Agent>) {
+fn walk_dir(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    prefix: &str,
+    default_mode: &str,
+    out: &mut Vec<Agent>,
+) {
     if depth > 6 || out.len() >= MAX_AGENTS {
         return;
     }
@@ -238,7 +258,7 @@ fn walk_dir(root: &Path, dir: &Path, depth: usize, default_mode: &str, out: &mut
             return;
         }
         if path.is_dir() {
-            walk_dir(root, &path, depth + 1, default_mode, out);
+            walk_dir(root, &path, depth + 1, prefix, default_mode, out);
             continue;
         }
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
@@ -247,12 +267,18 @@ fn walk_dir(root: &Path, dir: &Path, depth: usize, default_mode: &str, out: &mut
         let Some(rel) = path.strip_prefix(root).ok() else {
             continue;
         };
-        let id = rel
+        let mut id = rel
             .with_extension("")
             .components()
             .map(|part| part.as_os_str().to_string_lossy().to_string())
             .collect::<Vec<_>>()
             .join("/");
+        if id.is_empty() {
+            continue;
+        }
+        if !prefix.is_empty() {
+            id = format!("{prefix}/{id}");
+        }
         if let Some(agent) = load_file(&path, &id, default_mode) {
             out.push(agent);
         }
@@ -276,7 +302,14 @@ pub fn load(workspace: &Path) -> Vec<Agent> {
     let mut by_id: BTreeMap<String, Agent> = BTreeMap::new();
     for (root, default_mode) in roots {
         let mut found = Vec::new();
-        walk_dir(&root, &root, 0, default_mode, &mut found);
+        walk_dir(&root, &root, 0, "", default_mode, &mut found);
+        for agent in found {
+            by_id.insert(agent.id.clone(), agent);
+        }
+    }
+    for (root, prefix) in crate::plugins::agent_roots(workspace) {
+        let mut found = Vec::new();
+        walk_dir(&root, &root, 0, &prefix, "subagent", &mut found);
         for agent in found {
             by_id.insert(agent.id.clone(), agent);
         }

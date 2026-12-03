@@ -2,8 +2,9 @@
 
 Status: **Phase 2 implemented**, 2026-12-03. Portside runs
 `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`,
-`UserPromptSubmit`, `Stop`, `PreCompact`, `SessionStart`, `SessionEnd`,
-`PermissionRequest`, `SubagentStart` and `SubagentStop` command hooks.
+`UserPromptSubmit`, `UserPromptExpansion`, `Stop`, `StopFailure`, `PreCompact`,
+`PostCompact`, `SessionStart`, `SessionEnd`, `Setup`, `PermissionRequest`,
+`Notification`, `SubagentStart` and `SubagentStop` command and HTTP hooks.
 
 Hooks are deterministic gates. Unlike `CLAUDE.md`, which is guidance, a hook
 that exits with code 2 stops the tool call. Hooks are off unless a settings file
@@ -67,7 +68,11 @@ Supported fields:
 | Field | Behavior |
 | --- | --- |
 | `matcher` | `*` or empty matches every tool. `Bash`, `Edit|Write` and `A,B` match exact names. `prefix.*` matches a prefix, so `mcp__.*` matches all MCP tools. |
-| `hooks[].type` | Only `command` runs today. Other types are skipped. |
+| `hooks[].type` | `command` and `http` run. Other types are skipped. |
+| `hooks[].url` | HTTP hooks: absolute URL. `${CLAUDE_PROJECT_DIR}` expands. |
+| `hooks[].method` | HTTP hooks: `GET`, `POST` (default), `PUT`, `PATCH` or `DELETE`. |
+| `hooks[].headers` | HTTP hooks: optional string map. |
+| `hooks[].body` | HTTP hooks: optional body template; defaults to the event JSON. |
 | `hooks[].command` | A shell command, or an executable when `args` is set. |
 | `hooks[].args` | Optional argument vector. When present, the command is spawned directly with no shell. |
 | `hooks[].shell` | `powershell` runs the command through PowerShell. The default is `cmd /C` on Windows. |
@@ -76,6 +81,21 @@ Supported fields:
 `${CLAUDE_PROJECT_DIR}` and `$CLAUDE_PROJECT_DIR` are expanded in the command
 and in each argument, so a hook can refer to its project without hardcoding a
 path.
+
+### HTTP hooks
+
+```json
+{
+  "type": "http",
+  "url": "http://127.0.0.1:8787/hook",
+  "method": "POST",
+  "headers": { "Authorization": "Bearer local-token" },
+  "timeout": 10
+}
+```
+
+The event JSON is sent as the body. A 2xx response is parsed like command
+stdout for `permissionDecision`, `decision`, `reason` and `additionalContext`.
 
 ## Event input
 
@@ -209,6 +229,32 @@ cancels compaction. `additionalContext` is included in the summary prompt as a
 to the system prompt. In headless mode this is the `-p` session. `SessionEnd`
 runs when it stops, with `session_id` and `reason` (`success` or `error`).
 
+### `Setup`
+
+Runs once when a headless session starts, before `SessionStart`, with
+`session_id`. Exit code 2 aborts the run. This is the place for one-time
+environment checks.
+
+### `UserPromptExpansion`
+
+Runs after a `.claude/commands` template is expanded and before the model
+request, with `original_prompt` and `prompt`. It can block or append context.
+
+### `StopFailure`
+
+Runs after a failed turn with `error` and `last_assistant_message`.
+`additionalContext` is appended to the error shown to the user.
+
+### `PostCompact`
+
+Runs after automatic or manual compaction with `trigger`, `before` and `after`.
+Its context is appended to the stored compaction summary.
+
+### `Notification`
+
+Runs when the desktop app finishes or fails a turn, with `message` and
+`notification_type`. It is observational; a block reason is ignored.
+
 ### `PostToolUseFailure`
 
 Runs after a tool result that looks like a failure. It receives `error` as well
@@ -237,18 +283,22 @@ the report.
 
 ## Limits
 
-- Only `command` hooks run. HTTP, MCP tool, prompt and agent hook types are
+- `command` and `http` hooks run. MCP tool, prompt and agent hook types are
   skipped.
-- The lifecycle events above run. `Notification`, `Subagent*` in the GUI and
-  the remaining Claude lifecycle events are not implemented yet.
+- `SessionStart`, `SessionEnd`, `Setup`, `UserPromptSubmit`,
+  `UserPromptExpansion`, `PreToolUse`, `PermissionRequest`, `PostToolUse`,
+  `PostToolUseFailure`, `PostToolBatch`, `Stop`, `StopFailure`, `PreCompact`,
+  `PostCompact`, `Notification`, `SubagentStart` and `SubagentStop` are wired.
+  Rare Claude lifecycle events not listed above are ignored.
 - Stop hooks are observational: they append feedback but cannot force another
   round.
 - Timeouts are enforced per hook (default 60s); a timeout blocks the tool or
   turn. There is still no streaming output while a hook runs, so a slow hook
   slows the turn.
 - No workspace-trust dialog. Committed project hooks need
-  `.portside/trust-hooks`; a personal `settings.local.json` and global settings
-  are trusted. Hooks still run with your user permissions.
+  `.portside/trust-hooks`; use `/trust` or `/untrust` in the composer. A
+  personal `settings.local.json` and global settings are trusted. Hooks still
+  run with your user permissions.
 - Matchers are exact names, `*`, `A|B`, `A,B` and `prefix.*`; there is no regex
   matcher and no exact `if`-condition field yet.
 
@@ -265,9 +315,15 @@ the report.
 - `Stop` appends `additionalContext`.
 - `PreCompact` blocks compaction by exit code 2.
 - `SessionStart` and `SessionEnd` add context in headless mode.
+- `Setup` runs once before a headless session.
+- `UserPromptExpansion`, `StopFailure`, `PostCompact` and `Notification` are
+  wired to their real call sites.
+- An HTTP hook parses a JSON deny decision.
 - A hook that runs past its timeout is killed and blocks.
 - `${CLAUDE_PROJECT_DIR}` expands in commands and arguments.
-- Committed project hooks stay inert until `.portside/trust-hooks` exists.
+- Committed project hooks stay inert until `.portside/trust-hooks` exists;
+  `/trust` and `/untrust` manage the marker.
 - A wrapper around the real `run_tool` runs the tool events for every call.
-- Claude `permissions.allow/ask/deny` merge into the Portside permission model.
-- `cargo test`: **204 passed, 5 ignored, 0 failed** (2026-12-03).
+- Claude `permissions.allow/ask/deny` merge into the Portside permission model,
+  and deny prefixes win over allow rules.
+- `cargo test`: **212 passed, 5 ignored, 0 failed** (2026-12-03).

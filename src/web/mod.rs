@@ -634,6 +634,12 @@ pub fn run(
             Event::UserEvent(UserEvent::AgentDone { idx, outcome }) => {
                 let events = app.agent_done(idx, outcome);
                 send_events(&webview, &events);
+                let root = if app.settings.workspace.trim().is_empty() {
+                    std::path::PathBuf::from(".")
+                } else {
+                    std::path::PathBuf::from(&app.settings.workspace)
+                };
+                let _ = crate::hooks::notification(&root, "turn finished", "turn_done");
                 if app.settings.notify_done {
                     notify_window(&window);
                 }
@@ -643,6 +649,12 @@ pub fn run(
             Event::UserEvent(UserEvent::Failed { idx, error }) => {
                 let events = app.failed(idx, error);
                 send_events(&webview, &events);
+                let root = if app.settings.workspace.trim().is_empty() {
+                    std::path::PathBuf::from(".")
+                } else {
+                    std::path::PathBuf::from(&app.settings.workspace)
+                };
+                let _ = crate::hooks::notification(&root, "turn failed", "turn_failed");
                 if app.settings.notify_done {
                     notify_window(&window);
                 }

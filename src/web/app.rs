@@ -1810,21 +1810,136 @@ fn mentioned_paths(text: &str) -> Vec<String> {
     out
 }
 
+fn reference_path(ws: &Workspace, value: &str) -> PathBuf {
+    let value = value.trim();
+    if let Some(rest) = value.strip_prefix('~') {
+        let home = std::env::var("USERPROFILE")
+            .ok()
+            .or_else(|| std::env::var("HOME").ok())
+            .unwrap_or_default();
+        return Path::new(&home).join(rest.trim_start_matches(['\\', '/']));
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        ws.root().join(path)
+    }
+}
+
+fn reference_tree(root: &Path, depth: usize, budget: &mut usize) -> Vec<String> {
+    if depth > 5 || *budget == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(root) else {
+        return out;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    for path in paths {
+        if *budget == 0 {
+            break;
+        }
+        if path
+            .file_name()
+            .and_then(|x| x.to_str())
+            .is_some_and(|name| name.starts_with('.'))
+        {
+            continue;
+        }
+        if path.is_dir() {
+            out.push(format!("{}/", path.display()));
+            *budget = budget.saturating_sub(1);
+            out.extend(reference_tree(&path, depth + 1, budget));
+        } else {
+            out.push(path.display().to_string());
+            *budget = budget.saturating_sub(1);
+        }
+    }
+    out
+}
+
+fn reference_block(ws: &Workspace, name: &str, value: &str) -> String {
+    let path = reference_path(ws, value);
+    let mut out = format!("### @{name} -> {}\n", path.display());
+    if path.is_file() {
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                out.push_str(&head_chars(text.trim_start_matches('\u{feff}'), 12_000));
+                out.push('\n');
+            }
+            Err(e) => out.push_str(&format!("(not readable: {e})\n")),
+        }
+        return out;
+    }
+    if !path.is_dir() {
+        out.push_str("(not available: path does not exist)\n");
+        return out;
+    }
+    let mut budget = 240usize;
+    let files = reference_tree(&path, 0, &mut budget);
+    out.push_str("files:\n");
+    for file in files.iter().take(240) {
+        out.push_str("- ");
+        out.push_str(file);
+        out.push('\n');
+    }
+    for readme in ["README.md", "readme.md", "README.txt"] {
+        let candidate = path.join(readme);
+        if candidate.is_file() {
+            if let Ok(text) = fs::read_to_string(&candidate) {
+                out.push_str(&format!("\n### {}\n", candidate.display()));
+                out.push_str(&head_chars(text.trim_start_matches('\u{feff}'), 6000));
+                out.push('\n');
+            }
+            break;
+        }
+    }
+    out
+}
+
 /// Read the user's `@file` mentions into one hidden context block. This is the
 /// only automatic file injection; everything else goes through the tools.
-fn context_for(
+pub(crate) fn context_for(
     ws: &Workspace,
     text: &str,
     explicit: &[String],
 ) -> (Option<Msg>, Vec<ContextFile>) {
+    let references = project_config::load(&ws.root_display())
+        .map(|cfg| cfg.references)
+        .unwrap_or_default();
+    let mut reference_names: Vec<(String, String)> = Vec::new();
+    for word in text.split_whitespace() {
+        let Some(rest) = word.strip_prefix('@') else {
+            continue;
+        };
+        let name = rest.trim_matches(|c: char| ",.;:)]}\\\"'".contains(c));
+        if name.is_empty() {
+            continue;
+        }
+        if let Some((key, value)) = references
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        {
+            if !reference_names.iter().any(|(have, _)| have == key) {
+                reference_names.push((key.clone(), value.clone()));
+            }
+        }
+    }
+    reference_names.truncate(5);
+
     let mut paths: Vec<String> = explicit.to_vec();
     for path in mentioned_paths(text) {
+        if references.keys().any(|key| key.eq_ignore_ascii_case(&path)) {
+            continue;
+        }
         if !paths.iter().any(|p| p == &path) {
             paths.push(path);
         }
     }
     paths.truncate(5);
-    if paths.is_empty() {
+    if paths.is_empty() && reference_names.is_empty() {
         return (None, Vec::new());
     }
     let mut block = String::from(
@@ -1832,6 +1947,17 @@ fn context_for(
          version):\n",
     );
     let mut files = Vec::new();
+    for (name, value) in reference_names {
+        let reference = reference_block(ws, &name, &value);
+        if block.len() + reference.len() > 48_000 {
+            block.push_str(&format!(
+                "\n### @{name}\n(skipped: context block would exceed 48 KB)\n"
+            ));
+            continue;
+        }
+        block.push_str("\n");
+        block.push_str(&reference);
+    }
     for path in paths {
         match ws.read(&path, None, None) {
             Ok(file) => {
@@ -2099,6 +2225,17 @@ pub(crate) fn compact_history(
     let out = compacted_history(history, split, keep_user, &summary, dropped);
     let after = out.len();
     *history = out;
+    let summary = if let Some(context) =
+        crate::hooks::post_compact(hook_root, trigger, before, after).context
+    {
+        if context.trim().is_empty() {
+            summary
+        } else {
+            format!("{summary}\n\n[PostCompact hook] {}", context.trim())
+        }
+    } else {
+        summary
+    };
     Ok(CompactReport {
         before,
         after,
@@ -3489,6 +3626,68 @@ fn review_tools(docs_available: bool) -> Value {
     Value::Array(list)
 }
 
+fn claude_tool_name(name: &str) -> String {
+    let name = name.trim();
+    if name.starts_with("Bash(") {
+        return "shell".into();
+    }
+    if name.starts_with("Edit(") {
+        return "edit".into();
+    }
+    if name.starts_with("Write(") {
+        return "write".into();
+    }
+    match name.to_ascii_lowercase().as_str() {
+        "bash" | "shell" | "run_command" => "shell".into(),
+        "read" => "read".into(),
+        "write" | "create_file" => "write".into(),
+        "edit" | "apply_patch" | "apply_patches" => "edit".into(),
+        "glob" => "glob".into(),
+        "grep" => "grep".into(),
+        "websearch" | "web_search" | "search" => "web_search".into(),
+        "webfetch" | "web_fetch" => "web_fetch".into(),
+        "task" => "task".into(),
+        other => other.to_string(),
+    }
+}
+
+fn tool_spec_matches(spec: &str, name: &str) -> bool {
+    let spec = claude_tool_name(spec);
+    let name = claude_tool_name(name);
+    spec == name
+        || spec == "*"
+        || spec
+            .strip_suffix(".*")
+            .is_some_and(|prefix| name.starts_with(prefix))
+}
+
+fn filter_tool_defs(tools: Value, allowed: &[String], disallowed: &[String]) -> Value {
+    let Some(items) = tools.as_array() else {
+        return tools;
+    };
+    let kept: Vec<Value> = items
+        .iter()
+        .filter(|item| {
+            let name = item
+                .pointer("/function/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if name.is_empty() {
+                return false;
+            }
+            if disallowed
+                .iter()
+                .any(|spec| tool_spec_matches(spec, name))
+            {
+                return false;
+            }
+            allowed.is_empty() || allowed.iter().any(|spec| tool_spec_matches(spec, name))
+        })
+        .cloned()
+        .collect();
+    Value::Array(kept)
+}
+
 fn git_output(root: &Path, args: &[&str]) -> Result<std::process::Output, String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(root).args(args);
@@ -3753,10 +3952,34 @@ fn run_subagent(
     }
     let review = agent == "review";
     let general = agent == "general";
-    let custom_system = custom
+    let mut custom_system = custom
         .as_ref()
-        .map(|agent| agent.system.trim())
+        .map(|agent| agent.system.trim().to_string())
         .filter(|system| !system.is_empty());
+    if let Some(agent) = &custom {
+        if !agent.skills.is_empty() {
+            let root = workspace
+                .map(|ws| ws.root().to_path_buf())
+                .unwrap_or_else(|| PathBuf::from(project));
+            let mut block = custom_system.take().unwrap_or_default();
+            for name in &agent.skills {
+                if let Ok(body) = crate::instructions::read_skill(&root, name) {
+                    if !body.trim().is_empty() {
+                        if !block.is_empty() {
+                            block.push_str("\n\n");
+                        }
+                        block.push_str(&format!(
+                            "[skill {name}]\n{}",
+                            head_chars(body.trim(), 6000)
+                        ));
+                    }
+                }
+            }
+            if !block.trim().is_empty() {
+                custom_system = Some(block);
+            }
+        }
+    }
     let profile = custom
         .as_ref()
         .map(|agent| agent.model.trim())
@@ -3806,6 +4029,9 @@ fn run_subagent(
         child_permissions
             .rules
             .extend(agent.permissions.iter().cloned());
+        if !agent.permission_mode.trim().is_empty() {
+            project_config::apply_mode(&mut child_permissions, &agent.permission_mode);
+        }
     }
     if general {
         // The worktree is the isolation boundary; a general child must not
@@ -3819,6 +4045,11 @@ fn run_subagent(
         review_tools(docs_available)
     } else {
         explore_tools(web_on, docs_available)
+    };
+    let tools = if let Some(agent) = &custom {
+        filter_tool_defs(tools, &agent.tools, &agent.disallowed_tools)
+    } else {
+        tools
     };
     let mut images = Vec::new();
     if review {
@@ -3864,7 +4095,7 @@ fn run_subagent(
         } else if review {
             REVIEW_SYSTEM
         } else {
-            custom_system.unwrap_or(SUBAGENT_SYSTEM)
+            custom_system.as_deref().unwrap_or(SUBAGENT_SYSTEM)
         }),
         request,
     ];
@@ -9791,6 +10022,16 @@ fn spawn_agent(
                 });
             }
             Err(e) => {
+                let stop = crate::hooks::stop_failure(&hook_root, &e, &final_text);
+                let error = if let Some(context) = stop.context {
+                    if context.trim().is_empty() {
+                        e
+                    } else {
+                        format!("{e}\n\n[hook] {}", context.trim())
+                    }
+                } else {
+                    e
+                };
                 let _ = write_checkpoint(
                     &project,
                     &chat_id,
@@ -9799,7 +10040,7 @@ fn spawn_agent(
                     &msgs,
                 );
                 store_snapshot(&project, &chat_id, &msgs);
-                let _ = proxy.send_event(UserEvent::Failed { idx, error: e });
+                let _ = proxy.send_event(UserEvent::Failed { idx, error });
             }
         }
     });
@@ -11716,6 +11957,7 @@ impl App {
                     .to_string();
                 let mut turn_profile: Option<ModelProfile> = None;
                 let mut turn_agent: Option<crate::agents::Agent> = None;
+                let mut turn_permissions = self.permissions.clone();
                 let mut image = self.pending.take();
                 if image.is_some() && !self.vision {
                     self.status = "image dropped: server has no vision".into();
@@ -11858,6 +12100,112 @@ impl App {
                     ));
                 }
 
+                if text == "/trust" || text == "/untrust" {
+                    let ws = self.workspace()?;
+                    let dir = ws.root().join(".portside");
+                    let marker = dir.join("trust-hooks");
+                    if text == "/trust" {
+                        fs::create_dir_all(&dir)
+                            .map_err(|e| format!("{}: {e}", dir.display()))?;
+                        fs::write(&marker, b"trusted\n")
+                            .map_err(|e| format!("{}: {e}", marker.display()))?;
+                        return Ok(self.note_reply(
+                            "trusted committed project hooks and permissions".into(),
+                            "trusted",
+                            marker.display().to_string(),
+                        ));
+                    }
+                    match fs::remove_file(&marker) {
+                        Ok(()) => {
+                            return Ok(self.note_reply(
+                                "revoked committed project hook trust".into(),
+                                "untrusted",
+                                marker.display().to_string(),
+                            ))
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            return Ok(self.note_reply(
+                                "this project was not trusted".into(),
+                                "untrusted",
+                                marker.display().to_string(),
+                            ))
+                        }
+                        Err(e) => return Err(format!("{}: {e}", marker.display())),
+                    }
+                }
+                if text == "/plugins" {
+                    let ws = self.workspace()?;
+                    let list = crate::plugins::load(ws.root());
+                    if list.is_empty() {
+                        return Ok(self.note_reply(
+                            "Plugins\n\n(no local plugins; add .portside/plugins/<id>/.claude-plugin/plugin.json)\n"
+                                .to_string(),
+                            "plugins",
+                            String::new(),
+                        ));
+                    }
+                    let mut out = String::from("Plugins\n");
+                    for plugin in &list {
+                        let marker = if plugin.enabled { " *" } else { "" };
+                        out.push_str(&format!(
+                            "- {}{}: {}{}\n  {} command(s), {} agent(s), {} skill(s), {} hook file(s)\n",
+                            plugin.id,
+                            marker,
+                            plugin.description,
+                            if plugin.version.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" v{}", plugin.version)
+                            },
+                            plugin.commands,
+                            plugin.agents,
+                            plugin.skills,
+                            plugin.hooks
+                        ));
+                    }
+                    out.push_str(
+                        "\n/plugin enable <id> and /plugin disable <id>. Plugins are off until enabled.\n",
+                    );
+                    return Ok(self.note_reply(out, "plugins", String::new()));
+                }
+                if let Some(rest) = text.strip_prefix("/plugin enable ") {
+                    let id = rest.trim();
+                    if id.is_empty() {
+                        return Err("usage: /plugin enable <id>".into());
+                    }
+                    let ws = self.workspace()?;
+                    let list = crate::plugins::load(ws.root());
+                    let Some(plugin) = crate::plugins::find(&list, id) else {
+                        return Err(format!("unknown plugin {id}"));
+                    };
+                    crate::plugins::set_enabled(ws.root(), &plugin.id, true)?;
+                    return Ok(self.note_reply(
+                        format!("enabled plugin {}", plugin.id),
+                        "plugin enabled",
+                        plugin.path.clone(),
+                    ));
+                }
+                if let Some(rest) = text.strip_prefix("/plugin disable ") {
+                    let id = rest.trim();
+                    if id.is_empty() {
+                        return Err("usage: /plugin disable <id>".into());
+                    }
+                    let ws = self.workspace()?;
+                    let list = crate::plugins::load(ws.root());
+                    let Some(plugin) = crate::plugins::find(&list, id) else {
+                        return Err(format!("unknown plugin {id}"));
+                    };
+                    crate::plugins::set_enabled(ws.root(), &plugin.id, false)?;
+                    return Ok(self.note_reply(
+                        format!("disabled plugin {}", plugin.id),
+                        "plugin disabled",
+                        plugin.path.clone(),
+                    ));
+                }
+                if text == "/plugin" {
+                    return Err("usage: /plugin enable|disable <id> or /plugins".into());
+                }
+
                 if text == "/brief" || text.starts_with("/brief set ") {
                     if let Some(body) = text.strip_prefix("/brief set ") {
                         let body = body.trim();
@@ -11897,6 +12245,29 @@ impl App {
                     ));
                 }
 
+                let mut rewind_mode = "both";
+                if text == "/rewind" || text.starts_with("/rewind ") {
+                    let rest = text.strip_prefix("/rewind").unwrap_or("").trim();
+                    let mut parts = rest.split_whitespace();
+                    let mode = parts.next().unwrap_or("").trim();
+                    let count = parts.next().unwrap_or("").trim();
+                    match mode {
+                        "" | "both" => rewind_mode = "both",
+                        "code" => rewind_mode = "code",
+                        "chat" => rewind_mode = "chat",
+                        other => {
+                            return Err(format!(
+                                "unknown rewind target {other}; use /rewind [both|code|chat] [turns]"
+                            ))
+                        }
+                    }
+                    text = if count.is_empty() {
+                        "/revert".to_string()
+                    } else {
+                        format!("/revert {count}")
+                    };
+                }
+
                 if text == "/revert" || text.starts_with("/revert ") {
                     let arg = text.strip_prefix("/revert").unwrap_or("").trim();
                     let count = if arg.is_empty() {
@@ -11914,43 +12285,47 @@ impl App {
                     let redo_history: Vec<Msg> =
                         self.history[plan.history_before..].to_vec();
                     let mut redo_memories: Vec<Value> = Vec::new();
-                    for turn in &redo_turns {
-                        let id = format!("turn-{}-{}", self.chat_id, turn.turn);
-                        if let Some(item) = self.memory.items.iter().find(|item| item.id == id) {
-                            if let Ok(value) = serde_json::to_value(item) {
-                                redo_memories.push(value);
+                    if rewind_mode != "code" {
+                        for turn in &redo_turns {
+                            let id = format!("turn-{}-{}", self.chat_id, turn.turn);
+                            if let Some(item) = self.memory.items.iter().find(|item| item.id == id) {
+                                if let Ok(value) = serde_json::to_value(item) {
+                                    redo_memories.push(value);
+                                }
                             }
                         }
+                        for turn in &redo_turns {
+                            memory::remove_turn_memory(&mut self.memory, &self.chat_id, turn.turn);
+                        }
+                        let _ = memory::save(&self.project, &self.memory);
                     }
-                    for turn in &redo_turns {
-                        memory::remove_turn_memory(&mut self.memory, &self.chat_id, turn.turn);
-                    }
-                    let _ = memory::save(&self.project, &self.memory);
 
                     let mut redo_files: Vec<store::RedoFile> = Vec::new();
-                    for turn in &redo_turns {
-                        for edit in &turn.edits {
-                            if redo_files.iter().any(|file| file.path == edit.path) {
-                                continue;
-                            }
-                            let full = if edit.created {
-                                ws.dir("")?.join(&edit.path)
-                            } else {
-                                ws.file(&edit.path)?
-                            };
-                            if !full.exists() {
-                                continue;
-                            }
-                            if let Ok(content) = fs::read_to_string(&full) {
-                                let created = redo_turns.iter().flat_map(|t| t.edits.iter()).any(
-                                    |candidate| candidate.path == edit.path && candidate.created,
-                                );
-                                redo_files.push(store::RedoFile {
-                                    path: edit.path.clone(),
-                                    content,
-                                    created,
-                                    post_hash: String::new(),
-                                });
+                    if rewind_mode != "chat" {
+                        for turn in &redo_turns {
+                            for edit in &turn.edits {
+                                if redo_files.iter().any(|file| file.path == edit.path) {
+                                    continue;
+                                }
+                                let full = if edit.created {
+                                    ws.dir("")?.join(&edit.path)
+                                } else {
+                                    ws.file(&edit.path)?
+                                };
+                                if !full.exists() {
+                                    continue;
+                                }
+                                if let Ok(content) = fs::read_to_string(&full) {
+                                    let created = redo_turns.iter().flat_map(|t| t.edits.iter()).any(
+                                        |candidate| candidate.path == edit.path && candidate.created,
+                                    );
+                                    redo_files.push(store::RedoFile {
+                                        path: edit.path.clone(),
+                                        content,
+                                        created,
+                                        post_hash: String::new(),
+                                    });
+                                }
                             }
                         }
                     }
@@ -11965,12 +12340,14 @@ impl App {
                         .filter(|id| !id.is_empty())
                         .collect();
                     let mut files = 0usize;
-                    for edit in edits.iter().rev() {
-                        if let Err(e) = restore_edit(&ws, edit) {
-                            self.status = format!("revert stopped: {e}");
-                            return Err(format!("revert stopped after {files} file(s): {e}"));
+                    if rewind_mode != "chat" {
+                        for edit in edits.iter().rev() {
+                            if let Err(e) = restore_edit(&ws, edit) {
+                                self.status = format!("revert stopped: {e}");
+                                return Err(format!("revert stopped after {files} file(s): {e}"));
+                            }
+                            files += 1;
                         }
-                        files += 1;
                     }
                     self.undo.retain(|edit| !ids.contains(&edit.id));
                     for file in &mut redo_files {
@@ -11989,20 +12366,34 @@ impl App {
                         &self.project,
                         &store::RedoRecord {
                             chat_id: self.chat_id.clone(),
-                            history_before: plan.history_before,
-                            history: redo_history,
-                            turns: redo_turns,
+                            history_before: if rewind_mode == "code" {
+                                self.history.len()
+                            } else {
+                                plan.history_before
+                            },
+                            history: if rewind_mode == "code" {
+                                Vec::new()
+                            } else {
+                                redo_history
+                            },
+                            turns: if rewind_mode == "code" {
+                                Vec::new()
+                            } else {
+                                redo_turns
+                            },
                             files: redo_files,
                             memories: redo_memories,
                             created: store::now(),
                         },
                     );
-                    self.history.truncate(plan.history_before);
-                    self.entries = entries_from(&self.history);
-                    self.recount();
-                    self.last_prompt_tokens = self.ctx;
-                    self.turns.truncate(plan.target_index);
-                    let _ = store::save_turns(&self.project, &self.chat_id, &self.turns);
+                    if rewind_mode != "code" {
+                        self.history.truncate(plan.history_before);
+                        self.entries = entries_from(&self.history);
+                        self.recount();
+                        self.last_prompt_tokens = self.ctx;
+                        self.turns.truncate(plan.target_index);
+                        let _ = store::save_turns(&self.project, &self.chat_id, &self.turns);
+                    }
                     store_snapshot(&self.project, &self.chat_id, &self.history);
                     self.refresh_chats();
                     let _ = fs::remove_file(store::checkpoint_path(&self.project, &self.chat_id));
@@ -12018,8 +12409,16 @@ impl App {
                         self.gate.as_ref(),
                         &self.history,
                     );
-                    self.status = format!("reverted {count} turn(s)");
-                    self.detail = format!("{files} file edit(s) restored");
+                    self.status = match rewind_mode {
+                        "code" => format!("rewound code for {count} turn(s)"),
+                        "chat" => format!("rewound chat over {count} turn(s)"),
+                        _ => format!("reverted {count} turn(s)"),
+                    };
+                    self.detail = if rewind_mode == "chat" {
+                        format!("{count} turn(s) removed from history")
+                    } else {
+                        format!("{files} file edit(s) restored")
+                    };
                     return Ok(Reply {
                         data: json!({
                             "entries": self.transcript(),
@@ -12224,7 +12623,41 @@ impl App {
                                     .into(),
                             );
                         }
+                        let command_text = text.clone();
                         text = expand_command_shell(&ws, &expanded.prompt, &self.permissions)?;
+                        if !expanded.allowed_tools.is_empty() {
+                            project_config::grant_tools(
+                                &mut turn_permissions,
+                                &expanded.allowed_tools,
+                            );
+                        }
+                        if !expanded.skills.is_empty() {
+                            let mut block = String::new();
+                            for name in &expanded.skills {
+                                if let Ok(body) = instructions::read_skill(ws.root(), name) {
+                                    if !body.trim().is_empty() {
+                                        block.push_str(&format!(
+                                            "\n\n[skill {name}]\n{}",
+                                            head_chars(body.trim(), 6000)
+                                        ));
+                                    }
+                                }
+                            }
+                            if !block.is_empty() {
+                                text.push_str(&block);
+                            }
+                        }
+                        let expansion =
+                            crate::hooks::user_prompt_expansion(ws.root(), &command_text, &text);
+                        if let Some(reason) = expansion.block {
+                            return Err(reason);
+                        }
+                        if let Some(context) = expansion.context {
+                            if !context.trim().is_empty() {
+                                text.push_str("\n\n[hook] ");
+                                text.push_str(context.trim());
+                            }
+                        }
                         if !expanded.model.trim().is_empty() {
                             turn_profile = Some(profiles::select_with_override(
                                 &self.model_name,
@@ -12464,7 +12897,7 @@ impl App {
                     self.plan,
                     workspace,
                     self.gate.clone(),
-                    self.permissions.clone(),
+                    turn_permissions,
                     self.session_approvals.clone(),
                     self.settings.mission_auto_continue,
                     self.settings

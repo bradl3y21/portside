@@ -78,6 +78,9 @@ pub struct ProjectConfig {
     pub permissions: Permissions,
     #[serde(default)]
     pub quality: QualityConfig,
+    /// Named local folders or files for `@name` prompt mentions.
+    #[serde(default)]
+    pub references: BTreeMap<String, String>,
     /// Optional language servers keyed by language id (rust, python, …).
     #[serde(default)]
     pub lsp: BTreeMap<String, LspServerConfig>,
@@ -156,6 +159,58 @@ pub fn normalize_policy(value: &str) -> String {
 pub fn apply_client_defaults(permissions: &mut Permissions, writes: &str, shell: &str) {
     permissions.writes = normalize_policy(writes);
     permissions.shell = normalize_policy(shell);
+}
+
+/// Apply one of Claude's permission modes to the defaults. Rules are left
+/// alone, so an explicit allow can still cut through an `ask` default.
+pub fn apply_mode(permissions: &mut Permissions, mode: &str) {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "plan" => {
+            permissions.shell = "deny".into();
+            permissions.writes = "deny".into();
+            permissions.mcp = "deny".into();
+        }
+        "acceptedits" => {
+            permissions.shell = "ask".into();
+            permissions.writes = "allow".into();
+            permissions.mcp = "deny".into();
+        }
+        "bypasspermissions" => {
+            permissions.shell = "allow".into();
+            permissions.writes = "allow".into();
+            permissions.mcp = "allow".into();
+        }
+        _ => {}
+    }
+}
+
+/// Translate Claude `allowed-tools` specs into one-turn permissions. A bare
+/// `Bash` or `Write` grants the whole tool; a pattern such as
+/// `Bash(git status)` adds only that rule.
+pub fn grant_tools(permissions: &mut Permissions, specs: &[String]) {
+    for spec in specs {
+        let Some(rule) = claude_rule(spec, "allow") else {
+            continue;
+        };
+        if spec.contains('(') || spec.starts_with("mcp__") {
+            if spec.starts_with("mcp__") {
+                permissions.mcp = "allow".into();
+                permissions.rules.push(Rule {
+                    action: "mcp".into(),
+                    resource: "*".into(),
+                    effect: "deny".into(),
+                });
+            }
+            permissions.rules.push(rule);
+            continue;
+        }
+        match rule.action.as_str() {
+            "shell" => permissions.shell = "allow".into(),
+            "write" | "edit" => permissions.writes = "allow".into(),
+            "mcp" => permissions.mcp = "allow".into(),
+            _ => permissions.rules.push(rule),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,14 +297,14 @@ pub fn mcp_policy_for(permissions: &Permissions, tool: &str) -> Policy {
         .unwrap_or_else(|| mcp_policy(permissions))
 }
 
-/// Deny prefixes win, then allow prefixes, then the default shell mode. This
-/// ordering is deliberate: a project cannot accidentally allow a destructive
-/// command it also listed in `deny`. Agent rules run before the prefixes and
-/// follow the last-match-wins rule.
+/// Deny wins in every layer, then rules follow last-match-wins, then allow
+/// prefixes, then the default shell mode. A project cannot accidentally allow
+/// a destructive command it also listed in `deny`, and a Claude allow rule
+/// cannot cut through that deny prefix.
 pub fn shell_policy(permissions: &Permissions, command: &str) -> Policy {
     let command = command.trim().to_lowercase();
-    if let Some(policy) = rule_policy(&permissions.rules, "shell", &command) {
-        return policy;
+    if rule_policy(&permissions.rules, "shell", &command) == Some(Policy::Deny) {
+        return Policy::Deny;
     }
     if permissions
         .deny
@@ -257,6 +312,9 @@ pub fn shell_policy(permissions: &Permissions, command: &str) -> Policy {
         .any(|prefix| !prefix.trim().is_empty() && command.starts_with(&prefix.trim().to_lowercase()))
     {
         return Policy::Deny;
+    }
+    if let Some(policy) = rule_policy(&permissions.rules, "shell", &command) {
+        return policy;
     }
     if permissions
         .allow
@@ -784,5 +842,38 @@ mod tests {
         merge_claude_permissions(&mut permissions, &dir);
         assert_eq!(shell_policy(&permissions, "git push"), Policy::Deny);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deny_prefix_wins_over_claude_allow_rule() {
+        let mut permissions = Permissions::default();
+        permissions.deny.push("rm -rf".into());
+        grant_tools(&mut permissions, &["Bash(rm -rf:*)".into()]);
+        assert_eq!(shell_policy(&permissions, "rm -rf target"), Policy::Deny);
+    }
+
+    #[test]
+    fn grant_tools_adds_pattern_rules_without_opening_the_mode() {
+        let mut permissions = Permissions::default();
+        permissions.shell = "ask".into();
+        permissions.writes = "ask".into();
+        grant_tools(
+            &mut permissions,
+            &["Bash(git status)".into(), "Edit(src/**)".into()],
+        );
+        assert_eq!(shell_policy(&permissions, "git status"), Policy::Allow);
+        assert_eq!(shell_policy(&permissions, "cargo publish"), Policy::Ask);
+        assert_eq!(writes_policy_for(&permissions, "src/main.rs"), Policy::Allow);
+        assert_eq!(writes_policy_for(&permissions, "README.md"), Policy::Ask);
+    }
+
+    #[test]
+    fn parses_named_references() {
+        let cfg: ProjectConfig = serde_json::from_str(
+            r#"{"references":{"docs":"C:/docs","api":"api"}}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.references.get("docs").map(String::as_str), Some("C:/docs"));
+        assert_eq!(cfg.references.get("api").map(String::as_str), Some("api"));
     }
 }

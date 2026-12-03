@@ -26,6 +26,9 @@ pub struct Command {
     /// Claude Code's `allowed-tools` frontmatter, parsed for the composer and
     /// permission layer. The command body still never enters the system prompt.
     pub allowed_tools: Vec<String>,
+    /// Skill IDs to preload into the expanded prompt.
+    #[serde(default)]
+    pub skills: Vec<String>,
     pub subagent: bool,
     #[serde(skip)]
     pub template: String,
@@ -37,6 +40,8 @@ pub struct Expanded {
     pub agent: String,
     pub model: String,
     pub subagent: bool,
+    pub allowed_tools: Vec<String>,
+    pub skills: Vec<String>,
 }
 
 fn frontmatter(text: &str) -> (BTreeMap<String, String>, String) {
@@ -138,6 +143,10 @@ fn load_file(path: &Path, name: &str) -> Option<Command> {
             .get("allowed-tools")
             .map(|value| split_tools(value))
             .unwrap_or_default(),
+        skills: fields
+            .get("skills")
+            .map(|value| split_tools(value))
+            .unwrap_or_default(),
         subagent: fields
             .get("subagent")
             .map(|value| matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "1"))
@@ -146,7 +155,7 @@ fn load_file(path: &Path, name: &str) -> Option<Command> {
     })
 }
 
-fn walk_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Command>) {
+fn walk_dir(root: &Path, dir: &Path, depth: usize, prefix: &str, out: &mut Vec<Command>) {
     if depth > 6 || out.len() >= MAX_COMMANDS {
         return;
     }
@@ -160,7 +169,7 @@ fn walk_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Command>) {
             return;
         }
         if path.is_dir() {
-            walk_dir(root, &path, depth + 1, out);
+            walk_dir(root, &path, depth + 1, prefix, out);
             continue;
         }
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
@@ -178,6 +187,11 @@ fn walk_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Command>) {
         if name.is_empty() {
             continue;
         }
+        let name = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
         if let Some(command) = load_file(&path, &name) {
             out.push(command);
         }
@@ -202,7 +216,14 @@ pub fn load(workspace: &Path) -> Vec<Command> {
     let mut by_name: BTreeMap<String, Command> = BTreeMap::new();
     for root in roots {
         let mut found = Vec::new();
-        walk_dir(&root, &root, 0, &mut found);
+        walk_dir(&root, &root, 0, "", &mut found);
+        for command in found {
+            by_name.insert(command.name.clone(), command);
+        }
+    }
+    for (root, prefix) in crate::plugins::command_roots(workspace) {
+        let mut found = Vec::new();
+        walk_dir(&root, &root, 0, &prefix, &mut found);
         for command in found {
             by_name.insert(command.name.clone(), command);
         }
@@ -301,6 +322,8 @@ pub fn expand(commands: &[Command], text: &str) -> Result<Option<Expanded>, Stri
         agent: command.agent.clone(),
         model: command.model.clone(),
         subagent: command.subagent,
+        allowed_tools: command.allowed_tools.clone(),
+        skills: command.skills.clone(),
     }))
 }
 
@@ -368,6 +391,34 @@ mod tests {
         assert_eq!(audit.allowed_tools.join(","), "Read,Grep,Bash");
         let plan = commands.iter().find(|c| c.name == "plan").unwrap();
         assert_eq!(plan.description, "Plan $1 with $2.");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn loads_enabled_plugin_commands_with_namespace() {
+        let dir = temp("plugin");
+        let plugin = dir.join(".portside/plugins/demo");
+        fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+        fs::create_dir_all(plugin.join("commands/team")).unwrap();
+        fs::write(
+            plugin.join(".claude-plugin/plugin.json"),
+            r#"{"name":"demo","version":"1.0","description":"Demo"}"#,
+        )
+        .unwrap();
+        fs::write(
+            plugin.join("commands/team/audit.md"),
+            "---\ndescription: Plugin audit\nallowed-tools: Read\n---\nAudit $ARGUMENTS.",
+        )
+        .unwrap();
+        fs::write(
+            dir.join(".portside/plugins.json"),
+            r#"{"enabled":["demo"]}"#,
+        )
+        .unwrap();
+        let commands = load(&dir);
+        let audit = commands.iter().find(|c| c.name == "demo/team/audit").unwrap();
+        assert_eq!(audit.description, "Plugin audit");
+        assert_eq!(audit.allowed_tools.join(","), "Read");
         let _ = fs::remove_dir_all(dir);
     }
 

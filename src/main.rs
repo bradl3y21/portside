@@ -18,6 +18,7 @@ mod lsp;
 mod mcp;
 mod memory;
 mod mobile;
+mod plugins;
 mod profiles;
 mod processes;
 mod project_config;
@@ -67,7 +68,9 @@ fn usage() {
          \x20 llm-client -p \"prompt\" [--output-format text|json|stream-json]\n\
          \x20                              [--max-turns N] [--permission-mode default|acceptEdits|plan|bypassPermissions]\n\
          \x20                              [--allowedTools A,B] [--disallowedTools A,B]\n\
-         \x20                              [--continue | --resume SESSION]\n\
+         \x20                              [--continue | --resume SESSION | --session-id ID]\n\
+         \x20                              [--json-schema JSON | --json-schema-file PATH]\n\
+         \x20                              [--include-partial-messages]\n\
          \x20                              [--port N] [--system TEXT] [--temperature F] [--web|--no-web]\n\
          \n\
          GUI\n\
@@ -107,6 +110,10 @@ struct Opts {
     permission_mode: String,
     continue_session: bool,
     resume: Option<String>,
+    session_id: Option<String>,
+    json_schema: Option<String>,
+    json_schema_file: Option<PathBuf>,
+    include_partial_messages: bool,
     web: Option<bool>,
 }
 
@@ -150,6 +157,10 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         permission_mode: "default".into(),
         continue_session: false,
         resume: None,
+        session_id: None,
+        json_schema: None,
+        json_schema_file: None,
+        include_partial_messages: false,
         web: None,
     };
     let mut i = 0;
@@ -260,6 +271,22 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--resume" => {
                 o.resume = Some(val(1)?);
                 i += 2;
+            }
+            "--session-id" => {
+                o.session_id = Some(val(1)?);
+                i += 2;
+            }
+            "--json-schema" => {
+                o.json_schema = Some(val(1)?);
+                i += 2;
+            }
+            "--json-schema-file" => {
+                o.json_schema_file = Some(PathBuf::from(val(1)?));
+                i += 2;
+            }
+            "--include-partial-messages" => {
+                o.include_partial_messages = true;
+                i += 1;
             }
             "--web" => {
                 o.web = Some(true);
@@ -642,6 +669,10 @@ fn cmd_print(o: &Opts, prompt: &str) -> Result<(), String> {
         permission_mode: o.permission_mode.clone(),
         continue_session: o.continue_session,
         resume: o.resume.clone(),
+        session_id: o.session_id.clone(),
+        json_schema: o.json_schema.clone(),
+        json_schema_file: o.json_schema_file.clone(),
+        include_partial_messages: o.include_partial_messages,
         web: o.web,
     })
 }

@@ -1,6 +1,6 @@
 # Claude Code parity target
 
-Status: **Phase 1, Phase 2 lifecycle hooks, Phase 3 tool loop and permissions merge implemented**, 2026-12-03.
+Status: **Phase 1, Phase 2 lifecycle hooks, Phase 3 headless tool loop and Phase 4 checkpoints/settings/plugins implemented**, 2026-12-03.
 
 Claude Code is the second reference harness after OpenCode V2. Portside is not
 trying to clone the terminal UI; it is pulling the parts that make Claude Code
@@ -106,11 +106,12 @@ Sources:
 | Commands | `.claude/commands`, `$ARGUMENTS`, `$1..$9`, `!` blocks, `allowed-tools` | `.opencode`/`.portside` commands + `$ARGUMENTS`, `$1..$9`, `!` blocks; now `.claude/commands` and `argument-hint` / `allowed-tools` parsing | **Phase 1** |
 | Subagents | `.claude/agents`, tools, permissionMode, memory, auto-delegation | Markdown agents, modes, model/steps/hidden/permissions; now `.claude/agents` defaults to `subagent` and parses `tools`, `permissionMode`, `memory` | **Phase 1** |
 | Skills | `.claude/skills`, progressive disclosure, preloading | `.portside`/`.claude`/`.agents` skills, progressive disclosure, `skill` tool | **near parity** |
-| Hooks | Full lifecycle, command/HTTP/MCP/prompt/agent hooks | `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `UserPromptSubmit`, `Stop`, `PreCompact`, `SessionStart`, `SessionEnd`, `PermissionRequest`, `SubagentStart` and `SubagentStop` command hooks with JSON stdin, exit code 2, timeouts and `${CLAUDE_PROJECT_DIR}`; HTTP/MCP/prompt/agent hook types and remaining events next | **Phase 2 partial** |
-| Settings | Layered JSON, permissions allow/deny/ask | `settings.json` + `.portside.json`, client/project permission modes, deny prefixes, command scanner; Claude `permissions.allow/deny/ask` now merge into the same rules | **partial** |
-| Headless | `-p`, JSON/stream-JSON, SDK | `llm-client -p` with the shared tool loop, text/json/stream-json, tool events, `--max-turns`, `--allowedTools`/`--disallowedTools`, permission modes, `--continue`/`--resume`, project instructions and usage; SDK next | **Phase 3 partial** |
-| Checkpoints | Automatic snapshots, `/rewind` | Per-turn rollback/redo, checkpoints, git view | **partial** |
-| Plugins | Marketplaces, plugin components | None | **gap: Phase 4** |
+| Hooks | Full lifecycle, command/HTTP/MCP/prompt/agent hooks | `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `UserPromptSubmit`, `UserPromptExpansion`, `Stop`, `StopFailure`, `PreCompact`, `PostCompact`, `SessionStart`, `SessionEnd`, `Setup`, `PermissionRequest`, `Notification`, `SubagentStart` and `SubagentStop` command/HTTP hooks with JSON stdin, exit code 2, timeouts and `${CLAUDE_PROJECT_DIR}`; MCP/prompt/agent hook types next | **Phase 2 partial** |
+| Settings | Layered JSON, permissions allow/deny/ask | `settings.json` + `.portside.json`, client/project permission modes, deny prefixes, command scanner; Claude `permissions.allow/deny/ask` merge, deny wins, `/trust` and `/untrust` | **near parity** |
+| Headless | `-p`, JSON/stream-JSON, SDK | `llm-client -p` with the shared tool loop, text/json/stream-json, tool events, `--max-turns`, tool filters, permission modes, sessions, `--session-id`, JSON Schema and partial messages; SDK and GUI-only tools next | **Phase 3 partial** |
+| Checkpoints | Automatic snapshots, `/rewind` | Per-turn rollback/redo, checkpoints, git view and `/rewind both|code|chat` | **parity** |
+| Plugins | Marketplaces, plugin components | Local `.portside/plugins` / `.claude/plugins` / `.claude-plugin` plugins: commands, agents, skills, hooks and MCP config files; `/plugins`, `/plugin enable|disable`; no plugin tools, panels or npm marketplaces yet | **partial** |
+| References | Named local/Git directories, attach | `@file` pins and named local `references` from `.portside.json` (`@name`); Git-backed references next | **partial** |
 
 ## Phase 1 - implemented
 
@@ -208,15 +209,40 @@ Still next:
 
 ## Phase 4 - checkpoints, settings and plugins
 
-- `/rewind` over the existing undo/checkpoint records: conversation, code, or
-  both.
-- Finish `.claude/settings.json` permission coverage: pattern-aware
-  `Bash(...)`, `Edit(...)` and `mcp__...` rules are merged; the trust dialog and
-  remaining edge cases are next.
-- Skill preloading and `allowed-tools` grants.
-- Local plugins first: commands, agents, skills and hooks from
-  `.portside/plugins/` and `.claude-plugin/plugin.json`; npm marketplaces after.
-- `@reference` directories and `@file` mentions.
+Implemented:
+
+1. **`/rewind`** over the existing undo/checkpoint records. `/rewind` restores
+   both history and files, `/rewind code [n]` restores only file edits, and
+   `/rewind chat [n]` truncates only the conversation. `/redo` replays the saved
+   redo record.
+2. **Settings and permissions.** Claude `permissions.allow/ask/deny` merge into
+   the Portside rules. `Bash(...)`, `Edit(...)`, `Write(...)` and `mcp__...`
+   patterns are honored. Deny wins over allow rules and deny prefixes. `/trust`
+   and `/untrust` manage `.portside/trust-hooks` from the composer.
+3. **Skill preloading and allowed-tools.** Command frontmatter `skills` and
+   `allowed-tools` grant and preload for one turn. Agent frontmatter `skills`
+   preload into the child system prompt, and `tools` / `disallowedTools` filter
+   the child tool pool. Agent `permissionMode` is applied.
+4. **Local plugins.** Discovery from global `~/.claude/plugins`, project
+   `.claude/plugins`, `.portside/plugins` and a workspace-root
+   `.claude-plugin/plugin.json`. Plugins are off until enabled. `/plugins` lists
+   them, `/plugin enable|disable <id>` changes state in
+   `.portside/plugins.json`. Enabled plugins contribute namespaced commands,
+   agents, skills, hooks and MCP config files.
+5. **`@reference` and `@file`.** `@file` pins already worked; named local
+   references are now read from `.portside.json` `references` and attached as
+   hidden context with a file tree and README body.
+
+Acceptance (verified): `/rewind` modes, plugin enablement, namespaced plugin
+commands, skill and allowed-tools grants, deny-over-allow precedence and
+reference context are covered by tests and live runs.
+
+Still next:
+
+- MCP tool, prompt and agent hook types.
+- Plugin tool schemas through the searchable catalog, plugin panels and npm
+  marketplaces.
+- Git-backed `@reference` directories.
 
 ## Prefill budget
 

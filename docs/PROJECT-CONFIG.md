@@ -19,7 +19,11 @@ Place `.portside.json` at the project root:
     "fail": ["TEST_FAIL", "Traceback (most recent call last)"],
     "timeout": 300
   },
-  "instructions": "Blender 5.2 addon project. The headless test is the gate; TEST_PASS is the only success evidence."
+  "instructions": "Blender 5.2 addon project. The headless test is the gate; TEST_PASS is the only success evidence.",
+  "references": {
+    "docs": "C:/reference/docs",
+    "api": "vendor/api"
+  }
 }
 ```
 
@@ -30,10 +34,25 @@ Place `.portside.json` at the project root:
 | `gate.fail` | Tokens that prove failure. A Python `Traceback (most recent call last)` always counts. |
 | `gate.timeout` | Seconds, 1â€“900, default 300. |
 | `instructions` | Optional project conventions for future context loading. |
+| `references` | Optional map of `name -> local folder or file`; `@name` in a prompt attaches a hidden tree/README or file body. |
+| `permissions` | Default tool modes, deny/allow prefixes and ordered Claude-style rules. |
 | `test`, `lint`, `build` | Reserved for the next gate slice. |
 
 A missing file is fine. A malformed file disables the gate and reports the
 error in the boot payload.
+
+## References and `@` mentions
+
+`references` maps names to local files or folders. In the composer, `@docs`
+attaches a hidden context block for that reference: a file is included as text,
+a folder becomes a capped file tree plus its `README.md` body. `@path/to/file`
+attaches a workspace file. Context is capped at 48 KB and never enters the
+GUI transcript.
+
+```text
+@api/add_user explain this handler
+@docs what does the ingestion pipeline do?
+```
 
 ## How the gate runs
 

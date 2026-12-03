@@ -132,11 +132,13 @@ fn load_skill(path: &Path) -> Option<Skill> {
 
 fn load_skills(root: &Path) -> Vec<Skill> {
     let mut skills = Vec::new();
-    for dir in [
+    let mut dirs = vec![
         root.join(".portside").join("skills"),
         root.join(".claude").join("skills"),
         root.join(".agents").join("skills"),
-    ] {
+    ];
+    dirs.extend(crate::plugins::skill_dirs(root));
+    for dir in dirs {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };

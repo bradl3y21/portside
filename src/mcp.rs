@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
@@ -663,6 +663,24 @@ fn ensure(reg: &mut Registry) {
             return;
         }
     };
+    let mut config = config;
+    let workspace = crate::settings::load()
+        .map(|settings| settings.workspace)
+        .unwrap_or_default();
+    if !workspace.trim().is_empty() {
+        for path in crate::plugins::mcp_files(Path::new(&workspace)) {
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(plugin) = parse_config(&text) else {
+                eprintln!("mcp: parse plugin {}", path.display());
+                continue;
+            };
+            for (name, server) in plugin.servers {
+                config.servers.entry(name).or_insert(server);
+            }
+        }
+    }
     let mut names: Vec<&String> = config.servers.keys().collect();
     names.sort();
     for name in names {

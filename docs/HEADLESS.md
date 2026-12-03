@@ -43,6 +43,10 @@ Flags:
 | `--disallowedTools A,B` | Remove these tools and deny matching patterns. |
 | `--continue` | Resume the most recent session for the current directory. |
 | `--resume ID` | Resume a specific session. |
+| `--session-id ID` | Use an explicit session id for a new session. |
+| `--json-schema JSON` | Require the final answer to be one JSON value matching the schema. |
+| `--json-schema-file PATH` | Read the schema from a file. |
+| `--include-partial-messages` | With `stream-json`, also emit `stream_event` deltas. |
 | `--web` / `--no-web` | Enable or disable web tools for this run. Defaults to the GUI Settings toggle. |
 
 Project memory still loads: `AGENTS.md`, `.portside/rules`, `CLAUDE.md`,
@@ -113,6 +117,12 @@ When the turn cap is reached the result has `subtype: "error_max_turns"` and
 error: no server answering on :8081; run `llm-client serve <model.gguf>` first
 ```
 
+With `--json-schema` or `--json-schema-file`, the system prompt asks for one
+JSON value and the final answer is validated. A valid answer adds
+`"structured_output": <value>` to the result. An invalid answer returns
+`subtype: "error_json_schema"`, `is_error: true`, an `error` string, and exits
+non-zero.
+
 ## Sessions
 
 Sessions are JSON under:
@@ -122,9 +132,10 @@ Sessions are JSON under:
 ```
 
 `--continue` picks the newest session whose working directory matches the
-current one. `--resume ID` loads that exact file. The transcript is saved after
-each tool batch, so a crash keeps the work up to the last completed batch.
-Sessions are separate from the GUI chat list.
+current one. `--resume ID` loads that exact file. `--session-id ID` names a new
+session explicitly and refuses to overwrite an existing one. The transcript is
+saved after each tool batch, so a crash keeps the work up to the last completed
+batch. Sessions are separate from the GUI chat list.
 
 ## Limits
 
@@ -133,7 +144,10 @@ Sessions are separate from the GUI chat list.
   There is no todo/mission enforcement, subagent delegation, browser control or
   plan review gate on this path.
 - `stream-json` emits tool events; `json` emits only the final result.
-- There is no `--session-id`, JSON Schema, partial-message control or SDK yet.
+  `--include-partial-messages` adds `stream_event` content deltas.
+- JSON Schema support covers the common type/properties/required/items/enum/
+  anyOf/oneOf/allOf subset, not the full specification.
+- There is no SDK yet.
 - `--allowedTools` with a bare `Bash` or `Write` grants the whole tool. Prefer a
   pattern such as `Bash(git status)`.
 - Automatic compaction uses the shared GUI compactor when the transcript grows
@@ -146,7 +160,12 @@ Sessions are separate from the GUI chat list.
 - Mock streaming server: `read` tool call executes, its result returns to the
   model, and the final answer arrives in one `stream-json` run.
 - `--continue` reuses the session file and adds the new prompt.
+- `--session-id test-headless-1` creates that exact session.
 - `--max-turns 1` returns `error_max_turns` and exits non-zero.
+- `--json-schema-file` returns `error_json_schema` for prose and validates JSON
+  values with the supported schema subset.
 - `--permission-mode default` denies a write; `acceptEdits` writes the file.
 - Project `CLAUDE.md` / `AGENTS.md` content is in the request.
-- `cargo test`: **204 passed, 5 ignored, 0 failed** (2026-12-03).
+- `@file` and named `references` from `.portside.json` are attached as hidden
+  context.
+- `cargo test`: **212 passed, 5 ignored, 0 failed** (2026-12-03).

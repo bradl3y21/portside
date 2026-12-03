@@ -89,11 +89,16 @@ Frontmatter:
 | `model` | Profile ID for this agent's turns |
 | `steps` | Maximum model rounds for the agent |
 | `hidden` | Hide from `/agents` and the task tool |
+| `tools` | Optional allowlist of tool names for the child |
+| `disallowedTools` | Optional denylist of tool names for the child |
+| `skills` | Skill IDs preloaded into the child system prompt |
 | `permissions` | Ordered allow/ask/deny rules for this agent |
 
 Subagent-capable, non-hidden agents are added to the `task` tool's agent enum.
-They run read-only with `read`, `grep`, `glob`, `repo_map`, web and docs tools.
-Built-in `general` remains the write-capable worktree worker.
+They run read-only with `read`, `grep`, `glob`, `repo_map`, web and docs tools,
+filtered by `tools` / `disallowedTools`. Built-in `general` remains the
+write-capable worktree worker. Agent `permissionMode` applies on top of the
+project permissions, and `skills` bodies preload into the child prompt.
 
 Primary agents are selected with:
 
@@ -143,6 +148,32 @@ Not enforced yet: `read`, `glob`, `grep`, `webfetch`, `websearch`, `skill` and
 a rule can narrow or widen the mode, but a tool the harness does not offer
 cannot be granted. Custom subagents remain read-only.
 
+## Plugins
+
+Local plugins are opt-in bundles discovered from:
+
+```text
+%USERPROFILE%\.claude\plugins\<id>\
+<project>\.claude\plugins\<id>\
+<project>\.portside\plugins\<id>\
+<project>\.claude-plugin\plugin.json      (the project itself is a plugin)
+```
+
+Each plugin has `.claude-plugin/plugin.json` or `plugin.json` and any of
+`commands/`, `agents/`, `skills/`, `hooks/hooks.json` and `.mcp.json`.
+Enablement lives in `<project>\.portside\plugins.json`.
+
+```text
+/plugins
+/plugin enable demo
+/plugin disable demo
+```
+
+Plugin commands and agents are namespaced as `<plugin-id>/<name>`; plugin
+skills join the normal skill list. Enabled plugin hooks are trusted because the
+user enabled them. Plugin MCP servers are merged after the user's own
+`mcp.json`, so user entries always win.
+
 ## Limits
 
 - `subagent: true` on a command returns a clear error for now. Put a
@@ -150,6 +181,12 @@ cannot be granted. Custom subagents remain read-only.
 - Only `edit`/`write`, `shell`, `mcp` and `*` agent rules are enforced so far.
   `read`, `glob`, `grep`, `webfetch`, `websearch`, `skill` and `subagent` rules
   are parsed but not yet enforced; custom subagents remain read-only.
+- `tools` and `disallowedTools` filter the child tool pool, but a tool the
+  harness does not offer cannot be granted.
+- Plugins cannot add tools, panels or npm marketplaces yet. Local commands,
+  agents, skills, hooks and MCP config files work.
+- Git-backed `@reference` directories are not implemented; `references` are
+  local files or folders.
 - `model` is a Portside profile ID, not OpenCode's `provider/model` form.
 - Commands cannot override built-in slash commands; built-ins win.
 - Bodies are capped: commands 24,000 characters, agents 8,000 characters.
@@ -158,7 +195,7 @@ cannot be granted. Custom subagents remain read-only.
 
 ## Verification
 
-- `cargo test`: **191 passed, 5 ignored**.
+- `cargo test`: **212 passed, 5 ignored**.
 - Live mock: `/echo hello world` submitted `ECHO: hello world`.
 - Live mock: `/agents` listed `planner` and `reviewer`; `/agent planner` then
   `AGENTPING` returned `PLANNER_SEEN`.
@@ -167,3 +204,9 @@ cannot be granted. Custom subagents remain read-only.
 - Live mock: `/agent locked` with `edit: deny` and `shell: deny` returned
   `write denied by project policy` and `command denied by project policy`, then
   `PERM_DENIED_OK`.
+- Plugin test: an enabled `.portside/plugins/demo` contributes
+  `demo/team/audit`, its description and `allowed-tools`; disabling it removes
+  the command and MCP file.
+- `/rewind code`, `/rewind chat` and `/rewind both` are wired to the undo/redo
+  records.
+- `@reference` context includes a local file tree and README body.

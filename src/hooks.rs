@@ -45,6 +45,15 @@ struct HookHandler {
     /// Seconds before the hook is killed. Defaults to 60.
     #[serde(default)]
     timeout: Option<u64>,
+    /// HTTP hook fields.
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    method: String,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default)]
+    body: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -89,6 +98,7 @@ pub(crate) fn settings_files(root: &Path) -> Vec<PathBuf> {
         out.push(root.join(".claude").join("settings.json"));
     }
     out.push(root.join(".claude").join("settings.local.json"));
+    out.extend(crate::plugins::hook_files(root));
     out
 }
 
@@ -159,7 +169,62 @@ fn context_event(event: &str) -> bool {
     )
 }
 
+fn run_http_handler(root: &Path, event: &str, handler: &HookHandler, input: &Value) -> Outcome {
+    let url = expand_project_dir(&handler.url, root);
+    if url.trim().is_empty() {
+        return Outcome::default();
+    }
+    let method = handler.method.trim().to_ascii_uppercase();
+    let method = if method.is_empty() { "POST".into() } else { method };
+    let body = if handler.body.trim().is_empty() {
+        input.to_string()
+    } else {
+        expand_project_dir(&handler.body, root)
+    };
+    let timeout_s = handler.timeout.unwrap_or(60).clamp(1, 600);
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout(Duration::from_secs(timeout_s))
+        .build();
+    let request = match method.as_str() {
+        "GET" => agent.get(&url),
+        "PUT" => agent.put(&url),
+        "PATCH" => agent.request("PATCH", &url),
+        "DELETE" => agent.delete(&url),
+        _ => agent.post(&url),
+    };
+    let mut request = request.set("Content-Type", "application/json");
+    for (key, value) in &handler.headers {
+        request = request.set(key, &expand_project_dir(value, root));
+    }
+    let response = if matches!(method.as_str(), "GET" | "DELETE") {
+        request.call()
+    } else {
+        request.send_string(&body)
+    };
+    match response {
+        Ok(response) => {
+            let text = response.into_string().unwrap_or_default();
+            outcome_from_output(event, &text)
+        }
+        Err(ureq::Error::Status(code, response)) => {
+            let text = response.into_string().unwrap_or_default();
+            if code == 2 {
+                return Outcome {
+                    block: Some(head(&text, MAX_OUTPUT)),
+                    context: None,
+                };
+            }
+            Outcome::default()
+        }
+        Err(_) => Outcome::default(),
+    }
+}
+
 fn run_handler(root: &Path, event: &str, handler: &HookHandler, input: &Value) -> Outcome {
+    if handler.r#type == "http" {
+        return run_http_handler(root, event, handler, input);
+    }
     if handler.r#type != "command" || handler.command.trim().is_empty() {
         return Outcome::default();
     }
@@ -269,13 +334,18 @@ fn run_handler(root: &Path, event: &str, handler: &HookHandler, input: &Value) -
         return Outcome::default();
     }
 
-    let Ok(value) = serde_json::from_str::<Value>(&stdout) else {
+    outcome_from_output(event, &stdout)
+}
+
+fn outcome_from_output(event: &str, stdout: &str) -> Outcome {
+    let stdout = stdout.trim();
+    let Ok(value) = serde_json::from_str::<Value>(stdout) else {
         // A plain-text hook result is context only for post/lifecycle events;
         // for PreToolUse it stays silent rather than injecting arbitrary text.
         if context_event(event) && !stdout.is_empty() {
             return Outcome {
                 block: None,
-                context: Some(head(&stdout, MAX_OUTPUT)),
+                context: Some(head(stdout, MAX_OUTPUT)),
             };
         }
         return Outcome::default();
@@ -597,6 +667,113 @@ pub fn subagent_stop(root: &Path, id: &str, agent: &str, status: &str, report: &
     result
 }
 
+pub fn setup(root: &Path, session_id: &str) -> Outcome {
+    let input = json!({
+        "hook_event_name": "Setup",
+        "cwd": root.display().to_string(),
+        "session_id": session_id
+    });
+    let mut result = Outcome::default();
+    for run in run_event(root, "Setup", None, &input) {
+        if let Some(reason) = run.block {
+            result.block = Some(format!("Setup hook: {reason}"));
+            return result;
+        }
+        if let Some(context) = run.context {
+            result
+                .context
+                .get_or_insert_with(String::new)
+                .push_str(&context);
+        }
+    }
+    result
+}
+
+pub fn user_prompt_expansion(root: &Path, original: &str, expanded: &str) -> Outcome {
+    let input = json!({
+        "hook_event_name": "UserPromptExpansion",
+        "cwd": root.display().to_string(),
+        "original_prompt": original,
+        "prompt": expanded
+    });
+    let mut result = Outcome::default();
+    for run in run_event(root, "UserPromptExpansion", None, &input) {
+        if let Some(reason) = run.block {
+            result.block = Some(format!("UserPromptExpansion hook: {reason}"));
+            return result;
+        }
+        if let Some(context) = run.context {
+            result
+                .context
+                .get_or_insert_with(String::new)
+                .push_str(&context);
+        }
+    }
+    result
+}
+
+pub fn post_compact(root: &Path, trigger: &str, before: usize, after: usize) -> Outcome {
+    let input = json!({
+        "hook_event_name": "PostCompact",
+        "cwd": root.display().to_string(),
+        "trigger": trigger,
+        "before": before,
+        "after": after
+    });
+    let mut result = Outcome::default();
+    for run in run_event(root, "PostCompact", None, &input) {
+        if let Some(context) = run.context {
+            result
+                .context
+                .get_or_insert_with(String::new)
+                .push_str(&context);
+        }
+    }
+    result
+}
+
+pub fn stop_failure(root: &Path, error: &str, last_assistant_message: &str) -> Outcome {
+    let input = json!({
+        "hook_event_name": "StopFailure",
+        "cwd": root.display().to_string(),
+        "error": error,
+        "last_assistant_message": last_assistant_message
+    });
+    let mut result = Outcome::default();
+    for run in run_event(root, "StopFailure", None, &input) {
+        if let Some(context) = run.context {
+            result
+                .context
+                .get_or_insert_with(String::new)
+                .push_str(&context);
+        }
+    }
+    result
+}
+
+pub fn notification(root: &Path, message: &str, kind: &str) -> Outcome {
+    let input = json!({
+        "hook_event_name": "Notification",
+        "cwd": root.display().to_string(),
+        "message": message,
+        "notification_type": kind
+    });
+    let mut result = Outcome::default();
+    for run in run_event(root, "Notification", None, &input) {
+        if let Some(reason) = run.block {
+            result.block = Some(format!("Notification hook: {reason}"));
+            return result;
+        }
+        if let Some(context) = run.context {
+            result
+                .context
+                .get_or_insert_with(String::new)
+                .push_str(&context);
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -886,6 +1063,36 @@ mod tests {
         .unwrap();
         let out = pre_tool_use(&dir, "Bash", &json!({}));
         assert!(out.block.unwrap().contains("timed out"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn http_hook_parses_a_json_decision() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf);
+            let body = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"http nope"}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(response.as_bytes());
+        });
+        let dir = temp("http");
+        let handler = HookHandler {
+            r#type: "http".into(),
+            url: format!("http://{addr}/hook"),
+            ..HookHandler::default()
+        };
+        let out = run_handler(&dir, "PreToolUse", &handler, &json!({"tool_name":"Bash"}));
+        assert!(out.block.unwrap().contains("http nope"));
         let _ = fs::remove_dir_all(dir);
     }
 }

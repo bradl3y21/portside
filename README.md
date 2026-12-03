@@ -191,8 +191,23 @@ the chat list, the `@file` picker, the context, and the undo snapshots. The
 old flat chat directory is migrated into the first project without deleting the
 originals.
 
-Project-level config (`AGENTS.md`, `.portside` config), worktrees and
-per-project model settings are not wired yet.
+Project-level config lives in `.portside.json`: the verification gate, shell and
+write policy, ordered Claude-style permission rules, project instructions, LSP
+servers and named local `references`. The **Settings** tab edits the client
+defaults; `.portside.json` is the project overlay.
+
+### Plugins and references
+
+Local plugins are opt-in bundles under `.portside/plugins/<id>/`,
+`.claude/plugins/<id>/` or `.claude-plugin/plugin.json`. A plugin can contribute
+namespaced commands, agents, skills, hooks and MCP config files. `/plugins`
+lists them; `/plugin enable demo` and `/plugin disable demo` change
+`.portside/plugins.json`. `/trust` and `/untrust` manage committed project hook
+trust.
+
+`@file` pins a workspace file. Named `references` in `.portside.json` add
+`@docs`-style mentions: a file body, or a folder tree plus its `README.md`,
+capped at 48 KB and hidden from the visible transcript.
 
 ### Commands
 
@@ -201,7 +216,9 @@ Up/Down to move, Enter or Tab to choose, Escape to close. Commands without
 arguments run immediately; `/search` inserts its argument prompt.
 
 `/help`, `/new`, `/clear`, `/compact`, `/search <query>`, `/context`, `/plan`,
-`/think`, `/undo`, `/stop`, `/web`, `/voice`, `/models`, `/settings`
+`/think`, `/undo`, `/rewind [both|code|chat] [turns]`, `/stop`, `/web`, `/voice`,
+`/models`, `/settings`, `/plugins`, `/plugin enable|disable <id>`, `/trust`,
+`/untrust`
 
 ### Coding mode
 
@@ -351,7 +368,7 @@ child inherits valid stdio.
 
 Measured: 12.60 MB release exe; the shell process idles at ~24 MB (WebView2 runs
 its own processes on top), 29.6 tok/s streaming, 3.0 s to first token on a cold
-prompt. `cargo test`: 204 passed, 5 ignored, 0 warnings.
+prompt. `cargo test`: 212 passed, 5 ignored, 0 warnings.
 
 Known gaps: the model list is scanned once at startup, so a model downloaded
 mid-session needs a restart to show up. Current gaps and the roadmap are in

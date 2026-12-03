@@ -34,6 +34,10 @@ pub struct PrintOptions {
     pub permission_mode: String,
     pub continue_session: bool,
     pub resume: Option<String>,
+    pub session_id: Option<String>,
+    pub json_schema: Option<String>,
+    pub json_schema_file: Option<PathBuf>,
+    pub include_partial_messages: bool,
     pub web: Option<bool>,
 }
 
@@ -414,6 +418,96 @@ fn emit(value: Value) {
     let _ = std::io::stdout().flush();
 }
 
+fn head_chars(text: &str, cap: usize) -> String {
+    let text = text.trim();
+    if text.chars().count() <= cap {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(cap).collect();
+    out.push_str("\n[... truncated]");
+    out
+}
+
+fn parse_json_value(text: &str) -> Option<Value> {
+    let text = text.trim();
+    let text = text
+        .strip_prefix("```json")
+        .or_else(|| text.strip_prefix("```"))
+        .unwrap_or(text)
+        .trim();
+    let text = text.strip_suffix("```").unwrap_or(text).trim();
+    serde_json::from_str(text).ok()
+}
+
+fn schema_type_matches(kind: &str, value: &Value) -> bool {
+    match kind {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "number" => value.is_number(),
+        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        _ => true,
+    }
+}
+
+fn validate_schema(schema: &Value, value: &Value) -> Result<(), String> {
+    if let Some(kind) = schema.get("type").and_then(|v| v.as_str()) {
+        if !schema_type_matches(kind, value) {
+            return Err(format!("expected {kind}"));
+        }
+    }
+    if let Some(items) = schema.get("enum").and_then(|v| v.as_array()) {
+        if !items.iter().any(|item| item == value) {
+            return Err("value is not in enum".into());
+        }
+    }
+    if let Some(any) = schema.get("anyOf").and_then(|v| v.as_array()) {
+        if !any.iter().any(|sub| validate_schema(sub, value).is_ok()) {
+            return Err("value does not match anyOf".into());
+        }
+    }
+    if let Some(one) = schema.get("oneOf").and_then(|v| v.as_array()) {
+        let hits = one
+            .iter()
+            .filter(|sub| validate_schema(sub, value).is_ok())
+            .count();
+        if hits != 1 {
+            return Err("value does not match exactly one oneOf branch".into());
+        }
+    }
+    if let Some(all) = schema.get("allOf").and_then(|v| v.as_array()) {
+        for sub in all {
+            validate_schema(sub, value)?;
+        }
+    }
+    if let Some(object) = value.as_object() {
+        if let Some(required) = schema.get("required").and_then(|v| v.as_array()) {
+            for key in required.iter().filter_map(|v| v.as_str()) {
+                if !object.contains_key(key) {
+                    return Err(format!("missing required property {key}"));
+                }
+            }
+        }
+        if let Some(properties) = schema.get("properties").and_then(|v| v.as_object()) {
+            for (key, sub) in properties {
+                if let Some(item) = object.get(key) {
+                    validate_schema(sub, item).map_err(|e| format!("{key}: {e}"))?;
+                }
+            }
+        }
+    }
+    if let Some(array) = value.as_array() {
+        if let Some(sub) = schema.get("items") {
+            for item in array {
+                validate_schema(sub, item)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn is_error_text(name: &str, text: &str) -> bool {
     !crate::web::app::tool_ok(name, text)
 }
@@ -428,6 +522,15 @@ fn new_session_id() -> String {
     format!("portside-{}-{}", std::process::id(), millis())
 }
 
+fn safe_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('.')
+        && !id.contains("..")
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+}
+
 pub fn run(opts: &PrintOptions) -> Result<(), String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let cwd_display = clean_cwd(&cwd);
@@ -440,7 +543,33 @@ pub fn run(opts: &PrintOptions) -> Result<(), String> {
     let event_loop = tao::event_loop::EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    let mut session = if let Some(id) = opts.resume.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let mut session = if let Some(id) = opts
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if opts.resume.is_some() || opts.continue_session {
+            return Err("--session-id cannot be combined with --resume or --continue".into());
+        }
+        if !safe_session_id(id) {
+            return Err("--session-id may only contain letters, numbers, '-', '_' and '.'".into());
+        }
+        if session_path(id).exists() {
+            return Err(format!(
+                "session {id} already exists; use --resume {id} to continue it"
+            ));
+        }
+        HeadlessSession {
+            id: id.to_string(),
+            cwd: cwd_display.clone(),
+            updated: crate::store::now(),
+            msgs: Vec::new(),
+        }
+    } else if let Some(id) = opts.resume.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !safe_session_id(id) {
+            return Err("--resume needs a session id".into());
+        }
         read_session(id)?
     } else if opts.continue_session {
         latest_session(&cwd_display).unwrap_or_else(|| HeadlessSession {
@@ -462,6 +591,10 @@ pub fn run(opts: &PrintOptions) -> Result<(), String> {
     } else {
         "startup"
     };
+    let setup = crate::hooks::setup(&root, &session.id);
+    if let Some(reason) = setup.block {
+        return Err(reason);
+    }
     let start = crate::hooks::session_start(&root, &session.id, source);
     if let Some(reason) = start.block {
         let _ = crate::hooks::session_end(&root, &session.id, "blocked");
@@ -531,6 +664,24 @@ pub fn run(opts: &PrintOptions) -> Result<(), String> {
         system.push_str("\n\n");
     }
     system.push_str(&guidance);
+    let json_schema = if let Some(text) = opts.json_schema.as_deref() {
+        let value: Value = serde_json::from_str(text)
+            .map_err(|e| format!("--json-schema is not valid JSON: {e}"))?;
+        Some(value)
+    } else if let Some(path) = opts.json_schema_file.as_deref() {
+        let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Some(value)
+    } else {
+        None
+    };
+    if let Some(schema) = &json_schema {
+        system.push_str(
+            "\n\nReturn only one JSON value matching this JSON Schema; no prose and no code fence:\n",
+        );
+        system.push_str(&head_chars(&schema.to_string(), 6000));
+    }
     if let Some(context) = start.context {
         if !context.trim().is_empty() {
             system.push_str("\n\n[SessionStart hook] ");
@@ -539,6 +690,12 @@ pub fn run(opts: &PrintOptions) -> Result<(), String> {
     }
     if !system.trim().is_empty() {
         msgs.insert(0, Msg::system(system));
+    }
+    if let Some(ws) = workspace.as_ref() {
+        let (context_msg, _) = crate::web::app::context_for(ws, &user_prompt, &[]);
+        if let Some(context) = context_msg {
+            msgs.push(context);
+        }
     }
     msgs.push(Msg::user(user_prompt));
 
@@ -593,6 +750,19 @@ pub fn run(opts: &PrintOptions) -> Result<(), String> {
                         let _ = std::io::stdout().flush();
                     }
                     if opts.output_format == "stream-json" {
+                        if opts.include_partial_messages {
+                            emit(json!({
+                                "type": "stream_event",
+                                "event": {
+                                    "type": "content_block_delta",
+                                    "delta": {
+                                        "type": "text_delta",
+                                        "text": delta
+                                    }
+                                },
+                                "reasoning": reasoning
+                            }));
+                        }
                         emit(json!({
                             "type": "assistant_delta",
                             "text": delta,
@@ -733,6 +903,17 @@ pub fn run(opts: &PrintOptions) -> Result<(), String> {
     );
     result?;
 
+    let (structured_output, schema_error) = if let Some(schema) = &json_schema {
+        match parse_json_value(&final_text) {
+            Some(value) => match validate_schema(schema, &value) {
+                Ok(()) => (Some(value), None),
+                Err(e) => (None, Some(format!("JSON Schema mismatch: {e}"))),
+            },
+            None => (None, Some("the final answer is not valid JSON".into())),
+        }
+    } else {
+        (None, None)
+    };
     let duration_ms = started.elapsed().as_millis() as u64;
     match opts.output_format.as_str() {
         "text" => {
@@ -748,10 +929,12 @@ pub fn run(opts: &PrintOptions) -> Result<(), String> {
         "json" | "stream-json" => {
             let (subtype, is_error) = if hit_turn_cap {
                 ("error_max_turns", true)
+            } else if schema_error.is_some() {
+                ("error_json_schema", true)
             } else {
                 ("success", false)
             };
-            emit(json!({
+            let mut value = json!({
                 "type": "result",
                 "subtype": subtype,
                 "is_error": is_error,
@@ -763,7 +946,14 @@ pub fn run(opts: &PrintOptions) -> Result<(), String> {
                     "output_tokens": usage_out
                 },
                 "session_id": session.id
-            }));
+            });
+            if let Some(output) = structured_output {
+                value["structured_output"] = output;
+            }
+            if let Some(error) = &schema_error {
+                value["error"] = json!(error);
+            }
+            emit(value);
         }
         _ => unreachable!(),
     }
@@ -773,6 +963,9 @@ pub fn run(opts: &PrintOptions) -> Result<(), String> {
         return Err(format!(
             "reached --max-turns {max_turns} before the model returned a final answer"
         ));
+    }
+    if let Some(error) = schema_error {
+        return Err(error);
     }
     Ok(())
 }
@@ -795,6 +988,10 @@ mod tests {
             permission_mode: "default".into(),
             continue_session: false,
             resume: None,
+            session_id: None,
+            json_schema: None,
+            json_schema_file: None,
+            include_partial_messages: false,
             web: None,
         }
     }
@@ -879,5 +1076,31 @@ mod tests {
         apply_permissions(&o, &mut permissions);
         assert_eq!(permissions.shell, "allow");
         assert_eq!(permissions.writes, "allow");
+    }
+
+    #[test]
+    fn json_schema_validates_required_fields_and_types() {
+        let schema = json!({
+            "type": "object",
+            "required": ["ok", "items"],
+            "properties": {
+                "ok": {"type": "boolean"},
+                "items": {"type": "array", "items": {"type": "string"}}
+            }
+        });
+        assert!(validate_schema(&schema, &json!({"ok": true, "items": ["a"]})).is_ok());
+        assert!(validate_schema(&schema, &json!({"ok": true})).is_err());
+        assert!(validate_schema(&schema, &json!({"ok": "yes", "items": []})).is_err());
+        assert!(validate_schema(&schema, &json!({"ok": true, "items": [1]})).is_err());
+    }
+
+    #[test]
+    fn session_ids_are_path_safe() {
+        assert!(safe_session_id("portside-123-1796"));
+        assert!(safe_session_id("team.review_1"));
+        assert!(!safe_session_id(""));
+        assert!(!safe_session_id("../escape"));
+        assert!(!safe_session_id("a/b"));
+        assert!(!safe_session_id(".hidden"));
     }
 }
