@@ -1100,7 +1100,8 @@ pub fn task_tool() -> serde_json::Value {
 }
 
 /// A coordinated team: one tool call fans out to several subagents with named
-/// roles, runs them concurrently and returns their reports together.
+/// roles. The host runs read-only research first, then writers one at a time,
+/// then read-only review, carrying a shared report board across the phases.
 pub fn team_tool_with_agents(_extra_agents: &[String]) -> serde_json::Value {
     use serde_json::json;
     json!([{

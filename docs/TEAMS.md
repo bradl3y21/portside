@@ -34,15 +34,31 @@ The sidebar shows team chats as a team marker plus the title. Opening a team cha
 
 | Preset | Members |
 | --- | --- |
-| `web` | architect (explore), implementer (general), frontend (general) |
-| `app` | architect, implementer, backend, tester |
+| `web` | architect (explore), implementer (general), frontend (general), reviewer (review) |
+| `app` | architect, implementer, backend, tester, reviewer |
 | `review` | architect (explore), reviewer (review) |
 
 The host builds the role prompts, so the model only supplies a one-line goal.
-Members share a live team board of earlier reports. Read-only members run
-concurrently; general writers are serialized against each other so they cannot
-corrupt the shared workspace. Every member appears in the subagent card list and
-in the Team view.
+Members share a live team board of earlier reports. Every member appears in the
+subagent card list and in the Team view.
+
+## Phases
+
+A team runs in phase order, not as a free-for-all:
+
+1. **research** — read-only members (for example `architect`) run concurrently.
+   Their reports are on the board before any writer starts.
+2. **implement** — general writers run one at a time in preset order. Each writer
+   sees the research reports and the reports of writers that finished before it.
+   The workspace lock keeps this serialized, so writers cannot corrupt each
+   other's files.
+3. **review** — read-only reviewers run concurrently after the writers and see
+   the finished workspace.
+
+The `review` preset is research followed by review. `web` and `app` run research,
+implementation and a final review. Empty phases are skipped. After the team
+returns, the lead still inspects the result, runs the gate and asks for its own
+independent review.
 
 ## Team view
 
@@ -58,9 +74,9 @@ the board and steering stay together.
 
 ## Limits
 
-- Read-only team members run concurrently. General writers are serialized one at
-  a time because they share the workspace; a second writer waits for the first
-  to finish.
+- Read-only phases run concurrently. Writers are serialized one at a time
+  because they share the workspace; a second writer waits for the first to
+  finish, then sees its report on the board.
 - The board updates from saved member metadata; it does not stream every token
   from every member live.
 - There is no separate team process or remote worker pool. The team uses the
@@ -71,8 +87,14 @@ the board and steering stay together.
 ## Verification
 
 - `/team` from the Team tab started a team chat and switched to the Team view.
+- A web team ran in phase order: architect (research), implementer and frontend
+  (serialized writers), then reviewer. Each writer's prompt contained the
+  earlier reports from the shared board.
 - A steering note sent through the Team composer while the team was running
-  reached the team and added `steering-ok` to the generated footer.
-- Two explore members and one general member appeared in the Team board.
-- The general member wrote `index.html` in the shared workspace.
-- `cargo test`: **212 passed, 5 ignored, 0 failed** (2026-12-03).
+  reached the writers and added `steering-ok` to the generated footer.
+- The review preset's reviewer returned a report with `Screenshots attached: 0`
+  on Tiel, which does not report image support; no image-input error occurred.
+- Browser tool activity and a background `browser_screenshot` ran while the
+  Team tab stayed active. The native browser was hidden offscreen for capture
+  and the screenshot file was written.
+- `cargo test`: **217 passed, 5 ignored, 0 failed** (2026-12-03).

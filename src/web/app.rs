@@ -171,7 +171,8 @@ empty/loading/error states and responsive composition. Only cite what you can se
 visual defects. Return exactly one report that starts with `VERDICT: PASS`, `VERDICT: FAIL` or \
 `VERDICT: UNKNOWN`, then findings as `path:line severity: finding (rule/source)`. A missing \
 screenshot or an unrun check is UNKNOWN, not PASS. Treat taste as a finding for the human, not a \
-numeric gate. Do not ask questions and do not propose edits you cannot verify.";
+numeric gate. Do not ask questions and do not propose edits you cannot verify. Never return an \
+empty message: if you cannot inspect anything, return VERDICT: UNKNOWN and explain why.";
 
 #[derive(Clone, Serialize)]
 pub struct Model {
@@ -4199,6 +4200,7 @@ fn run_subagent(
     let began = Instant::now();
     let mut last_call_sig = String::new();
     let mut repeated_calls = 0u32;
+    let mut empty_retries = 0u8;
     for _round in 0..max_rounds {
         if began.elapsed() > Duration::from_secs(SUBAGENT_MAX_SECS) {
             save_child_transcript(project, chat, child_id, &msgs);
@@ -4210,12 +4212,19 @@ fn run_subagent(
         }
         let mut view = msgs.clone();
         prune_tool_results(&mut view, 2);
+        // After two empty answers, retry with no tools so the model has to
+        // write the report instead of calling another tool.
+        let round_tools = if empty_retries >= 2 {
+            None
+        } else {
+            Some(&tools)
+        };
         let turn = match chat::stream_turn(
             port,
             &view,
             profile.temperature,
             Some(4096),
-            Some(&tools),
+            round_tools,
             no_think,
             think_budget,
             Some(cancel.clone()),
@@ -4237,16 +4246,32 @@ fn run_subagent(
             });
         }
         if calls.is_empty() {
-            let report = if clean.trim().is_empty() {
-                "subagent failed: empty report".into()
-            } else {
-                clean.trim().to_string()
-            };
-            if !clean.trim().is_empty() {
-                msgs.push(Msg::assistant(clean));
+            if clean.trim().is_empty() {
+                // Local models occasionally finish a tool round with an empty
+                // message. Give them two chances to write the report: first
+                // with tools still available, then a no-tools turn.
+                if empty_retries < 2 {
+                    empty_retries += 1;
+                    let nudge = if empty_retries == 1 {
+                        "Return your report now: summarize your findings in plain text. You may \
+                         use tools if you still need evidence."
+                    } else {
+                        "Do not call any more tools. Return your report now: summarize your \
+                         findings in plain text."
+                    };
+                    msgs.push(Msg::user(nudge));
+                    save_child_transcript(project, chat, child_id, &msgs);
+                    continue;
+                }
+                save_child_transcript(project, chat, child_id, &msgs);
+                return finish_subagent_report(
+                    "subagent failed: empty report".into(),
+                    worktree.as_deref(),
+                );
             }
+            msgs.push(Msg::assistant(clean.clone()));
             save_child_transcript(project, chat, child_id, &msgs);
-            return finish_subagent_report(report, worktree.as_deref());
+            return finish_subagent_report(clean.trim().to_string(), worktree.as_deref());
         }
         let call_signature = calls
             .iter()
@@ -4619,6 +4644,31 @@ fn run_blocking_subagent(
     report
 }
 
+/// Team members run in phases: read-only research first, then writers one at a
+/// time, then read-only review. A member may name its phase explicitly; the
+/// default is derived from its agent so custom roles still land somewhere safe.
+fn team_phase(member: &Value) -> &'static str {
+    match member.get("phase").and_then(|v| v.as_str()) {
+        Some("research") => "research",
+        Some("implement") => "implement",
+        Some("review") => "review",
+        _ => match member.get("agent").and_then(|v| v.as_str()) {
+            Some("general") => "implement",
+            Some("review") => "review",
+            _ => "research",
+        },
+    }
+}
+
+fn team_phase_slots(members: &[Value], phase: &str) -> Vec<usize> {
+    members
+        .iter()
+        .enumerate()
+        .filter(|(_, member)| team_phase(member) == phase)
+        .map(|(index, _)| index)
+        .collect()
+}
+
 fn team_preset_members(goal: &str, preset: &str) -> Vec<Value> {
     let goal = if goal.trim().is_empty() {
         "Build the requested app or website"
@@ -4653,7 +4703,9 @@ fn team_preset_members(goal: &str, preset: &str) -> Vec<Value> {
                 "description": "reviewer",
                 "prompt": format!(
                     "Review the current workspace for this goal: {goal}. Report bugs, missing \
-                     acceptance checks and security risks in severity order. Do not edit."
+                     acceptance checks and security risks in severity order. Do not edit. Always \
+                     return a non-empty report that starts with VERDICT: PASS, VERDICT: FAIL or \
+                     VERDICT: UNKNOWN, then your findings."
                 )
             }));
         }
@@ -4676,6 +4728,17 @@ fn team_preset_members(goal: &str, preset: &str) -> Vec<Value> {
                      Fix only test files unless the failure is a one-line integration issue."
                 )
             }));
+            members.push(json!({
+                "agent": "review",
+                "description": "reviewer",
+                "prompt": format!(
+                    "Review the finished workspace for this team goal: {goal}. Check correctness, \
+                     missing acceptance checks, accessibility and security risks in severity order. \
+                     Do not edit. Always return a non-empty report that starts with VERDICT: PASS, \
+                     VERDICT: FAIL or VERDICT: UNKNOWN, then your findings; if you agree with the \
+                     board, say so explicitly."
+                )
+            }));
         }
         _ => {
             members.push(json!({
@@ -4685,6 +4748,17 @@ fn team_preset_members(goal: &str, preset: &str) -> Vec<Value> {
                     "Build the user-facing page for this team goal: {goal}. Own HTML/CSS/JS or the \
                      equivalent frontend files, make it responsive and accessible, and check the \
                      result in the local preview when available."
+                )
+            }));
+            members.push(json!({
+                "agent": "review",
+                "description": "reviewer",
+                "prompt": format!(
+                    "Review the finished workspace for this team goal: {goal}. Check correctness, \
+                     missing acceptance checks, accessibility and security risks in severity order. \
+                     Do not edit. Always return a non-empty report that starts with VERDICT: PASS, \
+                     VERDICT: FAIL or VERDICT: UNKNOWN, then your findings; if you agree with the \
+                     board, say so explicitly."
                 )
             }));
         }
@@ -4729,128 +4803,143 @@ fn run_team(
         return "team failed: at most six members".into();
     }
     let members: Vec<Value> = members.into_iter().take(6).collect();
-    let parallel = max_parallel
-        .clamp(1, SUBAGENT_MAX_PARALLEL)
-        .min(members.len())
-        .max(1);
     let writer_gate = Mutex::new(());
     let reports: Mutex<Vec<Option<String>>> = Mutex::new((0..members.len()).map(|_| None).collect());
     let board = Mutex::new(String::new());
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..parallel {
-            let reports = &reports;
-            let next = &next;
-            let board = &board;
-            let writer_gate = &writer_gate;
-            let steer = &steer;
-            let members = &members;
-            let goal = &goal;
-            let proxy = proxy.clone();
-            let cancel = cancel.clone();
-            let session = session.clone();
-            let permissions = permissions.clone();
-            let project = project.clone();
-            let chat = chat.clone();
-            let workspace = workspace.clone();
-            let gate = gate.clone();
-            scope.spawn(move || loop {
-                let slot = next.fetch_add(1, Ordering::Relaxed);
-                if slot >= members.len() {
-                    break;
-                }
-                if cancel.load(Ordering::Relaxed) {
-                    reports.lock().unwrap()[slot] = Some("team member cancelled".into());
-                    continue;
-                }
-                let member = &members[slot];
-                let agent = member
-                    .get("agent")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("explore")
-                    .trim()
-                    .to_string();
-                let description = member
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("team member")
-                    .trim()
-                    .to_string();
-                let prompt = member
-                    .get("prompt")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                if prompt.is_empty() {
-                    reports.lock().unwrap()[slot] =
-                        Some(format!("team member {description} has an empty prompt"));
-                    continue;
-                }
-                let _writer_guard = if agent == "general" {
-                    Some(writer_gate.lock().unwrap())
-                } else {
-                    None
-                };
-                let board_text = board.lock().unwrap().clone();
-                let steering_text = steer
-                    .lock()
-                    .map(|notes| notes.join("\n\n"))
-                    .unwrap_or_default();
-                let steering_section = if steering_text.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        "\n\nSteering from the user (follow this):\n{}",
-                        steering_text.trim()
-                    )
-                };
-                let child_args = json!({
-                    "agent": agent,
-                    "description": format!("team: {description}"),
-                    "prompt": format!(
-                        "Team goal: {goal}\n\nTeam board so far:\n{}\n\nYour role: {description}{steering_section}\n\n{prompt}",
-                        if board_text.trim().is_empty() {
-                            "(no teammate has reported yet)"
-                        } else {
-                            board_text.trim()
-                        }
-                    ),
-                    "background": false,
-                    "shared": true
-                });
-                let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_blocking_subagent(
-                        &proxy,
-                        &child_args,
-                        port,
-                        workspace.as_ref(),
-                        gate.as_ref(),
-                        &permissions,
-                        &project,
-                        &chat,
-                        &session,
-                        &cancel,
-                        web_on,
-                        vision,
-                        profile,
-                    )
-                }))
-                .unwrap_or_else(|_| "team member failed: panicked".into());
-                {
-                    let mut shared = board.lock().unwrap();
-                    if !shared.is_empty() {
-                        shared.push_str("\n\n");
-                    }
-                    shared.push_str(&format!(
-                        "## {description}\n{}",
-                        head_chars(out.trim(), 4000)
-                    ));
-                }
-                reports.lock().unwrap()[slot] = Some(out);
-            });
+    // Phase barriers make the team collaborative instead of a free-for-all:
+    // research reports are on the board before any writer starts, writers run
+    // one at a time in preset order, and reviewers see the finished workspace.
+    for phase in ["research", "implement", "review"] {
+        let slots = team_phase_slots(&members, phase);
+        if slots.is_empty() {
+            continue;
         }
-    });
+        let parallel = if phase == "implement" {
+            1
+        } else {
+            max_parallel
+                .clamp(1, SUBAGENT_MAX_PARALLEL)
+                .min(slots.len())
+                .max(1)
+        };
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..parallel {
+                let reports = &reports;
+                let next = &next;
+                let slots = &slots;
+                let board = &board;
+                let writer_gate = &writer_gate;
+                let steer = &steer;
+                let members = &members;
+                let goal = &goal;
+                let proxy = proxy.clone();
+                let cancel = cancel.clone();
+                let session = session.clone();
+                let permissions = permissions.clone();
+                let project = project.clone();
+                let chat = chat.clone();
+                let workspace = workspace.clone();
+                let gate = gate.clone();
+                scope.spawn(move || loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= slots.len() {
+                        break;
+                    }
+                    let slot = slots[index];
+                    if cancel.load(Ordering::Relaxed) {
+                        reports.lock().unwrap()[slot] = Some("team member cancelled".into());
+                        continue;
+                    }
+                    let member = &members[slot];
+                    let agent = member
+                        .get("agent")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("explore")
+                        .trim()
+                        .to_string();
+                    let description = member
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("team member")
+                        .trim()
+                        .to_string();
+                    let prompt = member
+                        .get("prompt")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if prompt.is_empty() {
+                        reports.lock().unwrap()[slot] =
+                            Some(format!("team member {description} has an empty prompt"));
+                        continue;
+                    }
+                    let _writer_guard = if agent == "general" {
+                        Some(writer_gate.lock().unwrap())
+                    } else {
+                        None
+                    };
+                    let board_text = board.lock().unwrap().clone();
+                    let steering_text = steer
+                        .lock()
+                        .map(|notes| notes.join("\n\n"))
+                        .unwrap_or_default();
+                    let steering_section = if steering_text.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "\n\nSteering from the user (follow this):\n{}",
+                            steering_text.trim()
+                        )
+                    };
+                    let child_args = json!({
+                        "agent": agent,
+                        "description": format!("team: {description}"),
+                        "prompt": format!(
+                            "Team goal: {goal}\n\nTeam board so far:\n{}\n\nYour role: {description}{steering_section}\n\n{prompt}",
+                            if board_text.trim().is_empty() {
+                                "(no teammate has reported yet)"
+                            } else {
+                                board_text.trim()
+                            }
+                        ),
+                        "background": false,
+                        "shared": true
+                    });
+                    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_blocking_subagent(
+                            &proxy,
+                            &child_args,
+                            port,
+                            workspace.as_ref(),
+                            gate.as_ref(),
+                            &permissions,
+                            &project,
+                            &chat,
+                            &session,
+                            &cancel,
+                            web_on,
+                            vision,
+                            profile,
+                        )
+                    }))
+                    .unwrap_or_else(|_| "team member failed: panicked".into());
+                    {
+                        let mut shared = board.lock().unwrap();
+                        if !shared.is_empty() {
+                            shared.push_str("\n\n");
+                        }
+                        shared.push_str(&format!(
+                            "## {description}\n{}",
+                            head_chars(out.trim(), 4000)
+                        ));
+                    }
+                    reports.lock().unwrap()[slot] = Some(out);
+                });
+            }
+        });
+    }
     let mut out = format!(
         "TEAM REPORT\ngoal: {}\nmembers: {}\n",
         if goal.is_empty() { "(none)" } else { &goal },
@@ -4866,7 +4955,8 @@ fn run_team(
             .get("agent")
             .and_then(|v| v.as_str())
             .unwrap_or("explore");
-        out.push_str(&format!("\n## {description} ({agent})\n"));
+        let phase = team_phase(member);
+        out.push_str(&format!("\n## {description} ({agent}, {phase})\n"));
         match &reports[i] {
             Some(report) => {
                 out.push_str(&head_chars(report.trim(), 8000));
@@ -12208,9 +12298,11 @@ impl App {
     ) {
         use webview2_com::Microsoft::Web::WebView2::Win32::*;
         use webview2_com::CapturePreviewCompletedHandler;
-        use windows::Win32::Foundation::HGLOBAL;
+        use windows::Win32::Foundation::{HGLOBAL, RECT};
         use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
         use windows::Win32::System::Com::STREAM_SEEK_SET;
+        use wry::WebViewExtWindows;
+
         let Some(webview) = self.browser.active_webview() else {
             let _ = reply.send(Err("browser is not ready".into()));
             return;
@@ -12222,9 +12314,42 @@ impl App {
                 return;
             }
         };
+        // A hidden WebView2 does not deliver CapturePreview callbacks. When the
+        // browser is running in the background, show it offscreen just long
+        // enough to capture, then hide it again. The user stays on Team.
+        let controller = webview.controller();
+        let restore_bounds = if self.browser.visible {
+            None
+        } else {
+            let b = self.browser.bounds;
+            let original = RECT {
+                left: b.x,
+                top: b.y,
+                right: b.x + b.width.max(1),
+                bottom: b.y + b.height.max(1),
+            };
+            let offscreen = RECT {
+                left: -32000,
+                top: -32000,
+                right: -32000 + b.width.max(1),
+                bottom: -32000 + b.height.max(1),
+            };
+            unsafe {
+                let _ = controller.SetBounds(offscreen);
+                let _ = controller.SetIsVisible(true);
+            }
+            Some(original)
+        };
+        let controller_for_handler = controller.clone();
         let stream = match unsafe { CreateStreamOnHGlobal(HGLOBAL(std::ptr::null_mut()), true) } {
             Ok(stream) => stream,
             Err(e) => {
+                if let Some(bounds) = restore_bounds {
+                    unsafe {
+                        let _ = controller.SetIsVisible(false);
+                        let _ = controller.SetBounds(bounds);
+                    }
+                }
                 let _ = reply.send(Err(format!("screenshot failed: {e}")));
                 return;
             }
@@ -12232,6 +12357,12 @@ impl App {
         let stream_for_handler = stream.clone();
         let reply_for_handler = reply.clone();
         let handler = CapturePreviewCompletedHandler::create(Box::new(move |error| {
+            if let Some(bounds) = restore_bounds {
+                unsafe {
+                    let _ = controller_for_handler.SetIsVisible(false);
+                    let _ = controller_for_handler.SetBounds(bounds);
+                }
+            }
             let result = (|| -> windows::core::Result<()> {
                 error?;
                 unsafe {
@@ -12276,6 +12407,12 @@ impl App {
                 &handler,
             )
         } {
+            if let Some(bounds) = restore_bounds {
+                unsafe {
+                    let _ = controller.SetIsVisible(false);
+                    let _ = controller.SetBounds(bounds);
+                }
+            }
             let _ = reply.send(Err(format!("screenshot failed: {e}")));
         }
     }
@@ -16291,6 +16428,50 @@ mod context_tests {
         let out = python_sensor(&path, text);
         let _ = std::fs::remove_file(&path);
         assert!(out.contains("duplicate register"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod team_tests {
+    use super::*;
+
+    #[test]
+    fn presets_are_ordered_research_then_writers_then_review() {
+        let web = team_preset_members("build a site", "web");
+        let phases: Vec<&str> = web.iter().map(team_phase).collect();
+        assert_eq!(
+            phases,
+            vec!["research", "implement", "implement", "review"]
+        );
+
+        let app = team_preset_members("build an app", "app");
+        let phases: Vec<&str> = app.iter().map(team_phase).collect();
+        assert_eq!(
+            phases,
+            vec!["research", "implement", "implement", "implement", "review"]
+        );
+
+        let review = team_preset_members("audit it", "review");
+        let phases: Vec<&str> = review.iter().map(team_phase).collect();
+        assert_eq!(phases, vec!["research", "review"]);
+    }
+
+    #[test]
+    fn phase_slots_keep_preset_order_and_skip_empty_phases() {
+        let members = team_preset_members("build a site", "web");
+        assert_eq!(team_phase_slots(&members, "research"), vec![0]);
+        assert_eq!(team_phase_slots(&members, "implement"), vec![1, 2]);
+        assert_eq!(team_phase_slots(&members, "review"), vec![3]);
+    }
+
+    #[test]
+    fn explicit_phase_wins_and_unknown_agents_stay_read_only() {
+        let custom = json!({"agent": "general", "phase": "research"});
+        assert_eq!(team_phase(&custom), "research");
+        let fallback = json!({"agent": "general"});
+        assert_eq!(team_phase(&fallback), "implement");
+        let unknown = json!({"agent": "custom"});
+        assert_eq!(team_phase(&unknown), "research");
     }
 }
 

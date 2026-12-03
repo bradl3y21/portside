@@ -102,6 +102,11 @@
     if (page === "chat") {
       fitCat();
       if (!sidePanel.hidden && state.panelTab === "browser") showBrowser();
+    } else {
+      // The browser is a native child window, so hiding the Chat page does not
+      // hide it. Keep it in the background; browser tools still run, and the
+      // panel reappears when the user returns to Chat.
+      hideBrowser();
     }
     if (page === "team") {
       renderTeamChat();
@@ -149,7 +154,8 @@
   }
 
   function browserBounds() {
-    if (!sidePanel || sidePanel.hidden || state.panelTab !== "browser") {
+    const chatPage = document.querySelector('.page[data-page="chat"]');
+    if (!chatPage || chatPage.hidden || !sidePanel || sidePanel.hidden || state.panelTab !== "browser") {
       if (browserReady) ipc("browser_hide").catch(() => {});
       return;
     }
