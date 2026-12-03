@@ -18,7 +18,7 @@ tools, not an IDE.
 - Latest release: **v0.6.0** —
   `https://github.com/bradl3y21/portside/releases/tag/v0.6.0`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `30245ee`; public commit: `TBD`.
+- Source commit: `30245ee`; public commit: `4616cac`.
 - `cargo test`: **261 passed, 5 ignored, 0 failed**.
 - Context engine: **16 Python tests passed** (v2 project: 23/23, not yet merged).
 - Binary: **14,252,544 bytes (13.59 MiB)** of a **30 MB** budget.
@@ -270,6 +270,8 @@ path was verified with HTTP zip downloads.
 
 Public commits (clean snapshot):
 
+- `4616cac` run team writers in parallel with server slots;
+- `b0d67df` docs: record the team summary release;
 - `77804d8` long-run team budgets and a durable completion summary;
 - `75a1fc2` harden the team-built context engine to 16 tests;
 - `96886c9` task budgets, owned-file writer guard, Edge0 planning handoff and
