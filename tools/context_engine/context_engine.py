@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import os
+import threading
 from dataclasses import dataclass, asdict
 
 
@@ -88,38 +89,75 @@ class TeamBoardEntry:
     created: int = 0
 
 
-def select_context(items, max_tokens, pinned_ids=()):
+def _query_score(item, query):
+    """Relevance of an item to a query string.
+
+    Counts query words that appear in ``item.text`` (word overlap) plus query
+    words that match one of ``item.tags``. This lets a query such as ``"ui"``
+    rank a tagged item above a higher-importance item whose text lacks the term.
+    """
+    if not query:
+        return 0
+    text_words = set(item.text.lower().split())
+    query_words = query.lower().split()
+    item_tags = {str(t).lower() for t in item.tags}
+    return (
+        sum(1 for w in query_words if w in text_words)
+        + sum(1 for w in query_words if w in item_tags)
+    )
+
+
+def _tag_score(item, wanted_tags):
+    """Number of ``item.tags`` that match the wanted tag set."""
+    if not wanted_tags:
+        return 0
+    item_tags = set(item.tags)
+    return sum(1 for t in wanted_tags if t in item_tags)
+
+
+def select_context(items, max_tokens, pinned_ids=(), query="", wanted_tags=()):
     """Choose a subset of ``items`` for a model request.
 
-    Never exceeds ``max_tokens``; pinned items first; then highest importance,
-    newest ``created``, stable input order; dedupe identical ``text``; return in
-    original input order.
+    Never exceeds ``max_tokens``; pinned items first; then relevance (query word
+    overlap and tag matches) when ``query``/``wanted_tags`` are provided, then
+    highest importance, newest ``created``, stable input order; dedupe identical
+    ``text``; return in original input order.
     """
     indexed = list(enumerate(items))
+    query = query or ""
+    wanted_tags = tuple(wanted_tags)
 
     def sort_key(entry):
         _idx, item = entry
-        return (-item.importance, item.created, _idx)
+        relevance = _query_score(item, query) + _tag_score(item, wanted_tags)
+        return (-relevance, -item.importance, item.created, _idx)
 
+    # Pinned items first (in input order), then the rest by relevance/importance.
+    # Combine so pinned items keep their original input order while the remaining
+    # pass still runs in sorted order.
     ordered = sorted(indexed, key=sort_key)
+    pinned = [e for e in ordered if e[1].id in pinned_ids]
+    rest = [e for e in ordered if e[1].id not in pinned_ids]
+    ordered = pinned + rest
 
     chosen = []
     seen_texts = set()
     used = 0
 
     # Pinned first (in input order).
-    for idx, item in indexed:
-        if item.id in pinned_ids:
-            if (
-                item.tokens <= max_tokens
-                and used + item.tokens <= max_tokens
-                and item.text not in seen_texts
-            ):
-                chosen.append((idx, item))
-                seen_texts.add(item.text)
-                used += item.tokens
+    for idx, item in ordered:
+        if item.id not in pinned_ids:
+            continue
+        if (
+            item.tokens <= max_tokens
+            and used + item.tokens <= max_tokens
+            and item.text not in seen_texts
+        ):
+            chosen.append((idx, item))
+            seen_texts.add(item.text)
+            used += item.tokens
 
-    # Remaining candidates by importance, created desc, input order.
+    # Remaining candidates by relevance/importance order (pinned already taken).
     for idx, item in ordered:
         if item.id in pinned_ids:
             continue
@@ -138,16 +176,18 @@ def select_context(items, max_tokens, pinned_ids=()):
     return [item for _idx, item in chosen]
 
 
-def render_board(entries, task=None, dependencies=(), max_tokens=240) -> str:
+def render_board(entries, task=None, dependencies=(), task_files=(), max_tokens=240) -> str:
     """Render a compact shared board for one task prompt."""
     if not entries:
         return "(no board context)"
 
     dep_set = set(dependencies)
-    task_files = set()
+    explicit_files = set(task_files)
+    derived_files = set()
     for e in entries:
         if e.task == task:
-            task_files.update(e.files)
+            derived_files.update(e.files)
+    task_files = set(explicit_files) | derived_files
 
     def sort_key(entry):
         if entry.task in dep_set:
@@ -189,21 +229,42 @@ def render_board(entries, task=None, dependencies=(), max_tokens=240) -> str:
 
 
 class ContextStore:
-    """Persist context items and board entries as JSON Lines."""
+    """Persist context items and board entries as JSON Lines.
+
+    Item text and board summaries are stored as blobs keyed by their SHA-256
+    digest; the JSONL records carry ``text_hash`` / ``summary_hash`` instead of
+    the full text. Old records with inline ``text`` / ``summary`` still load.
+    """
 
     def __init__(self, root: str) -> None:
         self.root = root
         self.items_path = os.path.join(root, "items.jsonl")
         self.board_path = os.path.join(root, "board.jsonl")
+        self.blobs = BlobStore(os.path.join(root, "blobs"))
+        self._lock = threading.Lock()
         os.makedirs(root, exist_ok=True)
 
+    @staticmethod
+    def _digest(text: str) -> str:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
     def append_item(self, item) -> None:
-        with open(self.items_path, "a") as fh:
-            fh.write(json.dumps(asdict(item)) + "\n")
+        with self._lock:
+            digest = self.blobs.put(item.text.encode("utf-8"))
+            record = asdict(item)
+            record["text_hash"] = digest
+            record.pop("text", None)
+            with open(self.items_path, "a") as fh:
+                fh.write(json.dumps(record) + "\n")
 
     def append_board(self, entry) -> None:
-        with open(self.board_path, "a") as fh:
-            fh.write(json.dumps(asdict(entry)) + "\n")
+        with self._lock:
+            digest = self.blobs.put(entry.summary.encode("utf-8"))
+            record = asdict(entry)
+            record["summary_hash"] = digest
+            record.pop("summary", None)
+            with open(self.board_path, "a") as fh:
+                fh.write(json.dumps(record) + "\n")
 
     def load_items(self):
         items = []
@@ -216,11 +277,12 @@ class ContextStore:
                     continue
                 try:
                     data = json.loads(line)
+                    text = self._load_blob_text(data)
                     items.append(
                         ContextItem(
                             id=data["id"],
                             role=data["role"],
-                            text=data["text"],
+                            text=text,
                             importance=data.get("importance", 0),
                             tags=tuple(data.get("tags", ())),
                             created=data.get("created", 0),
@@ -242,12 +304,13 @@ class ContextStore:
                     continue
                 try:
                     data = json.loads(line)
+                    summary = self._load_blob_summary(data)
                     entries.append(
                         TeamBoardEntry(
                             task=data["task"],
                             owner=data["owner"],
                             phase=data["phase"],
-                            summary=data["summary"],
+                            summary=summary,
                             files=tuple(data.get("files", ())),
                             evidence=tuple(data.get("evidence", ())),
                             created=data.get("created", 0),
@@ -256,6 +319,75 @@ class ContextStore:
                 except (json.JSONDecodeError, KeyError, TypeError):
                     continue
         return entries
+
+    def _load_blob_text(self, data: dict) -> str:
+        """Rehydrate item text from a blob, falling back to inline ``text``."""
+        digest = data.get("text_hash")
+        if digest:
+            try:
+                return self.blobs.get(digest).decode("utf-8")
+            except (KeyError, ValueError):
+                pass
+        return data.get("text", "")
+
+    def _load_blob_summary(self, data: dict) -> str:
+        """Rehydrate board summary from a blob, falling back to inline ``summary``."""
+        digest = data.get("summary_hash")
+        if digest:
+            try:
+                return self.blobs.get(digest).decode("utf-8")
+            except (KeyError, ValueError):
+                pass
+        return data.get("summary", "")
+
+    def _referenced_hashes(self):
+        referenced = set()
+        if os.path.exists(self.items_path):
+            with open(self.items_path) as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        data = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if data.get("text_hash"):
+                        referenced.add(data["text_hash"])
+        if os.path.exists(self.board_path):
+            with open(self.board_path) as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        data = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if data.get("summary_hash"):
+                        referenced.add(data["summary_hash"])
+        return referenced
+
+    def gc(self) -> int:
+        """Remove blobs not referenced by any item or board entry.
+
+        Returns the number of blob files removed.
+        """
+        referenced = self._referenced_hashes()
+        removed = 0
+        blob_dir = self.blobs.root
+        if not os.path.isdir(blob_dir):
+            return removed
+        for name in os.listdir(blob_dir):
+            if name.startswith("."):
+                continue
+            path = os.path.join(blob_dir, name)
+            if not os.path.isfile(path):
+                continue
+            if name not in referenced:
+                os.remove(path)
+                removed += 1
+        return removed
 
     def compact_items(self) -> int:
         items = self.load_items()
@@ -271,17 +403,29 @@ class ContextStore:
         tmp = self.items_path + ".tmp"
         with open(tmp, "w") as fh:
             for item in kept:
-                fh.write(json.dumps(asdict(item)) + "\n")
+                digest = self.blobs.put(item.text.encode("utf-8"))
+                record = asdict(item)
+                record["text_hash"] = digest
+                record.pop("text", None)
+                fh.write(json.dumps(record) + "\n")
         os.replace(tmp, self.items_path)
         return removed
 
     def stats(self) -> dict:
         items_bytes = os.path.getsize(self.items_path) if os.path.exists(self.items_path) else 0
         board_bytes = os.path.getsize(self.board_path) if os.path.exists(self.board_path) else 0
+        blob_bytes = 0
+        blob_dir = self.blobs.root
+        if os.path.isdir(blob_dir):
+            for name in os.listdir(blob_dir):
+                path = os.path.join(blob_dir, name)
+                if os.path.isfile(path) and not name.startswith("."):
+                    blob_bytes += os.path.getsize(path)
         return {
             "items": len(self.load_items()),
             "board": len(self.load_board()),
             "bytes": items_bytes + board_bytes,
+            "blob_bytes": blob_bytes,
         }
 
 

@@ -344,6 +344,33 @@ pub fn workspace_tool() -> serde_json::Value {
         {
             "type": "function",
             "function": {
+                "name": "apply_patch",
+                "description": "Apply several exact old/new replacements to one file atomically. Prefer this over rewriting a large file: send only the hunks that change. Read the file first; each old block must occur exactly once. The user sees the diff and must approve it.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Workspace-relative path"},
+                        "base_hash": {"type": "string", "description": "Optional sha256 from read"},
+                        "edits": {
+                            "type": "array",
+                            "description": "Ordered exact replacements",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "old": {"type": "string", "description": "Exact current text, once"},
+                                    "new": {"type": "string", "description": "Replacement text"}
+                                },
+                                "required": ["old", "new"]
+                            }
+                        }
+                    },
+                    "required": ["path", "edits"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "shell",
                 "description": "Run a command in cmd.exe in the workspace and return its exit code and capped output. Use it to inspect the environment, run tests, builds and git. The user sees and approves the exact command first.",
                 "parameters": {
@@ -1959,6 +1986,28 @@ pub fn stream_to_stdout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_tools_include_apply_patch() {
+        let tool = workspace_tool();
+        let names: Vec<&str> = tool
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"apply_patch"));
+        let patch = tool
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["function"]["name"] == "apply_patch")
+            .unwrap();
+        assert_eq!(
+            patch["function"]["parameters"]["required"][1],
+            "edits"
+        );
+    }
 
     #[test]
     fn no_think_adds_the_chat_template_switch() {

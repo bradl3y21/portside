@@ -7,6 +7,11 @@ interaction lives in the **Team** tab: the chat transcript and composer, the
 start form, the live member board and per-member reports. The Chat tab remains
 for ordinary coding and conversation.
 
+The current implementation is a durable task graph, not yet the full redesign.
+For the research-backed plan — one accountable writer, read-only scouts, task
+contracts, patch-first tools, host-run acceptance checks, a clean-context
+reviewer and an eval harness — see `docs/TEAM-IMPROVEMENTS.md`.
+
 ## Start one
 
 Open the **Team** tab and type a goal in the start form, or send:
@@ -272,6 +277,13 @@ the board and steering stay together.
   `n_ctx 102400`. Gate and review both passed.
 - Parallel-batch policy, team slot settings, the slot restore, planner JSON
   repair and worktree apply/commit each have deterministic tests.
-- `cargo test`: **261 passed, 5 ignored, 0 failed**; shipped context engine:
-  **16 Python tests passed**; v2 run project: **23/23** (awaiting audit/port)
-  (2026-12-03).
+- Team harness (P0/P1): test files are locked for writers, the project gate runs
+  after every isolated writer, no-op worktrees and shared writers fail and
+  retry, oversized writes are rejected, `apply_patch` is offered, the reviewer
+  gets a clean diff packet, and `feature_list.json` / `progress.json` track the
+  run. Failure codes and adaptive retry budgets are shown in the Team tab.
+- Headless: `llm-client team <project> <workspace> <preset> <goal...> --port N`
+  runs the durable scheduler against an already-running server. Smoke runs:
+  shared workspace 34s and worktrees 49s, both 6/6 with gate/review PASS.
+- `cargo test`: **282 passed, 5 ignored, 0 failed**; shipped context engine:
+  **v2, 23 Python tests passed** (2026-12-03).

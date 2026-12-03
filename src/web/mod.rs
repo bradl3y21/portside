@@ -437,6 +437,22 @@ fn send_events(webview: &WebView, events: &[app::Event]) {
     }
 }
 
+/// Headless team entry point for the `team` CLI. The event loop is kept alive
+/// for the proxy but never run; UI events are queued and discarded.
+pub fn team_cli(
+    project: &str,
+    workspace: &str,
+    preset: &str,
+    goal: &str,
+    port: u16,
+) -> Result<(), String> {
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+    let result = app::headless_team(proxy, project, workspace, preset, goal, port);
+    drop(event_loop);
+    result
+}
+
 pub fn run(
     _model_flag: Option<PathBuf>,
     autostart: bool,

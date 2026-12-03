@@ -63,20 +63,28 @@ a naive shared pipe will look parallel in the UI and serialize in the tool.
 
 ## Proposed `rea` team preset
 
-### Wiring gap today
+### Wiring gap
 
-REA is currently exposed to the **parent chat** as `mcp__rea__*` tools. Team
-subagents get read/grep/web/docs, not MCP tools, so adding a preset alone will
-not let them call REA. P0 needs one of:
+REA is exposed as `mcp__rea__*` tools. Team subagents originally got only
+read/grep/web/docs, not MCP tools, so a `rea` preset alone could not call REA.
 
-- a per-task MCP allowlist that passes the read-only `mcp__rea__*` tools to the
-  child, or
-- a host-side REA broker that executes tool calls for children and returns
-  evidence IDs.
+The per-task allowlist prototype is now implemented: a plan can use
+`"agent":"rea"` on a research or verify task, and the REA scout receives the
+read-only `mcp__rea__*` schemas plus read/grep. The project must allow MCP and
+list the server:
 
-The broker is the better long-term shape because it can queue calls, cache by
-target hash + tool + arguments and keep large evidence out of prompts. The
-allowlist is the fastest prototype.
+```json
+{
+  "permissions": {
+    "mcp": "allow",
+    "mcp_servers": ["rea"]
+  }
+}
+```
+
+This is the fastest path. The host-side broker is still the better long-term
+shape because it can queue calls, cache by target hash + tool + arguments and
+keep large evidence out of prompts.
 
 Phases, reusing the existing research -> implement -> review machinery:
 

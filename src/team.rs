@@ -171,6 +171,17 @@ impl TeamTask {
         self.phase == Phase::Implement || self.phase == Phase::Fix
     }
 
+    /// The most recent host-classified failure code, stored in evidence so old
+    /// run files remain compatible.
+    pub fn failure_code(&self) -> String {
+        self.evidence
+            .iter()
+            .rev()
+            .find_map(|entry| entry.strip_prefix("failure:").map(str::trim))
+            .unwrap_or("")
+            .to_string()
+    }
+
     /// Resolve the task budget. Writers get the longest window because they
     /// edit and test; planners, researchers and reviewers are bounded tighter.
     pub fn budget(&self) -> (u64, u32) {
@@ -252,6 +263,114 @@ pub fn file_sets_overlap(a: &[String], b: &[String]) -> bool {
     })
 }
 
+/// Test files are the acceptance contract. A team writer may not own or edit
+/// them; test-only work needs an explicit separate task type. Match common
+/// Python, Rust, JS/TS and Go conventions.
+pub fn is_test_path(path: &str) -> bool {
+    let path = path.replace('\\', "/").to_ascii_lowercase();
+    let base = path.rsplit('/').next().unwrap_or(&path);
+    base.starts_with("test_")
+        || base.ends_with("_test.py")
+        || base.ends_with("_test.rs")
+        || base.ends_with("_test.go")
+        || base.ends_with(".test.js")
+        || base.ends_with(".test.ts")
+        || base.ends_with(".spec.js")
+        || base.ends_with(".spec.ts")
+        || path.starts_with("tests/")
+        || path.contains("/tests/")
+        || path.contains("/__tests__/")
+}
+
+/// A lightweight content snapshot of the workspace, used to verify a
+/// shared-workspace writer actually changed its owned files and did not touch
+/// tests. Worktree writers are checked from their git diff instead.
+#[derive(Clone, Debug, Default)]
+pub struct WorkspaceSnapshot {
+    files: HashMap<String, String>,
+}
+
+impl WorkspaceSnapshot {
+    pub fn changed_tests(&self, after: &Self) -> Vec<String> {
+        let mut changed = Vec::new();
+        for (path, hash) in &after.files {
+            if !is_test_path(path) {
+                continue;
+            }
+            if self.files.get(path) != Some(hash) {
+                changed.push(path.clone());
+            }
+        }
+        changed.sort();
+        changed
+    }
+
+    pub fn owned_changed(&self, after: &Self, owned: &[String]) -> bool {
+        if owned.is_empty() {
+            return self.files != after.files;
+        }
+        let owned: Vec<String> = owned.iter().map(|file| normalize_owned_file(file)).collect();
+        let matches = |path: &str| {
+            let path = normalize_owned_file(path);
+            owned
+                .iter()
+                .any(|file| path == *file || path.ends_with(&format!("/{file}")))
+        };
+        self.files.iter().any(|(path, hash)| {
+            matches(path) && after.files.get(path) != Some(hash)
+        }) || after
+            .files
+            .iter()
+            .any(|(path, _)| matches(path) && !self.files.contains_key(path))
+    }
+}
+
+fn collect_snapshot_files(root: &Path, prefix: &str, out: &mut HashMap<String, String>) {
+    if out.len() >= 1000 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= 1000 {
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if matches!(
+            name.as_str(),
+            "target" | "node_modules" | "dist" | "build" | "__pycache__" | "venv" | ".venv"
+        ) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let rel = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if meta.is_dir() {
+            collect_snapshot_files(&path, &rel, out);
+        } else if meta.is_file() && meta.len() <= 2_000_000 {
+            if let Ok(hash) = crate::workspace::hash_file(&path) {
+                out.insert(rel, hash);
+            }
+        }
+    }
+}
+
+pub fn workspace_snapshot(root: &Path) -> WorkspaceSnapshot {
+    let mut files = HashMap::new();
+    collect_snapshot_files(root, "", &mut files);
+    WorkspaceSnapshot { files }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TeamRun {
     pub id: String,
@@ -260,6 +379,10 @@ pub struct TeamRun {
     pub goal: String,
     pub preset: String,
     pub workspace: String,
+    /// Commit captured before the first task. The clean-context reviewer gets
+    /// the diff from here, not the writers' accumulated board.
+    #[serde(default)]
+    pub base_commit: String,
     #[serde(default)]
     pub status: RunStatus,
     pub created: u64,
@@ -295,6 +418,10 @@ pub struct TeamRun {
     pub board: Vec<BoardEntry>,
     #[serde(default)]
     pub gate: String,
+    /// Host-run acceptance command captured from the project gate at start.
+    /// Every isolated writer is checked against it before it is marked Done.
+    #[serde(default)]
+    pub acceptance: Option<crate::project_config::GateConfig>,
     #[serde(default)]
     pub gate_pending: bool,
     #[serde(default)]
@@ -343,6 +470,7 @@ impl TeamRun {
             goal: goal.trim().to_string(),
             preset: preset.to_string(),
             workspace: workspace.to_string(),
+            base_commit: String::new(),
             status: RunStatus::Planning,
             created: now,
             updated: now,
@@ -356,6 +484,7 @@ impl TeamRun {
             isolate_writers: false,
             board: Vec::new(),
             gate: String::new(),
+            acceptance: None,
             gate_pending: false,
             gate_passed: false,
             review: String::new(),
@@ -541,6 +670,7 @@ impl TeamRun {
         if let Some(task) = self.task_mut(id) {
             task.status = TaskStatus::Done;
             task.report = report.trim().to_string();
+            task.evidence.retain(|entry| !entry.starts_with("failure:"));
             task.evidence.extend(evidence);
             task.finished = now;
             writer = task.is_writer();
@@ -567,8 +697,31 @@ impl TeamRun {
 
     /// A failed attempt either returns to Pending for a bounded retry or
     /// blocks the task and the run. The caller saves after every call.
-    pub fn fail_task(&mut self, id: &str, report: &str) {
+    pub fn skip_task(&mut self, id: &str, reason: &str) {
         let now = store::now();
+        let mut entry = None;
+        if let Some(task) = self.task_mut(id) {
+            task.status = TaskStatus::Skipped;
+            task.report = reason.trim().to_string();
+            task.finished = now;
+            task.evidence.push(format!("skipped: {}", head_chars(reason, 600)));
+            entry = Some(BoardEntry {
+                task: task.id.clone(),
+                phase: task.phase,
+                owner: task.owner.clone(),
+                summary: head_chars(reason, 2400),
+                files: task.files.clone(),
+                evidence: vec!["skipped: gate already green".into()],
+                at: now,
+            });
+        }
+        if let Some(entry) = entry {
+            self.board.push(entry);
+        }
+        self.updated = now;
+    }
+
+    pub fn fail_task(&mut self, id: &str, report: &str) {        let now = store::now();
         let max = self.max_attempts();
         let max_failures = self.budget.max_consecutive_failures.max(1);
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
@@ -651,6 +804,21 @@ impl TeamRun {
         }
         if !self.last_error.trim().is_empty() {
             out.push_str(&format!("Reason: {}\n", self.last_error.trim()));
+        }
+        let failures: Vec<String> = self
+            .tasks
+            .iter()
+            .filter_map(|task| {
+                let code = task.failure_code();
+                if code.is_empty() {
+                    None
+                } else {
+                    Some(format!("{} ({code})", task.id))
+                }
+            })
+            .collect();
+        if !failures.is_empty() {
+            out.push_str(&format!("Failures: {}\n", failures.join(", ")));
         }
         if !changed.trim().is_empty() {
             out.push_str("\nChanged files:\n");
@@ -1022,6 +1190,16 @@ impl TeamRun {
                 }
             }
         }
+        for task in &self.tasks {
+            if task.is_writer() {
+                if let Some(file) = task.files.iter().find(|file| is_test_path(file)) {
+                    return Err(format!(
+                        "writer {} owns test file {}; test files are read-only acceptance",
+                        task.id, file
+                    ));
+                }
+            }
+        }
         let mut by_id: HashMap<&str, &TeamTask> = HashMap::new();
         for task in &self.tasks {
             by_id.insert(task.id.as_str(), task);
@@ -1172,7 +1350,8 @@ pub fn plan_task(goal: &str) -> TeamTask {
 pub fn replan_prompt(goal: &str, review: &str, existing: &[String]) -> String {
     format!(
         "You are the replanner for a long-horizon Portside team. The planned tasks are complete \
-         and the reviewer passed. Read the goal, the last review and the board.\n\nGoal: {goal}\n\n\
+         and the reviewer passed. Use the supplied goal, last review, board and existing ids; you \
+         have no tools.\n\nGoal: {goal}\n\n\
          Last review:\n{}\n\nExisting task ids: {}\n\nReturn ONE compact JSON object and nothing \
          else:\n{{\"tasks\":[]}} when the goal is fully met, or\n\
          {{\"tasks\":[{{\"id\":\"r1\",\"title\":\"short title\",\"phase\":\"research|implement|review|verify|fix\",\"agent\":\"explore|general|review\",\"depends_on\":[\"t1\"],\"files\":[\"path\"]}}]}}\n\n\
@@ -1191,16 +1370,20 @@ pub fn replan_prompt(goal: &str, review: &str, existing: &[String]) -> String {
 
 pub fn planner_prompt(goal: &str) -> String {
     format!(
-        "You are the planner for a long-horizon Portside team. Inspect the workspace first, then \
-         return ONE compact JSON object and nothing else.\n\nGoal: {goal}\n\nJSON shape:\n\
+        "You are the planner for a long-horizon Portside team. Use the workspace map and planning \
+         notes supplied in this request; you have no tools. Return ONE compact JSON object and \
+         nothing else.\n\nGoal: {goal}\n\nJSON shape:\n\
          {{\"tasks\":[{{\"id\":\"t1\",\"title\":\"short title\",\"phase\":\"research|implement|review|verify|fix\",\"agent\":\"explore|general|review\",\"depends_on\":[\"t0\"],\"files\":[\"path\"]}}]}}\n\nRules:\n\
          - Return 4 to 12 tasks. Use unique ids t1..tN; never use \"plan\" as a task id.\n\
          - depends_on may only name ids in this plan, and must not form a cycle.\n\
          - Use explore for read-only research, general for writes, review for the final verdict.\n\
-         - Writers must name the files they own and must not overlap another writer.\n\
+         - Use rea only for read-only reverse-engineering tasks; it exposes the mcp__rea__ tools.\n\
+         - Writers must name the files they own and must not overlap another writer. Never give a \
+           writer a test file; test files are read-only acceptance.\n\
          - The final review task must depend on every writer.\n\
          - Do NOT include prompt, acceptance, owner or prose fields; the host writes them.\n\
          - Keep titles under 80 characters. If the JSON would get long, use fewer tasks.\n\
+         - If the planning notes are insufficient, add a read-only research task instead of guessing.\n\
          - Never truncate the JSON; an incomplete object is rejected.\n\
          - Do not edit files."
     )
@@ -1289,7 +1472,18 @@ pub fn parse_plan(report: &str, goal: &str) -> Vec<TeamTask> {
             _ => Phase::Implement,
         };
         let agent = match phase {
-            Phase::Research | Phase::Verify => "explore".to_string(),
+            Phase::Research | Phase::Verify => {
+                let requested = item
+                    .get("agent")
+                    .and_then(|agent| agent.as_str())
+                    .map(str::trim)
+                    .unwrap_or("explore");
+                if requested.eq_ignore_ascii_case("rea") {
+                    "rea".to_string()
+                } else {
+                    "explore".to_string()
+                }
+            }
             Phase::Review => "review".to_string(),
             Phase::Implement | Phase::Fix => item
                 .get("agent")
@@ -1412,8 +1606,9 @@ fn synthesized_prompt(phase: Phase, title: &str, goal: &str, files: &[String]) -
              with VERDICT: PASS, VERDICT: FAIL or VERDICT: UNKNOWN, then findings."
         ),
         Phase::Verify => format!(
-            "Verify {title} for this team goal: {goal}. Inspect the result, run the narrowest \
-             check when available, and report exact paths, commands and results. Do not edit."
+            "Verify {title} for this team goal: {goal}. Inspect the result and the host gate/evidence. \
+             You are read-only and have no shell; do not claim to run a command. Report exact paths \
+             and what the gate output shows. Do not edit."
         ),
         Phase::Fix => format!(
             "Fix {title} for this team goal: {goal}.{owned} Run the narrowest check and report the \
@@ -1831,6 +2026,134 @@ pub fn recover(project: &str) -> Vec<TeamRun> {
     out
 }
 
+impl TeamRun {
+    /// Compact feature/progress summary injected into every task prompt. The
+    /// full ledger is written beside the run state for inspection.
+    pub fn ledger_summary(&self) -> String {
+        let total = self.tasks.len();
+        let done = self
+            .tasks
+            .iter()
+            .filter(|task| matches!(task.status, TaskStatus::Done | TaskStatus::Skipped))
+            .count();
+        let running = self
+            .tasks
+            .iter()
+            .filter(|task| task.status == TaskStatus::Running)
+            .count();
+        let blocked = self
+            .tasks
+            .iter()
+            .filter(|task| task.status == TaskStatus::Blocked)
+            .count();
+        let next: Vec<&str> = self
+            .tasks
+            .iter()
+            .filter(|task| task.status == TaskStatus::Pending)
+            .take(4)
+            .map(|task| task.id.as_str())
+            .collect();
+        format!(
+            "Feature ledger: {done}/{total} done, {running} running, {blocked} blocked.{}",
+            if next.is_empty() {
+                String::new()
+            } else {
+                format!(" Next: {}.", next.join(", "))
+            }
+        )
+    }
+}
+
+fn first_line(text: &str) -> String {
+    text.lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+/// Write the feature list and progress view beside the run state. These are
+/// intentionally outside the workspace: writing them into the user's repo would
+/// make the main tree dirty and break worktree apply.
+fn write_ledger_at(dir: &Path, run: &TeamRun) {
+    let ledger_dir = dir.join("ledgers");
+    if fs::create_dir_all(&ledger_dir).is_err() {
+        return;
+    }
+    let features: Vec<serde_json::Value> = run
+        .tasks
+        .iter()
+        .map(|task| {
+            serde_json::json!({
+                "id": task.id,
+                "title": task.title,
+                "phase": phase_name(task.phase),
+                "owner": task.owner,
+                "status": task_status_name(task.status),
+                "passes": matches!(task.status, TaskStatus::Done | TaskStatus::Skipped),
+                "attempts": task.attempts,
+                "depends_on": task.depends_on,
+                "files": task.files,
+                "evidence": task.evidence,
+                "report": head_chars(task.report.trim(), 500),
+            })
+        })
+        .collect();
+    let done = run
+        .tasks
+        .iter()
+        .filter(|task| matches!(task.status, TaskStatus::Done | TaskStatus::Skipped))
+        .count();
+    let running: Vec<&str> = run
+        .tasks
+        .iter()
+        .filter(|task| task.status == TaskStatus::Running)
+        .map(|task| task.id.as_str())
+        .collect();
+    let blocked: Vec<&str> = run
+        .tasks
+        .iter()
+        .filter(|task| task.status == TaskStatus::Blocked)
+        .map(|task| task.id.as_str())
+        .collect();
+    let next: Vec<&str> = run
+        .tasks
+        .iter()
+        .filter(|task| task.status == TaskStatus::Pending)
+        .take(5)
+        .map(|task| task.id.as_str())
+        .collect();
+    let feature_list = serde_json::json!({
+        "run": run.id,
+        "goal": run.goal,
+        "status": run_status_name(run.status),
+        "updated": run.updated,
+        "features": features,
+    });
+    let progress = serde_json::json!({
+        "run": run.id,
+        "goal": run.goal,
+        "status": run_status_name(run.status),
+        "done": done,
+        "total": run.tasks.len(),
+        "running": running,
+        "blocked": blocked,
+        "next": next,
+        "gate": first_line(&run.gate),
+        "review": first_line(&run.review),
+        "last_error": run.last_error,
+        "updated": run.updated,
+    });
+    let feature_path = ledger_dir.join(format!("{}.feature_list.json", run.id));
+    let progress_path = ledger_dir.join(format!("{}.progress.json", run.id));
+    if let Ok(body) = serde_json::to_string_pretty(&feature_list) {
+        let _ = fs::write(feature_path, body);
+    }
+    if let Ok(body) = serde_json::to_string_pretty(&progress) {
+        let _ = fs::write(progress_path, body);
+    }
+}
+
 fn save_at(dir: &Path, run: &TeamRun) -> Result<(), String> {
     if !valid_id(&run.id) {
         return Err("invalid team id".into());
@@ -1853,7 +2176,9 @@ fn save_at(dir: &Path, run: &TeamRun) -> Result<(), String> {
             path.display(),
             backup.display()
         )
-    })
+    })?;
+    write_ledger_at(dir, run);
+    Ok(())
 }
 
 fn load_at(dir: &Path, id: &str) -> Option<TeamRun> {
@@ -1990,6 +2315,95 @@ mod tests {
     }
 
     #[test]
+    fn a_writer_cannot_own_a_test_file() {
+        let mut run = sample("build an app", "web");
+        if let Some(task) = run.task_mut("implement") {
+            task.files = vec!["test_app.py".into()];
+        }
+        let err = run.validate().unwrap_err();
+        assert!(err.contains("test file"), "{err}");
+    }
+
+    #[test]
+    fn task_contract_schema_is_valid_json() {
+        let body = include_str!("../docs/team-task.schema.json");
+        let schema: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(schema["title"], "Portside team task contract");
+        assert!(schema["properties"]["files"].is_object());
+    }
+
+    #[test]
+    fn a_noop_writer_is_skipped_after_a_green_gate() {
+        let mut run = sample("goal", "web");
+        run.gate_passed = true;
+        run.skip_task("frontend", "gate already green");
+        let task = run.task("frontend").unwrap();
+        assert_eq!(task.status, TaskStatus::Skipped);
+        assert!(task.report.contains("gate already green"));
+        assert!(run.board.iter().any(|entry| entry.task == "frontend"));
+    }
+
+    #[test]
+    fn a_successful_retry_clears_the_failure_code() {
+        let mut run = sample("goal", "web");
+        if let Some(task) = run.task_mut("research") {
+            task.evidence.push("failure: no_patch".into());
+        }
+        run.mark_running("research");
+        run.finish_task("research", "done", vec![]);
+        assert_eq!(run.task("research").unwrap().failure_code(), "");
+    }
+
+    #[test]
+    fn failure_codes_are_read_from_evidence() {
+        let mut task = writer_task("w", &["a.py"]);
+        task.evidence.push("failure: no_patch".into());
+        assert_eq!(task.failure_code(), "no_patch");
+        task.evidence.push("failure: test_integrity".into());
+        assert_eq!(task.failure_code(), "test_integrity");
+    }
+
+    #[test]
+    fn workspace_snapshot_detects_owned_and_test_changes() {
+        let dir = temp("snapshot");
+        fs::write(dir.join("app.py"), "one").unwrap();
+        fs::write(dir.join("test_app.py"), "test").unwrap();
+        let before = workspace_snapshot(&dir);
+        assert!(!before.owned_changed(&before.clone(), &["app.py".into()]));
+        fs::write(dir.join("app.py"), "two").unwrap();
+        let after = workspace_snapshot(&dir);
+        assert!(before.owned_changed(&after, &["app.py".into()]));
+        assert!(!before.owned_changed(&after, &["other.py".into()]));
+        assert!(before.changed_tests(&after).is_empty());
+        fs::write(dir.join("test_app.py"), "changed").unwrap();
+        let after_tests = workspace_snapshot(&dir);
+        assert_eq!(
+            before.changed_tests(&after_tests),
+            vec!["test_app.py".to_string()]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ledger_files_and_summary_track_features() {
+        let dir = temp("ledger");
+        let mut run = sample("build an app", "web");
+        run.status = RunStatus::Running;
+        save_at(&dir, &run).unwrap();
+        let feature = dir.join("ledgers").join(format!("{}.feature_list.json", run.id));
+        let progress = dir.join("ledgers").join(format!("{}.progress.json", run.id));
+        assert!(feature.exists(), "{}", feature.display());
+        assert!(progress.exists(), "{}", progress.display());
+        let body = fs::read_to_string(&feature).unwrap();
+        assert!(body.contains("\"features\""), "{body}");
+        assert!(run.ledger_summary().contains("0/4"), "{}", run.ledger_summary());
+        run.mark_running("research");
+        run.finish_task("research", "done", vec![]);
+        assert!(run.ledger_summary().contains("1/4"), "{}", run.ledger_summary());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn parallel_writers_need_isolated_disjoint_files() {
         let mut run = sample("app", "project");
         run.tasks.clear();
@@ -2086,6 +2500,17 @@ mod tests {
         let tasks = parse_plan(plan, "goal");
         assert_eq!(tasks.len(), 1, "{tasks:?}");
         assert_eq!(tasks[0].files, vec!["a.txt"]);
+    }
+
+    #[test]
+    fn a_plan_can_request_a_rea_scout() {
+        let plan = r#"{"tasks":[
+          {"id":"t1","title":"inspect the binary","phase":"research","agent":"rea","files":[]}
+        ]}"#;
+        let tasks = parse_plan(plan, "inspect the binary");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].agent, "rea");
+        assert_eq!(tasks[0].phase, Phase::Research);
     }
 
     #[test]

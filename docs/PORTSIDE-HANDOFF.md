@@ -15,13 +15,62 @@ tools, not an IDE.
 ## Current release
 
 - Public repo: `https://github.com/bradl3y21/portside`
-- Latest release: **v0.6.0** —
-  `https://github.com/bradl3y21/portside/releases/tag/v0.6.0`
+- Latest release: **v0.7.0** —
+  `https://github.com/bradl3y21/portside/releases/tag/v0.7.0`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `30245ee`; public commit: `4616cac`.
-- `cargo test`: **261 passed, 5 ignored, 0 failed**.
-- Context engine: **16 Python tests passed** (v2 project: 23/23, not yet merged).
-- Binary: **14,252,544 bytes (13.59 MiB)** of a **30 MB** budget.
+- Source commit: `8580ce6`; public commit: `TBD`.
+- `cargo test`: **282 passed, 5 ignored, 0 failed**.
+- Context engine: **v2, 23 Python tests passed**.
+- Binary: **14,382,080 bytes (13.72 MiB)** of a **30 MB** budget.
+
+## What changed in v0.7.0
+
+- P0 harness: test files are locked for writers, the project gate runs after
+  every isolated writer as its acceptance check, no-op writers fail and retry,
+  a single writer `write` over 20k chars is rejected with a split-the-file
+  message, `apply_patch` is offered for multi-hunk edits, Python edits that fail
+  `ast.parse` are rolled back, and `feature_list.json` / `progress.json` are
+  written beside the run state with a compact ledger in every task prompt.
+  Failure codes, adaptive retry budgets and shared-workspace no-op/test guards
+  are in.
+- P1: the reviewer gets a clean git diff packet (no writer board), task prompts
+  get a ranked repo map, and parallel writers see their peers and owned files.
+  P2 partial: patch conflicts are recorded as `patch_conflict` with the kept
+  worktree.
+- Headless runner: `llm-client team <project> <workspace> <preset> <goal...>
+  --port N` runs the same durable scheduler without the UI. Live smoke:
+  shared-workspace fixture **34s, 6/6, gate PASS, review PASS**; worktree
+  fixture **49s, 6/6, gate PASS, review PASS**. The worktree completion summary
+  now lists the team commits since the base commit.
+- No-op writers after a green gate are recorded as Skipped instead of blocking
+  a redundant plan. The `models` eval exposed this; it is fixed and the rerun
+  passed.
+- REA scouts: a plan can request `"agent":"rea"` on a research/verify task and
+  the child receives the read-only `mcp__rea__*` schemas when the project allows
+  MCP and lists the rea server. The host broker/cache is still open.
+- First eval results (10 fixtures, Tiel 35B): team passed greet, math, slug,
+  cli, config, docs, alias and models (after the no-op skip fix); render and
+  double hit a llama-server crash (both team and baseline failed). Team 8/10,
+  baseline 8/10 on these small tasks; the team is slower (24-69s vs 9-17s), so
+  the value is the contract/gate/review, not speed. See `docs/TEAM-EVAL.md`.
+- `tools/team_eval.py`: ten small fixture repos, team-vs-single-agent baseline,
+  gate and test-file-change checks. `docs/TEAM-EVAL.md` documents it.
+- The team-built **v2 context engine is now shipped** in
+  `tools/context_engine` (blob-backed storage/GC, thread-safe appends,
+  query/tag relevance, task-file board relevance); **23 Python tests pass**.
+- Planning tasks are now **tool-free**. The host supplies a bounded workspace map
+  and a 20k-character brief (`NEXT.md`/`SPEC.md`/`README.md`/`AGENTS.md`). The
+  context-engine planner went from a 22,488-token, 10-read prompt to a ~5.5k-token,
+  zero-tool request and produced a plan in under a minute.
+- Writers get **8192 output tokens** (4096 was truncating whole-file writes), a
+  no-change worktree is a **failure and retry**, and a writer gets a
+  **write-first stall nudge** plus a no-edit retry instead of being told to
+  report before it writes.
+- These writer changes are unit-tested but not yet verified in a full live team
+  run; the next run should be a small smoke task before another deep pass.
+- Research-backed redesign: `docs/TEAM-IMPROVEMENTS.md`; harness scenarios:
+  `docs/TEAM-EVAL.md`; task contract:
+  `docs/team-task.schema.json`.
 
 ## Run
 

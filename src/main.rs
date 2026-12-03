@@ -60,6 +60,11 @@ fn usage() {
          \x20                              [--hot-file PATH] [--mmproj PATH] [--extra \"...\"]\n\
          \x20 llm-client status | stop | logs [port]\n\
          \n\
+         TEAM\n\
+         \x20 llm-client team <project-id> <workspace> <preset> <goal...> [--port N]\n\
+         \x20   runs a durable team against an already-running server; presets:\n\
+         \x20   web, app, review, project\n\
+         \n\
          CHAT\n\
          \x20 llm-client chat [--port N] [--system TEXT] [--temperature F] [--no-reasoning]\n\
          \x20 llm-client chat --once \"prompt\"          one turn, then exit\n\
@@ -876,6 +881,32 @@ fn main() -> ExitCode {
             opts.hot_file.clone(),
         )
         .map_err(|e| e.to_string()),
+        "team" => {
+            let project = opts
+                .pos
+                .first()
+                .ok_or_else(|| "team needs <project-id>".to_string())?;
+            let workspace = opts
+                .pos
+                .get(1)
+                .ok_or_else(|| "team needs <workspace>".to_string())?;
+            let preset = opts
+                .pos
+                .get(2)
+                .map(String::as_str)
+                .unwrap_or("project");
+            let goal = opts
+                .pos
+                .iter()
+                .skip(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if goal.trim().is_empty() {
+                return Err("team needs a goal".into());
+            }
+            web::team_cli(project, workspace, preset, &goal, opts.port)
+        }
         "serve" => cmd_serve(&opts),
         "status" => cmd_status(),
         "stop" => cmd_stop(&opts),

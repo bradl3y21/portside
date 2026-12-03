@@ -982,7 +982,9 @@
       title.textContent = `${task.phase} · ${task.title}`;
       const owner = document.createElement("span");
       owner.className = "task-owner";
-      owner.textContent = `${task.owner}${task.attempts ? ` · try ${task.attempts}` : ""}`;
+      owner.textContent = `${task.owner}${task.attempts ? ` · try ${task.attempts}` : ""}${
+        task.failure ? ` · ${task.failure}` : ""
+      }`;
       row.append(status, title, owner);
       row.addEventListener("click", () => {
         const member = (state.team || []).find(

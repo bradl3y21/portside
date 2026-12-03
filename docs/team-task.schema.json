@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://portside.local/schemas/team-task.json",
+  "title": "Portside team task contract",
+  "description": "One durable work unit in a Portside team run. The host validates ids, dependencies, cycles, owned files and locked tests before scheduling.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "title",
+    "phase",
+    "agent",
+    "prompt",
+    "depends_on",
+    "files",
+    "acceptance",
+    "status",
+    "attempts",
+    "owner"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "description": "Unique within the run. The literal 'plan' is reserved for the planner."
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 160
+    },
+    "phase": {
+      "type": "string",
+      "enum": ["research", "implement", "verify", "review", "fix"]
+    },
+    "agent": {
+      "type": "string",
+      "description": "explore, review, general, or a project subagent id. Research/verify are forced read-only; review is forced review."
+    },
+    "prompt": {
+      "type": "string",
+      "description": "Task-specific instruction. Host contract, acceptance and context are added around it."
+    },
+    "depends_on": {
+      "type": "array",
+      "items": {"type": "string"},
+      "description": "Ids in this same run. No self-dependency and no cycles."
+    },
+    "files": {
+      "type": "array",
+      "items": {"type": "string"},
+      "description": "Files this writer owns. Writers must not own test files; isolated writers must not overlap a parallel peer."
+    },
+    "acceptance": {
+      "type": "array",
+      "items": {"type": "string"},
+      "description": "Human-readable acceptance checks shown to the model. The host-run gate is separate."
+    },
+    "max_secs": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "0 means the phase default. A retry adds 1.5x, up to two retries."
+    },
+    "max_tokens": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "status": {
+      "type": "string",
+      "enum": ["pending", "ready", "running", "done", "failed", "blocked", "skipped"]
+    },
+    "attempts": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "owner": {
+      "type": "string",
+      "minLength": 1
+    },
+    "report": {
+      "type": "string",
+      "description": "The member's report, or the host failure message. Not proof of success."
+    },
+    "evidence": {
+      "type": "array",
+      "items": {"type": "string"},
+      "description": "Host and member evidence. Host failure codes are stored as 'failure: <code>'."
+    },
+    "started": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "finished": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}
