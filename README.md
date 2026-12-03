@@ -34,7 +34,7 @@ Full details, silent-install switches and troubleshooting: `docs/INSTALL.md`.
 
 More screenshots: [browser, tools/MCP and projects](docs/SCREENSHOTS.md).
 
-Status: active. CLI, supervisor, WebView2 shell, projects, the coding console, embedded browser/split panel, subagent panel, custom commands/agents, Android device loop, LSP tools, managed background processes and harness evals work. Current state and roadmap: `docs/ROADMAP.md`. OpenCode V2 parity plan: `docs/OPENCODE-PARITY.md`. Claude Code parity: hierarchical `CLAUDE.md` memory with `@imports`, `.claude/commands`, `.claude/agents`, `PreToolUse`/`PostToolUse`/`UserPromptSubmit`/`Stop`/`PreCompact` hooks, and headless `-p` text/JSON/stream-JSON. Plan: `docs/CLAUDE-CODE-PARITY.md`; hooks: `docs/HOOKS.md`; headless: `docs/HEADLESS.md`. Commands/agents: `docs/COMMANDS-AGENTS.md`.
+Status: active. CLI, supervisor, WebView2 shell, projects, the coding console, embedded browser/split panel, subagent panel, custom commands/agents, Android device loop, LSP tools, managed background processes and harness evals work. Current state and roadmap: `docs/ROADMAP.md`. OpenCode V2 parity plan: `docs/OPENCODE-PARITY.md`. Claude Code parity: hierarchical `CLAUDE.md` memory with `@imports`, `.claude/commands`, `.claude/agents`, the extended lifecycle command-hook set with timeouts, Claude permission-rule merge, and a headless `-p` tool loop with sessions. Plan: `docs/CLAUDE-CODE-PARITY.md`; hooks: `docs/HOOKS.md`; headless: `docs/HEADLESS.md`. Commands/agents: `docs/COMMANDS-AGENTS.md`.
 
 Repositories:
 
@@ -75,7 +75,10 @@ llm-client logs [port]
 llm-client chat [--port N] [--system TEXT] [--temperature F] [--no-reasoning]
 llm-client chat --once "prompt"
 llm-client -p "prompt" [--output-format text|json|stream-json] [--port N]
-  [--system TEXT] [--temperature F]              one-shot, scriptable
+  [--system TEXT] [--temperature F] [--max-turns N]
+  [--permission-mode default|acceptEdits|plan|bypassPermissions]
+  [--allowedTools A,B] [--disallowedTools A,B] [--continue | --resume ID]
+  [--web|--no-web]                              headless tool loop
 ```
 
 In-chat: `/exit`, `/clear`, `/system TEXT`, `/temp F`. Reasoning streams first,
@@ -348,7 +351,7 @@ child inherits valid stdio.
 
 Measured: 12.60 MB release exe; the shell process idles at ~24 MB (WebView2 runs
 its own processes on top), 29.6 tok/s streaming, 3.0 s to first token on a cold
-prompt. `cargo test`: 194 passed, 5 ignored, 0 warnings.
+prompt. `cargo test`: 204 passed, 5 ignored, 0 warnings.
 
 Known gaps: the model list is scanned once at startup, so a model downloaded
 mid-session needs a restart to show up. Current gaps and the roadmap are in

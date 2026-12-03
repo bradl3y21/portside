@@ -11,6 +11,7 @@ mod docs;
 mod edge0;
 mod gguf;
 mod hf;
+mod headless;
 mod hooks;
 mod instructions;
 mod lsp;
@@ -33,12 +34,9 @@ mod web;
 mod winimg;
 mod workspace;
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-use serde_json::json;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn usage() {
     println!(
@@ -67,7 +65,10 @@ fn usage() {
          \n\
          HEADLESS\n\
          \x20 llm-client -p \"prompt\" [--output-format text|json|stream-json]\n\
-         \x20                              [--port N] [--system TEXT] [--temperature F]\n\
+         \x20                              [--max-turns N] [--permission-mode default|acceptEdits|plan|bypassPermissions]\n\
+         \x20                              [--allowedTools A,B] [--disallowedTools A,B]\n\
+         \x20                              [--continue | --resume SESSION]\n\
+         \x20                              [--port N] [--system TEXT] [--temperature F] [--web|--no-web]\n\
          \n\
          GUI\n\
          \x20 llm-client web [--page N] [--autostart] [--ask TEXT]   WebView2 shell\n\
@@ -100,6 +101,13 @@ struct Opts {
     hot_file: Option<PathBuf>,
     timeout_s: u64,
     extra: Vec<String>,
+    max_turns: Option<u32>,
+    allowed_tools: Vec<String>,
+    disallowed_tools: Vec<String>,
+    permission_mode: String,
+    continue_session: bool,
+    resume: Option<String>,
+    web: Option<bool>,
 }
 
 fn default_dest() -> PathBuf {
@@ -136,6 +144,13 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         hot_file: None,
         timeout_s: 900,
         extra: Vec::new(),
+        max_turns: None,
+        allowed_tools: Vec::new(),
+        disallowed_tools: Vec::new(),
+        permission_mode: "default".into(),
+        continue_session: false,
+        resume: None,
+        web: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -206,6 +221,53 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
                 }
                 o.output_format = format;
                 i += 2;
+            }
+            "--max-turns" => {
+                o.max_turns = Some(val(1)?.parse().map_err(|_| "--max-turns needs a number")?);
+                i += 2;
+            }
+            "--allowedTools" | "--allowed-tools" => {
+                for name in val(1)?.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+                    o.allowed_tools.push(name.to_string());
+                }
+                i += 2;
+            }
+            "--disallowedTools" | "--disallowed-tools" => {
+                for name in val(1)?.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+                    o.disallowed_tools.push(name.to_string());
+                }
+                i += 2;
+            }
+            "--permission-mode" => {
+                let mode = val(1)?;
+                if !matches!(
+                    mode.as_str(),
+                    "default" | "acceptEdits" | "plan" | "bypassPermissions"
+                ) {
+                    return Err(
+                        "--permission-mode needs default, acceptEdits, plan or \
+                         bypassPermissions"
+                            .into(),
+                    );
+                }
+                o.permission_mode = mode;
+                i += 2;
+            }
+            "--continue" => {
+                o.continue_session = true;
+                i += 1;
+            }
+            "--resume" => {
+                o.resume = Some(val(1)?);
+                i += 2;
+            }
+            "--web" => {
+                o.web = Some(true);
+                i += 1;
+            }
+            "--no-web" => {
+                o.web = Some(false);
+                i += 1;
             }
             "--system" => {
                 o.system = Some(val(1)?);
@@ -567,87 +629,21 @@ fn cmd_print(o: &Opts, prompt: &str) -> Result<(), String> {
             o.port
         ));
     }
-    let mut msgs: Vec<chat::Msg> = Vec::new();
-    let mut system = o.system.clone().unwrap_or_default();
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let project = instructions::load(&cwd);
-    let block = project.prompt_block();
-    if !block.trim().is_empty() {
-        if !system.trim().is_empty() {
-            system.push_str("\n\n");
-        }
-        system.push_str(&block);
-    }
-    if !system.trim().is_empty() {
-        msgs.push(chat::Msg::system(system));
-    }
-    msgs.push(chat::Msg::user(prompt));
-    let started = Instant::now();
-    let mut out = String::new();
-    let stats = chat::stream(o.port, &msgs, o.temperature, None, |delta, reasoning| {
-        if !reasoning {
-            out.push_str(delta);
-            if o.output_format == "text" {
-                print!("{delta}");
-                let _ = std::io::stdout().flush();
-            }
-        }
-        if o.output_format == "stream-json" {
-            println!(
-                "{}",
-                json!({
-                    "type": "assistant_delta",
-                    "text": delta,
-                    "reasoning": reasoning
-                })
-            );
-            let _ = std::io::stdout().flush();
-        }
-    })?;
-    let duration_ms = started.elapsed().as_millis() as u64;
-    match o.output_format.as_str() {
-        "text" => {
-            println!();
-            println!(
-                "[{} tok, {:.1} tok/s, first {:.2}s]",
-                stats.completion_tokens,
-                stats.tok_per_s(),
-                stats.first_token_ms as f64 / 1000.0
-            );
-        }
-        "json" => println!(
-            "{}",
-            json!({
-                "type": "result",
-                "subtype": "success",
-                "is_error": false,
-                "duration_ms": duration_ms,
-                "result": out,
-                "usage": {
-                    "input_tokens": stats.approx_prompt_tokens,
-                    "output_tokens": stats.completion_tokens
-                },
-                "session_id": format!("portside-{}", std::process::id())
-            })
-        ),
-        "stream-json" => println!(
-            "{}",
-            json!({
-                "type": "result",
-                "subtype": "success",
-                "is_error": false,
-                "duration_ms": duration_ms,
-                "result": out,
-                "usage": {
-                    "input_tokens": stats.approx_prompt_tokens,
-                    "output_tokens": stats.completion_tokens
-                },
-                "session_id": format!("portside-{}", std::process::id())
-            })
-        ),
-        _ => unreachable!(),
-    }
-    Ok(())
+    headless::run(&headless::PrintOptions {
+        prompt: prompt.to_string(),
+        output_format: o.output_format.clone(),
+        system: o.system.clone(),
+        temperature: o.temperature,
+        show_reasoning: o.show_reasoning,
+        port: o.port,
+        max_turns: o.max_turns,
+        allowed_tools: o.allowed_tools.clone(),
+        disallowed_tools: o.disallowed_tools.clone(),
+        permission_mode: o.permission_mode.clone(),
+        continue_session: o.continue_session,
+        resume: o.resume.clone(),
+        web: o.web,
+    })
 }
 
 fn cmd_status() -> Result<(), String> {

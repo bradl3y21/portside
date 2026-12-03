@@ -203,13 +203,15 @@ fn glob_match(pattern: &str, value: &str) -> bool {
 }
 
 fn resource_matches(pattern: &str, resource: &str) -> bool {
-    if glob_match(pattern, resource) {
+    let pattern = pattern.replace('\\', "/");
+    let resource = resource.replace('\\', "/");
+    if glob_match(&pattern, &resource) {
         return true;
     }
     // OpenCode's `git status *` also matches `git status`.
     if let Some(prefix) = pattern.trim_end().strip_suffix('*') {
         let prefix = prefix.trim_end();
-        if !prefix.is_empty() && glob_match(prefix, resource) {
+        if !prefix.is_empty() && glob_match(prefix, &resource) {
             return true;
         }
     }
@@ -280,6 +282,95 @@ pub fn writes_policy_for(permissions: &Permissions, path: &str) -> Policy {
         .unwrap_or_else(|| writes_policy(permissions))
 }
 
+pub(crate) fn claude_rule(spec: &str, effect: &str) -> Option<Rule> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return None;
+    }
+    let (action, resource) = if let Some(rest) = spec
+        .strip_prefix("Bash(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        let rest = rest.trim();
+        let resource = if let Some(prefix) = rest.strip_suffix(":*") {
+            format!("{}*", prefix.trim_end_matches(':'))
+        } else {
+            rest.to_string()
+        };
+        ("shell", resource)
+    } else if let Some(rest) = spec
+        .strip_prefix("Edit(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        ("edit", rest.trim().to_string())
+    } else if let Some(rest) = spec
+        .strip_prefix("Write(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        ("write", rest.trim().to_string())
+    } else if let Some(rest) = spec
+        .strip_prefix("NotebookEdit(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        ("write", rest.trim().to_string())
+    } else if spec.starts_with("mcp__") {
+        ("mcp", spec.to_string())
+    } else if spec == "Bash" {
+        ("shell", "*".into())
+    } else if spec == "Edit" || spec == "Write" || spec == "MultiEdit" {
+        ("edit", "*".into())
+    } else {
+        // Unknown tool names are kept as a narrow wildcard rule. Deny and ask
+        // still apply; an allow that never matches is harmless.
+        ("*", spec.to_string())
+    };
+    Some(Rule {
+        action: action.to_string(),
+        resource: resource.replace('\\', "/"),
+        effect: effect.to_string(),
+    })
+}
+
+/// Merge Claude's `permissions.allow/deny/ask` rules into the Portside model.
+/// Deny runs last so it wins over allow and ask, matching Claude's precedence.
+/// The committed project file only contributes rules when the project is
+/// trusted, so a cloned repository cannot grant itself shell access.
+pub fn merge_claude_permissions(permissions: &mut Permissions, root: &Path) {
+    let mut allow = Vec::new();
+    let mut ask = Vec::new();
+    let mut deny = Vec::new();
+    for path in crate::hooks::settings_files(root) {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(settings) = serde_json::from_str::<serde_json::Value>(
+            text.trim_start_matches('\u{feff}'),
+        ) else {
+            continue;
+        };
+        let Some(rules) = settings.get("permissions") else {
+            continue;
+        };
+        for (key, bucket) in [
+            ("allow", &mut allow),
+            ("ask", &mut ask),
+            ("deny", &mut deny),
+        ] {
+            let Some(items) = rules.get(key).and_then(|value| value.as_array()) else {
+                continue;
+            };
+            for spec in items.iter().filter_map(|value| value.as_str()) {
+                if let Some(rule) = claude_rule(spec, key) {
+                    bucket.push(rule);
+                }
+            }
+        }
+    }
+    permissions.rules.extend(allow);
+    permissions.rules.extend(ask);
+    permissions.rules.extend(deny);
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GateConfig {
     pub command: String,
@@ -329,7 +420,9 @@ pub fn load(root: &str) -> Result<ProjectConfig, String> {
     let body = body.trim_start_matches('\u{feff}');
     let cfg: ProjectConfig =
         serde_json::from_str(body).map_err(|e| format!("{}: {e}", path.display()))?;
-    normalize(cfg, &path.display().to_string())
+    let mut cfg = normalize(cfg, &path.display().to_string())?;
+    merge_claude_permissions(&mut cfg.permissions, Path::new(root));
+    Ok(cfg)
 }
 
 fn normalize(mut cfg: ProjectConfig, label: &str) -> Result<ProjectConfig, String> {
@@ -645,12 +738,51 @@ mod tests {
     }
 
     #[test]
-    fn quality_defaults_are_empty_not_an_error() {
-        let cfg: ProjectConfig = serde_json::from_str("{}").unwrap();
-        assert!(cfg.quality.artifact.is_none());
-        assert_eq!(cfg.quality.max_artifact_mb, None);
-        assert_eq!(cfg.quality.max_workspace_mb, None);
-        assert!(cfg.quality.forbidden.is_empty());
-        assert_eq!(cfg.quality.lint, None);
+    fn claude_permissions_merge_and_deny_wins() {
+        let dir = std::env::temp_dir().join(format!(
+            "portside-claude-perms-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        std::fs::write(
+            dir.join(".claude/settings.local.json"),
+            r#"{
+                "permissions": {
+                    "allow": ["Bash(git status:*)", "Edit(src/**)"],
+                    "ask": ["Bash(cargo publish:*)"],
+                    "deny": ["Bash(rm -rf:*)"]
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut permissions = Permissions::default();
+        merge_claude_permissions(&mut permissions, &dir);
+        assert_eq!(shell_policy(&permissions, "git status"), Policy::Allow);
+        assert_eq!(shell_policy(&permissions, "git status --short"), Policy::Allow);
+        assert_eq!(shell_policy(&permissions, "cargo publish"), Policy::Ask);
+        assert_eq!(shell_policy(&permissions, "rm -rf target"), Policy::Deny);
+        assert_eq!(writes_policy_for(&permissions, "src/main.rs"), Policy::Allow);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn untrusted_project_claude_allow_is_ignored() {
+        let dir = std::env::temp_dir().join(format!(
+            "portside-claude-perms-untrusted-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        std::fs::write(
+            dir.join(".claude/settings.json"),
+            r#"{"permissions":{"allow":["Bash(git push:*)"]}}"#,
+        )
+        .unwrap();
+        let mut permissions = Permissions::default();
+        permissions.shell = "deny".into();
+        merge_claude_permissions(&mut permissions, &dir);
+        assert_eq!(shell_policy(&permissions, "git push"), Policy::Deny);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

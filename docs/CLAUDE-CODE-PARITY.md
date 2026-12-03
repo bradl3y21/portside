@@ -1,6 +1,6 @@
 # Claude Code parity target
 
-Status: **Phase 1, Phase 2 lifecycle hooks and Phase 3 one-shot headless implemented**, 2026-12-03.
+Status: **Phase 1, Phase 2 lifecycle hooks, Phase 3 tool loop and permissions merge implemented**, 2026-12-03.
 
 Claude Code is the second reference harness after OpenCode V2. Portside is not
 trying to clone the terminal UI; it is pulling the parts that make Claude Code
@@ -106,9 +106,9 @@ Sources:
 | Commands | `.claude/commands`, `$ARGUMENTS`, `$1..$9`, `!` blocks, `allowed-tools` | `.opencode`/`.portside` commands + `$ARGUMENTS`, `$1..$9`, `!` blocks; now `.claude/commands` and `argument-hint` / `allowed-tools` parsing | **Phase 1** |
 | Subagents | `.claude/agents`, tools, permissionMode, memory, auto-delegation | Markdown agents, modes, model/steps/hidden/permissions; now `.claude/agents` defaults to `subagent` and parses `tools`, `permissionMode`, `memory` | **Phase 1** |
 | Skills | `.claude/skills`, progressive disclosure, preloading | `.portside`/`.claude`/`.agents` skills, progressive disclosure, `skill` tool | **near parity** |
-| Hooks | Full lifecycle, command/HTTP/MCP/prompt/agent hooks | `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop` and `PreCompact` command hooks with JSON stdin, exit code 2 and permission decisions; remaining events and hook types next | **Phase 2 partial** |
-| Settings | Layered JSON, permissions allow/deny/ask | `settings.json` + `.portside.json`, client/project permission modes, deny prefixes, command scanner | **partial** |
-| Headless | `-p`, JSON/stream-JSON, SDK | `llm-client -p` with text/json/stream-json, project instructions and usage; tool loop and session flags next | **Phase 3 partial** |
+| Hooks | Full lifecycle, command/HTTP/MCP/prompt/agent hooks | `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `UserPromptSubmit`, `Stop`, `PreCompact`, `SessionStart`, `SessionEnd`, `PermissionRequest`, `SubagentStart` and `SubagentStop` command hooks with JSON stdin, exit code 2, timeouts and `${CLAUDE_PROJECT_DIR}`; HTTP/MCP/prompt/agent hook types and remaining events next | **Phase 2 partial** |
+| Settings | Layered JSON, permissions allow/deny/ask | `settings.json` + `.portside.json`, client/project permission modes, deny prefixes, command scanner; Claude `permissions.allow/deny/ask` now merge into the same rules | **partial** |
+| Headless | `-p`, JSON/stream-JSON, SDK | `llm-client -p` with the shared tool loop, text/json/stream-json, tool events, `--max-turns`, `--allowedTools`/`--disallowedTools`, permission modes, `--continue`/`--resume`, project instructions and usage; SDK next | **Phase 3 partial** |
 | Checkpoints | Automatic snapshots, `/rewind` | Per-turn rollback/redo, checkpoints, git view | **partial** |
 | Plugins | Marketplaces, plugin components | None | **gap: Phase 4** |
 
@@ -148,9 +148,12 @@ Acceptance tests added in `src/instructions.rs`, `src/commands.rs` and
 
 Implemented:
 
-1. `PreToolUse` and `PostToolUse` command hooks from
-   `.claude/settings.json`, `.claude/settings.local.json` and
-   `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`).
+1. Command hooks from `.claude/settings.json`,
+   `.claude/settings.local.json` and `~/.claude/settings.json` (or
+   `$CLAUDE_CONFIG_DIR/settings.json`) for `PreToolUse`, `PostToolUse`,
+   `PostToolUseFailure`, `PostToolBatch`, `UserPromptSubmit`, `Stop`,
+   `PreCompact`, `SessionStart`, `SessionEnd`, `PermissionRequest`,
+   `SubagentStart` and `SubagentStop`.
 2. Event JSON on stdin; exit code 2 blocks; `permissionDecision` deny/ask,
    `decision` block, `reason` and `additionalContext` are honored.
 3. Tool-name matchers: `*`, exact, `A|B`, `A,B` and `prefix.*` (for example
@@ -160,54 +163,56 @@ Implemented:
    `.claude/settings.local.json` are trusted; committed project
    `.claude/settings.json` hooks need `.portside/trust-hooks` (or
    `PORTSIDE_TRUST_PROJECT_HOOKS=1`).
-5. Both events run through a wrapper around the real `run_tool`, so GUI,
-   subagents and text tool calls use the same gate.
-
-Also implemented: `UserPromptSubmit` (block or append context),
-`Stop` (append feedback; cannot force another round yet) and `PreCompact`
-(cancel compaction or add a hook note to the summary prompt).
+5. Tool events run through a wrapper around the real `run_tool`, so GUI,
+   subagents and headless calls use the same gate. `PermissionRequest` runs
+   before every approval dialog, and subagent start/stop wrap the child.
+6. Each hook has a timeout (default 60s, max 600s). A timed-out hook is killed
+   and blocks. `${CLAUDE_PROJECT_DIR}` / `$CLAUDE_PROJECT_DIR` expand in the
+   command and arguments.
 
 Still next:
 
-- `SessionStart`, `SessionEnd`, `PostToolUseFailure`, `PostToolBatch`,
-  `PermissionRequest`, `SubagentStart`, `SubagentStop` and the rest.
+- `Notification`, `Subagent*` wiring for every UI path and the remaining
+  Claude lifecycle events.
 - HTTP, MCP tool, prompt and agent hook types.
-- Hook timeouts and `${CLAUDE_PROJECT_DIR}` placeholder expansion.
-- Merge `permissions.allow/deny/ask` from Claude settings into the existing
-  Portside permission model.
+- A workspace-trust dialog and regex/`if`-condition matchers.
 
 Acceptance (verified): a `PreToolUse` hook matching `Bash` blocks a command by
 exit code 2 and by JSON `permissionDecision: deny`; a `PostToolUse` hook adds
 `additionalContext` after `Edit`; a non-matching matcher leaves the tool alone;
-no hook configuration adds zero prompt tokens.
+no hook configuration adds zero prompt tokens; timeouts and placeholder
+expansion are covered; Claude permission rules merge into the Portside model.
 
-## Phase 3 - headless JSON
+## Phase 3 - headless tool loop
 
-Implemented one-shot `llm-client -p "prompt"` with `--output-format
-text|json|stream-json`, `--system`, `--temperature`, `--port` and project
-instructions (`CLAUDE.md` / `AGENTS.md` / rules). It runs against an
-already-running server and emits usage in the JSON result.
-
-Still next:
-
-Add the shared tool loop to `-p` with:
+Implemented `llm-client -p "prompt"` with the shared tool loop:
 
 - `--output-format text|json|stream-json`
 - `--allowedTools` / `--disallowedTools`
 - `--permission-mode default|acceptEdits|plan|bypassPermissions`
 - `--continue` and `--resume <session>`
 - `--max-turns`
-- JSON result with `result`, `session_id`, `usage` and tool events.
+- JSON result with `result`, `session_id`, `usage`, `num_turns` and, in
+  `stream-json`, `tool_use` / `tool_result` events.
 
-The tool loop must share the same runner and permission checks as the GUI.
-**Zero idle prefill cost** for the desktop app.
+The loop reuses `web::app::run_tool`, its permission checks and the hook wrapper.
+Sessions live under `%LOCALAPPDATA%\llm-client\headless`. Headless has no
+approval dialog, so `ask` becomes `deny`; `acceptEdits` and
+`bypassPermissions` grant the expected tools.
+
+Still next:
+
+- `--session-id`, JSON Schema, partial-message controls and an SDK.
+- The GUI's todo/mission/subagent/browser tool set on the headless path.
+- Auto-continue and plan review gates for long headless runs.
 
 ## Phase 4 - checkpoints, settings and plugins
 
 - `/rewind` over the existing undo/checkpoint records: conversation, code, or
   both.
-- `.claude/settings.json` permission rules with `Bash(...)`, `Edit(...)` and
-  `mcp__...` matchers.
+- Finish `.claude/settings.json` permission coverage: pattern-aware
+  `Bash(...)`, `Edit(...)` and `mcp__...` rules are merged; the trust dialog and
+  remaining edge cases are next.
 - Skill preloading and `allowed-tools` grants.
 - Local plugins first: commands, agents, skills and hooks from
   `.portside/plugins/` and `.claude-plugin/plugin.json`; npm marketplaces after.

@@ -1772,7 +1772,7 @@ const COMPACT_AT_PERCENT: u64 = 82;
 /// started the turn).
 const COMPACT_KEEP_MESSAGES: usize = 24;
 
-fn estimate_tokens(msgs: &[Msg]) -> u32 {
+pub(crate) fn estimate_tokens(msgs: &[Msg]) -> u32 {
     // Count tool-call arguments too. A large `write` argument is a large part
     // of the next prompt, and ignoring it made compaction trigger after the
     // real context was already near the limit.
@@ -2006,7 +2006,7 @@ impl CompactReport {
 
 /// Replace everything before the last `keep_turns` user turns with one summary.
 /// A single long turn is cut inside itself, keeping the request and a recent tail.
-fn compact_history(
+pub(crate) fn compact_history(
     port: u16,
     history: &mut Vec<Msg>,
     keep_turns: usize,
@@ -2123,6 +2123,24 @@ fn send_status(proxy: &tao::event_loop::EventLoopProxy<UserEvent>, text: String,
 }
 
 static APPROVAL_NEXT: AtomicU64 = AtomicU64::new(1);
+/// The workspace used by permission hooks. Updated whenever a turn starts.
+static HOOK_ROOT: OnceLock<Mutex<PathBuf>> = OnceLock::new();
+
+pub(crate) fn set_hook_root(root: PathBuf) {
+    let slot = HOOK_ROOT.get_or_init(|| Mutex::new(PathBuf::new()));
+    if let Ok(mut current) = slot.lock() {
+        *current = root;
+    }
+}
+
+fn hook_root() -> PathBuf {
+    HOOK_ROOT
+        .get()
+        .and_then(|slot| slot.lock().ok().map(|current| current.clone()))
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default()
+}
 
 /// Ask the page to show a diff/command approval. The tool thread blocks while
 /// the UI thread stays responsive, then continues or rejects. There is
@@ -2155,6 +2173,27 @@ fn approve(
             return true;
         }
     }
+    let hook_root = hook_root();
+    let tool = keys
+        .first()
+        .map(|key| key.split(':').next().unwrap_or("tool"))
+        .unwrap_or("tool");
+    let hook = crate::hooks::permission_request(
+        &hook_root,
+        tool,
+        &json!({"keys": keys}),
+        title,
+        body,
+    );
+    if hook.block.is_some() {
+        return false;
+    }
+    let body = match hook.context {
+        Some(context) if !context.trim().is_empty() => {
+            format!("{body}\n\n[hook] {}", context.trim())
+        }
+        _ => body.to_string(),
+    };
     let (tx, rx) = mpsc::channel();
     let id = APPROVAL_NEXT.fetch_add(1, Ordering::Relaxed);
     let _ = proxy.send_event(UserEvent::Approval {
@@ -2293,7 +2332,7 @@ fn parse_review_verdict(text: &str) -> Option<&'static str> {
     None
 }
 
-fn tool_ok(name: &str, text: &str) -> bool {
+pub(crate) fn tool_ok(name: &str, text: &str) -> bool {
     if name == "run_gate" {
         return text.starts_with("GATE PASS");
     }
@@ -2727,7 +2766,7 @@ fn rea_result_summary(text: &str) -> Option<String> {
     Some(head_chars(&out, 8000))
 }
 
-fn model_tool_result(name: &str, text: &str) -> String {
+pub(crate) fn model_tool_result(name: &str, text: &str) -> String {
     if name.starts_with("mcp__rea__") {
         if let Some(summary) = rea_result_summary(text) {
             return summary;
@@ -4174,11 +4213,18 @@ fn run_blocking_subagent(
         .trim()
         .to_string();
     let id = subagents::new_id();
+    let hook_root = workspace
+        .map(|ws| ws.root().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from(project));
+    let start = crate::hooks::subagent_start(&hook_root, &id, &agent, &description, &prompt);
+    if let Some(reason) = start.block {
+        return format!("subagent failed: {reason}");
+    }
     let child = subagents::Child {
         id: id.clone(),
-        agent,
-        description,
-        prompt,
+        agent: agent.clone(),
+        description: description.clone(),
+        prompt: prompt.clone(),
         project: project.to_string(),
         chat: chat.to_string(),
         status: subagents::RUNNING.into(),
@@ -4193,7 +4239,7 @@ fn run_blocking_subagent(
     subagents::register_unchecked(child);
     let _ = subagents::save_meta(project, chat, &id);
     let _ = subagents::save_messages(project, chat, &id, &[]);
-    let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_subagent(
             proxy,
             args,
@@ -4212,6 +4258,24 @@ fn run_blocking_subagent(
         )
     }))
     .unwrap_or_else(|_| "subagent failed: panicked".into());
+    let status = if report.starts_with("subagent failed") {
+        subagents::FAILED
+    } else {
+        subagents::DONE
+    };
+    let stop = crate::hooks::subagent_stop(&hook_root, &id, &agent, status, &report);
+    if let Some(context) = start.context {
+        if !context.trim().is_empty() {
+            report.push_str("\n\n[hook] ");
+            report.push_str(context.trim());
+        }
+    }
+    if let Some(context) = stop.context {
+        if !context.trim().is_empty() {
+            report.push_str("\n\n[hook] ");
+            report.push_str(context.trim());
+        }
+    }
     subagents::finish(&id, report.clone());
     let _ = subagents::save_meta(project, chat, &id);
     report
@@ -4255,6 +4319,14 @@ fn spawn_background_subagent(
         .trim()
         .to_string();
     let id = subagents::new_id();
+    let hook_root = workspace
+        .as_ref()
+        .map(|ws| ws.root().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from(&project));
+    let start = crate::hooks::subagent_start(&hook_root, &id, &agent, &description, &prompt);
+    if let Some(reason) = start.block {
+        return format!("subagent failed: {reason}");
+    }
     let cancel = Arc::new(AtomicBool::new(false));
     let child = subagents::Child {
         id: id.clone(),
@@ -4282,6 +4354,8 @@ fn spawn_background_subagent(
     let event_chat = chat;
     let child_chat = event_chat.clone();
     let thread_id = id.clone();
+    let hook_thread_root = hook_root.clone();
+    let hook_agent = agent.clone();
     std::thread::spawn(move || {
         let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_subagent(
@@ -4302,6 +4376,31 @@ fn spawn_background_subagent(
             )
         }))
         .unwrap_or_else(|_| "subagent failed: panicked".into());
+        let mut report = report;
+        let status = if report.starts_with("subagent failed") {
+            subagents::FAILED
+        } else {
+            subagents::DONE
+        };
+        let stop = crate::hooks::subagent_stop(
+            &hook_thread_root,
+            &thread_id,
+            &hook_agent,
+            status,
+            &report,
+        );
+        if let Some(context) = start.context {
+            if !context.trim().is_empty() {
+                report.push_str("\n\n[hook] ");
+                report.push_str(context.trim());
+            }
+        }
+        if let Some(context) = stop.context {
+            if !context.trim().is_empty() {
+                report.push_str("\n\n[hook] ");
+                report.push_str(context.trim());
+            }
+        }
         subagents::finish(&thread_id, report);
         let _ = subagents::save_meta(&event_project, &event_chat, &thread_id);
         let _ = proxy.send_event(UserEvent::SubagentDone {
@@ -5570,7 +5669,7 @@ fn run_quality_report(ws: &Workspace, quality: &QualityConfig) -> String {
     )
 }
 
-fn run_tool(
+pub(crate) fn run_tool(
     proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
     name: &str,
     args: &Value,
@@ -5601,7 +5700,12 @@ fn run_tool(
             out.push_str(context.trim());
         }
     }
-    crate::hooks::post_tool_use(&root, name, args, &out)
+    let out = crate::hooks::post_tool_use(&root, name, args, &out);
+    if tool_ok(name, &out) {
+        out
+    } else {
+        crate::hooks::post_tool_use_failure(&root, name, args, &out)
+    }
 }
 
 fn run_tool_inner(
@@ -7561,6 +7665,7 @@ fn spawn_agent(
             .as_ref()
             .map(|ws| ws.root().to_path_buf())
             .unwrap_or_else(|| PathBuf::from(&project));
+        set_hook_root(hook_root.clone());
         let mut permissions = permissions;
         if let Some(agent) = &agent {
             permissions.rules.extend(agent.permissions.iter().cloned());
@@ -9081,6 +9186,22 @@ fn spawn_agent(
                             }
                         }
                     }
+                    let batch = Value::Array(
+                        turn.tool_calls
+                            .iter()
+                            .enumerate()
+                            .map(|(i, call)| {
+                                json!({
+                                    "tool_name": call.name,
+                                    "tool_use_id": call.id,
+                                    "is_error": contents[i]
+                                        .as_ref()
+                                        .map(|content| !tool_ok(&call.name, content))
+                                        .unwrap_or(true)
+                                })
+                            })
+                            .collect(),
+                    );
                     for (i, call) in turn.tool_calls.iter().enumerate() {
                         let content = contents[i]
                             .take()
@@ -9098,6 +9219,10 @@ fn spawn_agent(
                             call.id.clone(),
                             model_tool_result(&call.name, &content),
                         ));
+                    }
+                    let batch_note = crate::hooks::post_tool_batch(&hook_root, &batch);
+                    if !batch_note.trim().is_empty() {
+                        msgs.push(Msg::user(format!("[hook] {}", batch_note.trim())));
                     }
                     if wrote_ok {
                         gate_failure.observe_write();

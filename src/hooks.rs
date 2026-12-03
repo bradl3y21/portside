@@ -8,9 +8,10 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -41,6 +42,9 @@ struct HookHandler {
     args: Vec<String>,
     #[serde(default)]
     shell: String,
+    /// Seconds before the hook is killed. Defaults to 60.
+    #[serde(default)]
+    timeout: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -62,7 +66,7 @@ fn user_home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn project_hooks_trusted(root: &Path) -> bool {
+pub(crate) fn project_hooks_trusted(root: &Path) -> bool {
     if std::env::var("PORTSIDE_TRUST_PROJECT_HOOKS")
         .ok()
         .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
@@ -72,7 +76,7 @@ fn project_hooks_trusted(root: &Path) -> bool {
     root.join(".portside").join("trust-hooks").is_file()
 }
 
-fn settings_paths(root: &Path) -> Vec<PathBuf> {
+pub(crate) fn settings_files(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR") {
         out.push(Path::new(&dir).join("settings.json"));
@@ -90,7 +94,7 @@ fn settings_paths(root: &Path) -> Vec<PathBuf> {
 
 pub fn load(root: &Path) -> LoadedHooks {
     let mut events: BTreeMap<String, Vec<HookGroup>> = BTreeMap::new();
-    for path in settings_paths(root) {
+    for path in settings_files(root) {
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
@@ -134,13 +138,40 @@ fn head(text: &str, cap: usize) -> String {
     out
 }
 
+fn expand_project_dir(value: &str, root: &Path) -> String {
+    let root = root.display().to_string();
+    value
+        .replace("${CLAUDE_PROJECT_DIR}", &root)
+        .replace("$CLAUDE_PROJECT_DIR", &root)
+}
+
+fn context_event(event: &str) -> bool {
+    matches!(
+        event,
+        "PostToolUse"
+            | "PostToolUseFailure"
+            | "PostToolBatch"
+            | "SessionStart"
+            | "SessionEnd"
+            | "SubagentStart"
+            | "SubagentStop"
+            | "PermissionRequest"
+    )
+}
+
 fn run_handler(root: &Path, event: &str, handler: &HookHandler, input: &Value) -> Outcome {
     if handler.r#type != "command" || handler.command.trim().is_empty() {
         return Outcome::default();
     }
-    let mut cmd = if !handler.args.is_empty() {
-        let mut cmd = Command::new(&handler.command);
-        cmd.args(&handler.args);
+    let command = expand_project_dir(&handler.command, root);
+    let args: Vec<String> = handler
+        .args
+        .iter()
+        .map(|arg| expand_project_dir(arg, root))
+        .collect();
+    let mut cmd = if !args.is_empty() {
+        let mut cmd = Command::new(&command);
+        cmd.args(&args);
         cmd
     } else if handler.shell.eq_ignore_ascii_case("powershell") {
         let mut cmd = Command::new("powershell.exe");
@@ -149,16 +180,16 @@ fn run_handler(root: &Path, event: &str, handler: &HookHandler, input: &Value) -
             "-ExecutionPolicy",
             "Bypass",
             "-Command",
-            &handler.command,
+            &command,
         ]);
         cmd
     } else if cfg!(windows) {
         let mut cmd = Command::new("cmd.exe");
-        cmd.args(["/C", &handler.command]);
+        cmd.args(["/C", &command]);
         cmd
     } else {
         let mut cmd = Command::new("sh");
-        cmd.args(["-c", &handler.command]);
+        cmd.args(["-c", &command]);
         cmd
     };
     cmd.current_dir(root)
@@ -167,22 +198,65 @@ fn run_handler(root: &Path, event: &str, handler: &HookHandler, input: &Value) -
         .stderr(Stdio::piped());
     let Ok(mut child) = cmd.spawn() else {
         return Outcome {
-            block: Some(format!("hook could not start: {}", handler.command)),
+            block: Some(format!("hook could not start: {command}")),
             context: None,
         };
     };
-    if let Some(stdin) = child.stdin.as_mut() {
+    if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(input.to_string().as_bytes());
     }
-    let Ok(output) = child.wait_with_output() else {
+    let stdout_reader = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = pipe.read_to_string(&mut text);
+            text
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = pipe.read_to_string(&mut text);
+            text
+        })
+    });
+    let timeout_s = handler.timeout.unwrap_or(60).clamp(1, 600);
+    let deadline = Instant::now() + Duration::from_secs(timeout_s);
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break None,
+        }
+    };
+    let stdout = stdout_reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    let stdout = stdout.trim().to_string();
+    let stderr = stderr.trim().to_string();
+    if timed_out {
+        return Outcome {
+            block: Some(format!("hook timed out after {timeout_s}s")),
+            context: None,
+        };
+    }
+    let Some(status) = status else {
         return Outcome {
             block: Some("hook did not finish".into()),
             context: None,
         };
     };
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let code = output.status.code().unwrap_or(-1);
+    let code = status.code().unwrap_or(-1);
 
     if code == 2 {
         let reason = if stderr.is_empty() { stdout } else { stderr };
@@ -191,14 +265,14 @@ fn run_handler(root: &Path, event: &str, handler: &HookHandler, input: &Value) -
             context: None,
         };
     }
-    if !output.status.success() {
+    if !status.success() {
         return Outcome::default();
     }
 
     let Ok(value) = serde_json::from_str::<Value>(&stdout) else {
-        // A plain-text hook result is context only for PostToolUse; for a
-        // PreToolUse event it stays silent rather than injecting arbitrary text.
-        if event == "PostToolUse" && !stdout.is_empty() {
+        // A plain-text hook result is context only for post/lifecycle events;
+        // for PreToolUse it stays silent rather than injecting arbitrary text.
+        if context_event(event) && !stdout.is_empty() {
             return Outcome {
                 block: None,
                 context: Some(head(&stdout, MAX_OUTPUT)),
@@ -361,6 +435,166 @@ pub fn post_tool_use(root: &Path, tool: &str, args: &Value, output: &str) -> Str
     } else {
         format!("{output}\n\n[hook] {}", extra.trim())
     }
+}
+
+pub fn post_tool_use_failure(root: &Path, tool: &str, args: &Value, error: &str) -> String {
+    let input = json!({
+        "hook_event_name": "PostToolUseFailure",
+        "cwd": root.display().to_string(),
+        "tool_name": tool,
+        "tool_input": args,
+        "tool_use_id": "portside",
+        "error": error,
+        "is_interrupt": false
+    });
+    let mut extra = String::new();
+    for run in run_event(root, "PostToolUseFailure", Some(tool), &input) {
+        if let Some(context) = run.context {
+            extra.push_str(&context);
+        }
+        if let Some(reason) = run.block {
+            extra.push_str(&reason);
+        }
+    }
+    if extra.trim().is_empty() {
+        error.to_string()
+    } else {
+        format!("{error}\n\n[hook] {}", extra.trim())
+    }
+}
+
+pub fn post_tool_batch(root: &Path, results: &Value) -> String {
+    let input = json!({
+        "hook_event_name": "PostToolBatch",
+        "cwd": root.display().to_string(),
+        "tool_results": results
+    });
+    let mut extra = String::new();
+    for run in run_event(root, "PostToolBatch", None, &input) {
+        if let Some(context) = run.context {
+            extra.push_str(&context);
+        }
+    }
+    extra
+}
+
+pub fn permission_request(
+    root: &Path,
+    tool: &str,
+    args: &Value,
+    title: &str,
+    body: &str,
+) -> Outcome {
+    let input = json!({
+        "hook_event_name": "PermissionRequest",
+        "cwd": root.display().to_string(),
+        "tool_name": tool,
+        "tool_input": args,
+        "tool_use_id": "portside",
+        "permission_request": {"title": title, "body": body}
+    });
+    let mut result = Outcome::default();
+    for run in run_event(root, "PermissionRequest", Some(tool), &input) {
+        if let Some(reason) = run.block {
+            result.block = Some(format!("PermissionRequest hook: {reason}"));
+            return result;
+        }
+        if let Some(context) = run.context {
+            result
+                .context
+                .get_or_insert_with(String::new)
+                .push_str(&context);
+        }
+    }
+    result
+}
+
+pub fn session_start(root: &Path, session_id: &str, source: &str) -> Outcome {
+    let input = json!({
+        "hook_event_name": "SessionStart",
+        "cwd": root.display().to_string(),
+        "session_id": session_id,
+        "source": source
+    });
+    let mut result = Outcome::default();
+    for run in run_event(root, "SessionStart", None, &input) {
+        if let Some(reason) = run.block {
+            result.block = Some(format!("SessionStart hook: {reason}"));
+            return result;
+        }
+        if let Some(context) = run.context {
+            result
+                .context
+                .get_or_insert_with(String::new)
+                .push_str(&context);
+        }
+    }
+    result
+}
+
+pub fn session_end(root: &Path, session_id: &str, reason: &str) -> Outcome {
+    let input = json!({
+        "hook_event_name": "SessionEnd",
+        "cwd": root.display().to_string(),
+        "session_id": session_id,
+        "reason": reason
+    });
+    let mut result = Outcome::default();
+    for run in run_event(root, "SessionEnd", None, &input) {
+        if let Some(context) = run.context {
+            result
+                .context
+                .get_or_insert_with(String::new)
+                .push_str(&context);
+        }
+    }
+    result
+}
+
+pub fn subagent_start(root: &Path, id: &str, agent: &str, description: &str, prompt: &str) -> Outcome {
+    let input = json!({
+        "hook_event_name": "SubagentStart",
+        "cwd": root.display().to_string(),
+        "agent_id": id,
+        "agent_type": agent,
+        "description": description,
+        "prompt": prompt
+    });
+    let mut result = Outcome::default();
+    for run in run_event(root, "SubagentStart", Some(agent), &input) {
+        if let Some(reason) = run.block {
+            result.block = Some(format!("SubagentStart hook: {reason}"));
+            return result;
+        }
+        if let Some(context) = run.context {
+            result
+                .context
+                .get_or_insert_with(String::new)
+                .push_str(&context);
+        }
+    }
+    result
+}
+
+pub fn subagent_stop(root: &Path, id: &str, agent: &str, status: &str, report: &str) -> Outcome {
+    let input = json!({
+        "hook_event_name": "SubagentStop",
+        "cwd": root.display().to_string(),
+        "agent_id": id,
+        "agent_type": agent,
+        "status": status,
+        "last_assistant_message": report
+    });
+    let mut result = Outcome::default();
+    for run in run_event(root, "SubagentStop", Some(agent), &input) {
+        if let Some(context) = run.context {
+            result
+                .context
+                .get_or_insert_with(String::new)
+                .push_str(&context);
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -551,6 +785,107 @@ mod tests {
         .unwrap();
         let out = pre_tool_use(&dir, "Bash", &json!({}));
         assert!(out.block.unwrap().contains("blocked by code two"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn session_start_and_end_add_context() {
+        let dir = temp("session");
+        let start = hook_cmd(
+            &dir,
+            "start.cmd",
+            "echo {\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"welcome\"}}",
+        );
+        let end = hook_cmd(
+            &dir,
+            "end.cmd",
+            "echo {\"hookSpecificOutput\":{\"hookEventName\":\"SessionEnd\",\"additionalContext\":\"bye\"}}",
+        );
+        let start_path = start.display().to_string().replace('\\', "/");
+        let end_path = end.display().to_string().replace('\\', "/");
+        fs::write(
+            dir.join(".claude/settings.local.json"),
+            format!(
+                "{{\"hooks\":{{\"SessionStart\":[{{\"hooks\":[{{\"type\":\"command\",\"command\":\"{}\"}}]}}],\"SessionEnd\":[{{\"hooks\":[{{\"type\":\"command\",\"command\":\"{}\"}}]}}]}}}}",
+                start_path, end_path
+            ),
+        )
+        .unwrap();
+        assert!(session_start(&dir, "s1", "startup")
+            .context
+            .unwrap()
+            .contains("welcome"));
+        assert!(session_end(&dir, "s1", "done")
+            .context
+            .unwrap()
+            .contains("bye"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn post_tool_use_failure_adds_context() {
+        let dir = temp("failure");
+        let hook = hook_cmd(
+            &dir,
+            "failure.cmd",
+            "echo {\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUseFailure\",\"additionalContext\":\"retry with a shorter command\"}}",
+        );
+        let hook_path = hook.display().to_string().replace('\\', "/");
+        fs::write(
+            dir.join(".claude/settings.local.json"),
+            format!(
+                "{{\"hooks\":{{\"PostToolUseFailure\":[{{\"matcher\":\"Bash\",\"hooks\":[{{\"type\":\"command\",\"command\":\"{}\"}}]}}]}}}}",
+                hook_path
+            ),
+        )
+        .unwrap();
+        let out = post_tool_use_failure(&dir, "Bash", &json!({}), "exit 1");
+        assert!(out.contains("exit 1"));
+        assert!(out.contains("retry with a shorter command"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn project_dir_placeholder_is_expanded() {
+        let dir = temp("placeholder");
+        hook_cmd(
+            &dir,
+            "placeholder.cmd",
+            "echo {\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"expanded\"}}",
+        );
+        fs::write(
+            dir.join(".claude/settings.local.json"),
+            "{\"hooks\":{\"PostToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"${CLAUDE_PROJECT_DIR}/placeholder.cmd\"}]}]}}",
+        )
+        .unwrap();
+        let out = post_tool_use(&dir, "Read", &json!({}), "ok");
+        assert!(out.contains("expanded"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hook_timeout_blocks() {
+        let dir = temp("timeout");
+        let hook = hook_cmd(
+            &dir,
+            "slow.cmd",
+            "ping -n 6 127.0.0.1 >nul\r\nexit /b 0",
+        );
+        let hook_path = hook.display().to_string().replace('\\', "/");
+        fs::write(
+            dir.join(".claude/settings.local.json"),
+            format!(
+                "{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"Bash\",\"hooks\":[{{\"type\":\"command\",\"command\":\"{}\",\"timeout\":1}}]}}]}}}}",
+                hook_path
+            ),
+        )
+        .unwrap();
+        let out = pre_tool_use(&dir, "Bash", &json!({}));
+        assert!(out.block.unwrap().contains("timed out"));
         let _ = fs::remove_dir_all(dir);
     }
 }

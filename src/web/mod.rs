@@ -104,7 +104,7 @@ fn install_panic_log() {
     }));
 }
 
-mod app;
+pub(crate) mod app;
 mod voice;
 #[cfg(not(debug_assertions))]
 mod assets;
