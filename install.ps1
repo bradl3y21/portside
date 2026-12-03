@@ -99,7 +99,9 @@ function Download-RepoZip([string]$Repo, [string]$Dest) {
     $tmp = Join-Path $env:TEMP "portside-$name-$stamp"
     try {
         Write-Note "downloading $base (zip)"
-        Invoke-WebRequest -Uri "$base/archive/refs/heads/main.zip" -OutFile $zip -UseBasicParsing
+        if (-not (Download-File "$base/archive/refs/heads/main.zip" $zip)) {
+            Fail "could not download $base"
+        }
         Expand-Archive -Path $zip -DestinationPath $tmp -Force
         $root = Join-Path $tmp "$name-main"
         if (-not (Test-Path $root)) {
@@ -177,6 +179,24 @@ function Has-Nvidia {
     }
 }
 
+function Download-File([string]$Url, [string]$OutFile) {
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if ($curl) {
+        & $curl.Source -L --fail --retry 3 --progress-bar -o $OutFile $Url
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $OutFile)) {
+            return $true
+        }
+        Remove-Item $OutFile -Force -ErrorAction SilentlyContinue
+        return $false
+    }
+    try {
+        Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing
+        return (Test-Path $OutFile)
+    } catch {
+        return $false
+    }
+}
+
 function Download-ReleaseAsset([string]$Repo, [string]$Tag, [string]$Asset, [string]$OutDir) {
     New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
     $path = Join-Path $OutDir $Asset
@@ -188,14 +208,10 @@ function Download-ReleaseAsset([string]$Repo, [string]$Tag, [string]$Asset, [str
         }
     }
     $url = "https://github.com/$Repo/releases/download/$Tag/$Asset"
-    try {
-        Invoke-WebRequest -Uri $url -OutFile $path -UseBasicParsing
-        if (Test-Path $path) {
-            return $path
-        }
-    } catch {
-        Write-Note "asset download failed: $Asset"
+    if (Download-File $url $path) {
+        return $path
     }
+    Write-Note "asset download failed: $Asset"
     return $null
 }
 
