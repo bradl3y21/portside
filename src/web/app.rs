@@ -3968,6 +3968,130 @@ fn apply_worktree(project: &str, chat: &str, id: &str, root: &Path) -> Result<St
     ))
 }
 
+/// Team worktree mode is opt-in and needs a clean git tree. A dirty tree means
+/// the shared serialized writer path is the only safe choice.
+fn team_worktree_ready(root: &Path) -> bool {
+    let inside = git_output(root, &["rev-parse", "--is-inside-work-tree"]);
+    let Ok(inside) = inside else {
+        return false;
+    };
+    if !inside.status.success()
+        || String::from_utf8_lossy(&inside.stdout).trim() != "true"
+    {
+        return false;
+    }
+    let head = git_output(root, &["rev-parse", "--verify", "HEAD"]);
+    if !matches!(head, Ok(out) if out.status.success()) {
+        return false;
+    }
+    let Ok(status) = git_output(root, &["status", "--porcelain"]) else {
+        return false;
+    };
+    status.status.success() && String::from_utf8_lossy(&status.stdout).trim().is_empty()
+}
+
+/// Apply one team writer's worktree to the main tree, commit it, and remove the
+/// worktree. The main tree must be clean before the apply; after a successful
+/// commit the next writer starts from the new HEAD. A conflict resets the main
+/// tree and leaves the worktree in place for inspection.
+fn apply_writer_worktree(
+    project: &str,
+    chat: &str,
+    root: &Path,
+    worktree: &Path,
+    title: &str,
+) -> Result<String, String> {
+    let canonical_root = fs::canonicalize(worktree_root(project)).unwrap_or_else(|_| worktree_root(project));
+    let path = fs::canonicalize(worktree).map_err(|_| "the writer worktree no longer exists")?;
+    if !path.starts_with(&canonical_root) {
+        return Err("the writer worktree is outside Portside's worktree folder".into());
+    }
+    let status = git_output(root, &["status", "--porcelain"])?;
+    if !status.status.success() {
+        return Err(format!(
+            "git status failed: {}",
+            String::from_utf8_lossy(&status.stderr).trim()
+        ));
+    }
+    if !String::from_utf8_lossy(&status.stdout).trim().is_empty() {
+        return Err(
+            "the main worktree is dirty; isolated writers need a clean tree before each apply".into(),
+        );
+    }
+    let patch = worktree_patch(&path)?;
+    let text = path.display().to_string();
+    if patch.is_empty() {
+        let _ = git_output(root, &["worktree", "remove", "--force", &text]);
+        clear_writer_worktree_record(project, chat, &text);
+        return Ok("the writer worktree had no changes".into());
+    }
+    let temp = std::env::temp_dir().join(format!(
+        "portside-team-{}.patch",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    fs::write(&temp, &patch).map_err(|e| format!("{}: {e}", temp.display()))?;
+    let temp_text = temp.display().to_string();
+    let out = git_output(root, &["apply", "--3way", "--index", &temp_text])?;
+    let _ = fs::remove_file(&temp);
+    if !out.status.success() {
+        let _ = git_output(root, &["reset", "--hard"]);
+        return Err(format!(
+            "git apply --3way failed; the worktree is kept for inspection: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let message = format!("team: {title}");
+    let commit = git_output(
+        root,
+        &[
+            "-c",
+            "user.name=Portside",
+            "-c",
+            "user.email=portside@local",
+            "commit",
+            "-m",
+            &message,
+            "--no-verify",
+        ],
+    )?;
+    if !commit.status.success() {
+        return Err(format!(
+            "git commit failed: {}",
+            String::from_utf8_lossy(&commit.stderr).trim()
+        ));
+    }
+    let hash = git_output(root, &["rev-parse", "--short", "HEAD"])
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|hash| !hash.is_empty())
+        .unwrap_or_else(|| "(unknown)".into());
+    let _ = git_output(root, &["worktree", "remove", "--force", &text]);
+    let _ = git_output(root, &["worktree", "prune"]);
+    clear_writer_worktree_record(project, chat, &text);
+    Ok(format!("applied {} bytes as commit {hash}", patch.len()))
+}
+
+fn clear_writer_worktree_record(project: &str, chat: &str, worktree: &str) {
+    let id = subagents::list(project, chat)
+        .into_iter()
+        .find(|child| child.worktree == worktree)
+        .map(|child| child.id)
+        .or_else(|| {
+            subagents::list_records(project, chat)
+                .into_iter()
+                .find(|record| record.worktree == worktree)
+                .map(|record| record.id)
+        });
+    if let Some(id) = id {
+        subagents::clear_worktree(&id);
+        subagents::set_record_worktree(project, chat, &id, "");
+    }
+}
+
 fn remove_worktree(project: &str, chat: &str, id: &str, root: &Path) -> Result<String, String> {
     let path = checked_worktree(project, chat, id)?;
     if let Some(child) = subagents::get(project, chat, id) {
@@ -4588,6 +4712,8 @@ fn child_summary(child: &subagents::Child) -> Value {
         "finished": child.finished,
         "age": task_age(child),
         "worktree": child.worktree,
+        "model": child.model,
+        "port": child.port,
         "background": child.background,
         "report": truncate_for_model(&child.report, 6000),
         "can_cancel": child.background && child.status == subagents::RUNNING,
@@ -4616,6 +4742,8 @@ fn record_summary(record: &subagents::Record) -> Value {
         "finished": record.finished,
         "age": end.saturating_sub(record.started),
         "worktree": record.worktree,
+        "model": record.model,
+        "port": record.port,
         "background": false,
         "report": truncate_for_model(&record.report, 6000),
         "can_cancel": false,
@@ -4678,10 +4806,13 @@ fn team_run_json(run: &team::TeamRun) -> Value {
         "gate": truncate_for_model(&run.gate, 6000),
         "gate_pending": run.gate_pending,
         "gate_passed": run.gate_passed,
+        "isolate_writers": run.isolate_writers,
         "review": truncate_for_model(&run.review, 8000),
         "steering": run.steering,
         "last_error": run.last_error,
         "cycles": run.cycles,
+        "replans": run.replans,
+        "replan_done": run.replan_done,
         "resume_count": run.resume_count,
         "budget": {
             "max_wall_secs": run.budget.max_wall_secs,
@@ -4700,8 +4831,8 @@ fn team_run_json(run: &team::TeamRun) -> Value {
 }
 
 fn format_child_report(child: &subagents::Child) -> String {    let mut out = format!(
-        "SUBAGENT REPORT {}\nagent: {}\nstatus: {}\ndescription: {}\n",
-        child.id, child.agent, child.status, child.description
+        "SUBAGENT REPORT {}\nagent: {}\nstatus: {}\ndescription: {}\nmodel: {} :{}\n",
+        child.id, child.agent, child.status, child.description, child.model, child.port
     );
     if !child.worktree.trim().is_empty() {
         out.push_str(&format!("worktree: {}\n", child.worktree));
@@ -4841,6 +4972,8 @@ fn run_blocking_subagent(
         status: subagents::RUNNING.into(),
         report: String::new(),
         worktree: String::new(),
+        model: profile.label.into(),
+        port,
         started: store::now(),
         finished: 0,
         consumed: false,
@@ -5223,6 +5356,9 @@ fn run_team(
 struct TeamRunContext {
     proxy: tao::event_loop::EventLoopProxy<UserEvent>,
     port: u16,
+    /// A second healthy server (Edge0) used for planning and review when
+    /// configured. Writers stay on the main port.
+    edge_port: Option<u16>,
     workspace: Option<Workspace>,
     gate: Option<GateConfig>,
     permissions: Permissions,
@@ -5265,6 +5401,143 @@ fn start_team_runner(ctx: TeamRunContext, mut run: team::TeamRun) -> Result<team
     let run_id = run.id.clone();
     std::thread::spawn(move || team_runner(ctx, run_id, control));
     Ok(run)
+}
+
+/// Apply one finished member report to the run. Returns true when the runner
+/// should stop because the run is blocked. Stop/pause checks stay in the caller
+/// so the same function serves the sequential and parallel paths.
+/// Read-only research and verification tasks may run together. A plan or a
+/// review stays sequential so task-graph expansion and verdict handling never
+/// race each other.
+fn team_batch_can_parallel(run: &team::TeamRun, batch: &[String]) -> bool {
+    batch.len() > 1
+        && !batch.iter().any(|id| id == "plan")
+        && batch.iter().all(|id| {
+            run.task(id)
+                .map(|task| matches!(task.phase, team::Phase::Research | team::Phase::Verify))
+                .unwrap_or(false)
+        })
+}
+
+fn team_should_replan(run: &team::TeamRun) -> bool {
+    run.preset == "project"
+        && !run.replan_done
+        && run.replans < run.budget.max_replans.max(1)
+        && team_verdict(&run.review) == Some("pass")
+}
+
+fn team_add_replan(run: &mut team::TeamRun) -> bool {
+    let goal = run.goal.clone();
+    match run.add_replan_task(&goal) {
+        Ok(_) => true,
+        Err(e) => {
+            run.last_error = e;
+            false
+        }
+    }
+}
+
+/// Apply a replanner report. An empty plan ends replanning; a bad plan is
+/// recorded and also ends it rather than looping on the same JSON.
+fn team_expand_replan(run: &mut team::TeamRun, report: &str) -> bool {
+    let parsed = team::parse_plan(report, &run.goal);
+    if parsed.is_empty() {
+        run.replan_done = true;
+        return false;
+    }
+    match run.apply_extension(parsed) {
+        Ok(()) => {
+            run.gate_pending = true;
+            run.status = team::RunStatus::Running;
+            run.replan_done = false;
+            true
+        }
+        Err(e) => {
+            run.last_error = format!("replanner output rejected: {e}");
+            run.replan_done = true;
+            false
+        }
+    }
+}
+
+fn team_process_result(
+    ctx: &TeamRunContext,
+    run_id: &str,
+    run: &mut team::TeamRun,
+    task: &team::TeamTask,
+    out: &str,
+) -> bool {
+    let failed = out.starts_with("subagent failed") || out.starts_with("team member failed");
+    if failed {
+        run.fail_task(&task.id, out);
+        if task.id == "plan" {
+            let plan_state = run.task("plan").map(|task| (task.status, task.report.clone()));
+            if let Some((team::TaskStatus::Blocked, report)) = plan_state {
+                team_expand_plan(run, &report);
+            }
+        }
+    } else {
+        let mut evidence = vec![format!("{} returned a report", task.owner)];
+        if task.is_writer() && run.isolate_writers {
+            let Some(ws) = ctx.workspace.as_ref() else {
+                run.block("isolated writers need an open workspace");
+                let _ = team::save(run);
+                notify_team(ctx, run_id, "blocked", &run.last_error);
+                return true;
+            };
+            let Some(path) = out
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("worktree: "))
+            else {
+                if let Some(member) = run.task_mut(&task.id) {
+                    member.status = team::TaskStatus::Blocked;
+                    member.report = "isolated writer did not return a worktree".into();
+                }
+                run.block("an isolated writer returned no worktree path");
+                let _ = team::save(run);
+                notify_team(ctx, run_id, "blocked", &run.last_error);
+                return true;
+            };
+            match apply_writer_worktree(
+                &ctx.project,
+                &ctx.chat,
+                ws.root(),
+                Path::new(path),
+                &task.title,
+            ) {
+                Ok(note) => evidence.push(note),
+                Err(e) => {
+                    if let Some(member) = run.task_mut(&task.id) {
+                        member.status = team::TaskStatus::Blocked;
+                        member.report = format!("worktree apply failed: {e}");
+                    }
+                    run.block(&format!("worktree apply failed for {}: {e}", task.title));
+                    let _ = team::save(run);
+                    notify_team(ctx, run_id, "blocked", &run.last_error);
+                    return true;
+                }
+            }
+        }
+        run.finish_task(&task.id, out, evidence);
+        if task.id.starts_with("replan") {
+            team_expand_replan(run, out);
+        }
+        if task.phase == team::Phase::Review {
+            run.review = out.to_string();
+            match team_verdict(out) {
+                Some("pass") => {}
+                Some("fail") => team_review_failed(run),
+                Some("unknown") => team_review_unknown(run, out),
+                _ => team_review_unknown(run, out),
+            }
+        }
+    }
+    let _ = team::save(run);
+    if run.status == team::RunStatus::Blocked {
+        notify_team(ctx, run_id, "blocked", &run.last_error);
+        return true;
+    }
+    false
 }
 
 fn team_runner(ctx: TeamRunContext, run_id: String, control: TeamControl) {
@@ -5341,6 +5614,10 @@ fn team_runner(ctx: TeamRunContext, run_id: String, control: TeamControl) {
         if batch.is_empty() {
             if run.all_done() {
                 if team_verdict(&run.review) == Some("pass") {
+                    if team_should_replan(&run) && team_add_replan(&mut run) {
+                        let _ = team::save(&run);
+                        continue;
+                    }
                     run.complete(&run.review.clone());
                     let _ = team::save(&run);
                     notify_team(&ctx, &run_id, "done", "team finished with a passing review");
@@ -5362,72 +5639,117 @@ fn team_runner(ctx: TeamRunContext, run_id: String, control: TeamControl) {
         }
 
         let mut stop_after_task = false;
-        for task_id in batch {
-            if control.state.load(Ordering::Relaxed) != TEAM_RUN {
-                stop_after_task = true;
-                break;
+        let parallel = team_batch_can_parallel(&run, &batch);
+        if parallel {
+            let mut jobs: Vec<(team::TeamTask, Value, u16, ModelProfile)> = Vec::new();
+            for task_id in &batch {
+                let Some(task) = run.task(task_id).cloned() else {
+                    continue;
+                };
+                run.mark_running(&task.id);
+                let args = team_task_args(&run, &task);
+                let (task_port, task_profile) =
+                    team_endpoint(ctx.edge_port, ctx.port, ctx.profile, &task);
+                jobs.push((task, args, task_port, task_profile));
             }
-            let Some(task) = run.task(&task_id).cloned() else {
-                continue;
-            };
-            run.mark_running(&task_id);
             let _ = team::save(&run);
-            let args = team_task_args(&run, &task);
-            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_blocking_subagent(
-                    &ctx.proxy,
-                    &args,
-                    ctx.port,
-                    ctx.workspace.as_ref(),
-                    ctx.gate.as_ref(),
-                    &ctx.permissions,
-                    &ctx.project,
-                    &ctx.chat,
-                    &ctx.session,
-                    &control.cancel,
-                    ctx.web_on,
-                    ctx.vision,
-                    ctx.profile,
-                )
-            }))
-            .unwrap_or_else(|_| "team member failed: panicked".into());
-            if control.state.load(Ordering::Relaxed) == TEAM_STOP || control.cancel.load(Ordering::Relaxed) {
-                run.stop();
+            let mut results: Vec<(team::TeamTask, String)> = Vec::new();
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for (task, args, task_port, task_profile) in jobs {
+                    let ctx = ctx.clone();
+                    let cancel = control.cancel.clone();
+                    handles.push(scope.spawn(move || {
+                        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            run_blocking_subagent(
+                                &ctx.proxy,
+                                &args,
+                                task_port,
+                                ctx.workspace.as_ref(),
+                                ctx.gate.as_ref(),
+                                &ctx.permissions,
+                                &ctx.project,
+                                &ctx.chat,
+                                &ctx.session,
+                                &cancel,
+                                ctx.web_on,
+                                ctx.vision,
+                                task_profile,
+                            )
+                        }))
+                        .unwrap_or_else(|_| "team member failed: panicked".into());
+                        (task, out)
+                    }));
+                }
+                for handle in handles {
+                    if let Ok(pair) = handle.join() {
+                        results.push(pair);
+                    }
+                }
+            });
+            let mut blocked = false;
+            for (task, out) in results {
+                if control.state.load(Ordering::Relaxed) == TEAM_STOP
+                    || control.cancel.load(Ordering::Relaxed)
+                {
+                    run.stop();
+                    let _ = team::save(&run);
+                    notify_team(&ctx, &run_id, "stopped", "stopped while a task was running");
+                    stop_after_task = true;
+                    break;
+                }
+                if team_process_result(&ctx, &run_id, &mut run, &task, &out) {
+                    blocked = true;
+                }
+            }
+            if blocked {
+                stop_after_task = true;
+            }
+        } else {
+            for task_id in batch {
+                if control.state.load(Ordering::Relaxed) != TEAM_RUN {
+                    stop_after_task = true;
+                    break;
+                }
+                let Some(task) = run.task(&task_id).cloned() else {
+                    continue;
+                };
+                run.mark_running(&task_id);
                 let _ = team::save(&run);
-                notify_team(&ctx, &run_id, "stopped", "stopped while a task was running");
-                stop_after_task = true;
-                break;
-            }
-            let failed =
-                out.starts_with("subagent failed") || out.starts_with("team member failed");
-            if failed {
-                run.fail_task(&task_id, &out);
-                if task.id == "plan" {
-                    let plan_state = run.task("plan").map(|task| (task.status, task.report.clone()));
-                    if let Some((team::TaskStatus::Blocked, report)) = plan_state {
-                        team_expand_plan(&mut run, &report);
-                    }
+                let args = team_task_args(&run, &task);
+                let (task_port, task_profile) =
+                    team_endpoint(ctx.edge_port, ctx.port, ctx.profile, &task);
+                let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_blocking_subagent(
+                        &ctx.proxy,
+                        &args,
+                        task_port,
+                        ctx.workspace.as_ref(),
+                        ctx.gate.as_ref(),
+                        &ctx.permissions,
+                        &ctx.project,
+                        &ctx.chat,
+                        &ctx.session,
+                        &control.cancel,
+                        ctx.web_on,
+                        ctx.vision,
+                        task_profile,
+                    )
+                }))
+                .unwrap_or_else(|_| "team member failed: panicked".into());
+                if control.state.load(Ordering::Relaxed) == TEAM_STOP
+                    || control.cancel.load(Ordering::Relaxed)
+                {
+                    run.stop();
+                    let _ = team::save(&run);
+                    notify_team(&ctx, &run_id, "stopped", "stopped while a task was running");
+                    stop_after_task = true;
+                    break;
                 }
-            } else {
-                run.finish_task(
-                    &task_id,
-                    &out,
-                    vec![format!("{} returned a report", task.owner)],
-                );
-                if task.phase == team::Phase::Review {
-                    run.review = out.clone();
-                    match team_verdict(&out) {
-                        Some("pass") => {}
-                        Some("fail") => team_review_failed(&mut run),
-                        Some("unknown") => team_review_unknown(&mut run, &out),
-                        _ => team_review_unknown(&mut run, &out),
-                    }
+                if team_process_result(&ctx, &run_id, &mut run, &task, &out) {
+                    stop_after_task = true;
+                    break;
                 }
-            }
-            let _ = team::save(&run);
-            if run.status == team::RunStatus::Blocked {
-                notify_team(&ctx, &run_id, "blocked", &run.last_error);
-                break;
             }
         }
         if stop_after_task || run.status == team::RunStatus::Blocked {
@@ -5617,6 +5939,26 @@ fn team_supervise(run: &mut team::TeamRun) -> bool {
     true
 }
 
+/// Edge0 is the better planner/reviewer when it is running on its own port.
+/// Writers stay on the main model so the team never splits a write across two
+/// servers. A missing or unhealthy Edge0 falls back to the main endpoint.
+fn team_endpoint(
+    edge_port: Option<u16>,
+    main_port: u16,
+    main_profile: ModelProfile,
+    task: &team::TeamTask,
+) -> (u16, ModelProfile) {
+    if let Some(port) = edge_port {
+        if task.id == "plan"
+            || task.id.starts_with("replan")
+            || task.phase == team::Phase::Review
+        {
+            return (port, profiles::EDGE0);
+        }
+    }
+    (main_port, main_profile)
+}
+
 fn team_task_args(run: &team::TeamRun, task: &team::TeamTask) -> Value {
     let mut prompt = format!(
         "Team goal: {}\n\nYour task: {} ({})\nOwner: {}\n\n",
@@ -5656,7 +5998,7 @@ fn team_task_args(run: &team::TeamRun, task: &team::TeamTask) -> Value {
         "agent": task.agent,
         "description": format!("team: {}", task.owner),
         "prompt": prompt,
-        "shared": task.is_writer(),
+        "shared": task.is_writer() && !run.isolate_writers,
         "background": false,
         "max_tokens": if task.id == "plan" { 8192 } else { 4096 }
     })
@@ -5731,6 +6073,8 @@ fn spawn_background_subagent(
         status: subagents::RUNNING.into(),
         report: String::new(),
         worktree: String::new(),
+        model: profile.label.into(),
+        port,
         started: store::now(),
         finished: 0,
         consumed: false,
@@ -11983,9 +12327,17 @@ impl App {
             || server::health_info(self.port)
                 .and_then(|info| info.images)
                 .unwrap_or(false);
+        let edge_port = self
+            .settings
+            .e_port
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port != self.port && server::health(*port));
         Ok(TeamRunContext {
             proxy,
             port: self.port,
+            edge_port,
             workspace: Some(workspace),
             gate: self.gate.clone(),
             permissions: self.permissions.clone(),
@@ -14638,6 +14990,15 @@ impl App {
                     .unwrap_or("web")
                     .trim()
                     .to_ascii_lowercase();
+                let isolate_requested = args
+                    .get("isolate")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                let isolate_ready = isolate_requested
+                    && self
+                        .workspace()
+                        .map(|ws| team_worktree_ready(ws.root()))
+                        .unwrap_or(false);
                 if let Some(active) = team::active(&self.project)
                     .into_iter()
                     .max_by_key(|run| run.updated)
@@ -14686,6 +15047,11 @@ impl App {
                     &preset,
                     &self.settings.workspace,
                 );
+                run.isolate_writers = isolate_ready;
+                if isolate_requested && !isolate_ready {
+                    run.last_error =
+                        "isolated worktrees need a clean git tree; using shared writers".into();
+                }
                 run.start();
                 let ctx = self.team_context(proxy.clone())?;
                 let run = start_team_runner(ctx, run)?;
@@ -16771,6 +17137,100 @@ mod context_tests {
     }
 
     #[test]
+    fn planner_and_reviewer_use_edge0_when_available() {
+        let project = team::TeamRun::new("p-team", "c-team", "goal", "project", "C:\\work");
+        let plan = &project.tasks[0];
+        let web = team::TeamRun::new("p-team", "c-team", "goal", "web", "C:\\work");
+        let writer = web.tasks.iter().find(|task| task.id == "implement").unwrap();
+        let review = web
+            .tasks
+            .iter()
+            .find(|task| task.phase == team::Phase::Review)
+            .unwrap();
+        assert_eq!(
+            team_endpoint(Some(8000), 8081, profiles::CODER, plan),
+            (8000, profiles::EDGE0)
+        );
+        assert_eq!(
+            team_endpoint(Some(8000), 8081, profiles::CODER, review),
+            (8000, profiles::EDGE0)
+        );
+        assert_eq!(
+            team_endpoint(Some(8000), 8081, profiles::CODER, writer),
+            (8081, profiles::CODER)
+        );
+        assert_eq!(
+            team_endpoint(None, 8081, profiles::CODER, plan),
+            (8081, profiles::CODER)
+        );
+    }
+
+    #[test]
+    fn parallel_batches_are_only_read_only_work() {
+        let mut run = team::TeamRun::new("p-team", "c-team", "goal", "web", "C:\\work");
+        run.tasks.push(team::TeamTask {
+            id: "audit".into(),
+            title: "audit".into(),
+            phase: team::Phase::Research,
+            agent: "explore".into(),
+            prompt: "audit".into(),
+            depends_on: Vec::new(),
+            files: Vec::new(),
+            acceptance: Vec::new(),
+            status: team::TaskStatus::Pending,
+            attempts: 0,
+            owner: "auditor".into(),
+            report: String::new(),
+            evidence: Vec::new(),
+            started: 0,
+            finished: 0,
+        });
+        run.tasks.push(team::TeamTask {
+            id: "plan".into(),
+            title: "plan".into(),
+            phase: team::Phase::Research,
+            agent: "explore".into(),
+            prompt: "plan".into(),
+            depends_on: Vec::new(),
+            files: Vec::new(),
+            acceptance: Vec::new(),
+            status: team::TaskStatus::Pending,
+            attempts: 0,
+            owner: "planner".into(),
+            report: String::new(),
+            evidence: Vec::new(),
+            started: 0,
+            finished: 0,
+        });
+        assert!(team_batch_can_parallel(
+            &run,
+            &["research".to_string(), "audit".to_string()]
+        ));
+        assert!(!team_batch_can_parallel(
+            &run,
+            &["research".to_string(), "implement".to_string()]
+        ));
+        assert!(!team_batch_can_parallel(
+            &run,
+            &["plan".to_string(), "research".to_string()]
+        ));
+    }
+
+    #[test]
+    fn a_passing_project_replans_once_then_finishes() {
+        let mut run = team::TeamRun::new("p-team", "c-team", "goal", "project", "C:\\work");
+        run.planned = true;
+        run.status = team::RunStatus::Running;
+        run.review = "VERDICT: PASS".into();
+        assert!(team_should_replan(&run));
+        assert!(team_add_replan(&mut run));
+        assert_eq!(run.replans, 1);
+        assert!(!team_expand_replan(&mut run, r#"{"tasks":[]}"#));
+        assert!(run.replan_done);
+        assert!(!team_should_replan(&run));
+    }
+
+    #[test]
     fn a_project_plan_expands_or_falls_back() {
         let plan = r#"{"tasks":[
           {"id":"t1","title":"build","phase":"implement","agent":"general","prompt":"build","files":["index.html"]},
@@ -17474,6 +17934,8 @@ mod context_tests {
             status: subagents::DONE.into(),
             report: String::new(),
             worktree: wt.display().to_string(),
+            model: "test".into(),
+            port: 0,
             started: store::now(),
             finished: store::now(),
             consumed: false,
@@ -17489,6 +17951,65 @@ mod context_tests {
         let removed = remove_worktree(&project, chat, &id, &base).unwrap();
         assert!(removed.contains("removed"), "{removed}");
         assert!(!wt.exists());
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(worktree_root(&project));
+    }
+
+    #[test]
+    fn team_writer_worktree_applies_as_a_commit() {
+        let base = std::env::temp_dir().join(format!("portside-team-wt-{}", store::new_id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let git = |args: &[&str]| {
+            let out = git_output(&base, args).unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Portside Test"]);
+        fs::write(base.join("a.txt"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "base"]);
+
+        let project = format!("test-{}", store::new_id());
+        let chat = "chat";
+        let wt = git_worktree(&project, &base).unwrap();
+        fs::write(wt.join("a.txt"), "two\n").unwrap();
+        fs::write(wt.join("b.txt"), "new\n").unwrap();
+        let id = subagents::new_id();
+        subagents::register_unchecked(subagents::Child {
+            id: id.clone(),
+            agent: "general".into(),
+            description: "team writer".into(),
+            prompt: "test".into(),
+            project: project.clone(),
+            chat: chat.into(),
+            status: subagents::DONE.into(),
+            report: String::new(),
+            worktree: wt.display().to_string(),
+            model: "coder".into(),
+            port: 8081,
+            started: store::now(),
+            finished: store::now(),
+            consumed: false,
+            background: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+
+        let note = apply_writer_worktree(&project, chat, &base, &wt, "implement page").unwrap();
+        assert!(note.contains("commit"), "{note}");
+        assert_eq!(fs::read_to_string(base.join("a.txt")).unwrap().trim(), "two");
+        assert_eq!(fs::read_to_string(base.join("b.txt")).unwrap().trim(), "new");
+        assert!(!wt.exists());
+        let status = git_output(&base, &["status", "--porcelain"]).unwrap();
+        assert!(String::from_utf8_lossy(&status.stdout).trim().is_empty());
+        let log = git_output(&base, &["log", "-1", "--pretty=%s"]).unwrap();
+        assert!(String::from_utf8_lossy(&log.stdout).contains("implement page"));
+
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(worktree_root(&project));
     }

@@ -14,12 +14,12 @@ tools, not an IDE.
 ## Current release
 
 - Public repo: `https://github.com/bradl3y21/portside`
-- Latest release: **v0.3.0** —
-  `https://github.com/bradl3y21/portside/releases/tag/v0.3.0`
+- Latest release: **v0.4.0** —
+  `https://github.com/bradl3y21/portside/releases/tag/v0.4.0`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `d24c4dd`; public commit: `fb7bd13`.
-- `cargo test`: **239 passed, 5 ignored, 0 failed**.
-- Binary: **14,100,480 bytes (13.45 MiB)** of a **30 MB** budget.
+- Source commit: `befa6de`; public commit: TBD.
+- `cargo test`: **244 passed, 5 ignored, 0 failed**.
+- Binary: **14,158,336 bytes (13.51 MiB)** of a **30 MB** budget.
 
 ## Run
 
@@ -54,7 +54,27 @@ opens the Browser / Files / Network split pane.
 | App log | `%LOCALAPPDATA%\llm-client\logs\app.log` |
 | Crash log | `%LOCALAPPDATA%\llm-client\crash.log` |
 
-## Latest session: durable team orchestrator
+## Latest session: parallel readers, Edge0 routing, replanning and worktrees
+
+- Read-only research/verify tasks now run in parallel up to the server slots;
+  writers still run alone. `--parallel 2` exposes two slots to the scheduler.
+- Planner/reviewer tasks route to a healthy Edge0 on `settings.e_port` when it
+  is not the main port; writers stay on Tiel. Child records now carry `model`
+  and `port`, shown in the Team/Agents lists.
+- A passing `project` review can add a read-only replanner task. It returns
+  `{"tasks":[]}` to finish or up to six new tasks; each batch gets a new gate
+  and review, bounded by `budget.max_replans` (default 3).
+- Isolated writer worktrees are opt-in (`worktrees` checkbox). They require a
+  clean tree with a HEAD commit; each patch is `git apply --3way` applied,
+  committed as `team: <title>`, and the worktree removed. A conflict blocks the
+  run and keeps the worktree.
+- Live worktree run: the first two writers landed as `team:` commits on the
+  main tree and `git status` stayed clean; the third writer stayed in its own
+  Node test harness. That is a real remaining risk: a writer can keep editing
+  its own test file, so a task-level time/test-loop guard is next.
+- `cargo test`: **244 passed, 5 ignored, 0 failed** (2026-12-03).
+
+## Previous session: durable team orchestrator
 
 - The Team tab start form now starts a persisted `TeamRun` through `team_start`,
   not an agent turn. The run is a background thread with a task graph,
@@ -107,8 +127,8 @@ opens the Browser / Files / Network split pane.
 
 ## Size and tests
 
-- Binary: **14,100,480 bytes (13.45 MiB)** of a **30 MB** budget.
-- `cargo test`: **239 passed, 5 ignored, 0 failed** (2026-12-03).
+- Binary: **14,158,336 bytes (13.51 MiB)** of a **30 MB** budget.
+- `cargo test`: **244 passed, 5 ignored, 0 failed** (2026-12-03).
 
 ## Private publishing
 
@@ -252,7 +272,10 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
 - Teams: `/team <goal>` runs the phase-based tool path; the Team tab starts a
   durable `TeamRun` with a persisted task graph, shared board, gate and review
   supervisor, pause/resume/stop/steer and restart resume. Presets are `web`,
-  `app`, `review` and `project` (a planner generates the graph). Team
+  `app`, `review` and `project` (a planner generates the graph). Read-only
+  research runs in parallel up to server slots, planner/reviewer tasks use a
+  healthy Edge0 on `e_port`, milestone replanning extends a project, and the
+  opt-in `worktrees` mode applies each writer as a `team:` commit. Team
   interaction stays in the Team tab. See `docs/TEAMS.md` and
   `docs/TEAM-ORCHESTRATOR.md`.
 - MCP: stdio and streamable HTTP servers from `mcp.json` (headers/session IDs,
@@ -328,33 +351,42 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
 3. **Edge0 runs long.** The 1024-round absolute ceiling plus a 32-round
    no-progress checkpoint keep a long turn bounded; auto-continue can run up to
    32 mission turns. Compaction is still a single blocking call.
-4. **A durable team uses one model and one server port for every task.** A
-   mixed Edge0 planner/reviewer plus Tiel workers needs per-child model/port
-   selection, which is not implemented yet.
+4. **Edge0 routing needs Edge0 already running.** Planner/reviewer tasks use a
+   healthy server on `settings.e_port`; there is no Settings toggle or
+   auto-start yet, and tasks fall back to the main model if it is absent.
 5. **Durable runs need the app open.** A closed app is recovered on the next
    launch and auto-resumes when the Team tab polls and the server is healthy,
    but a Windows reboot or a long sleep needs the app relaunched. There is no
    login-task auto-start yet.
-6. **The project planner is compact and single-model.** It returns 4-12 tasks;
-   a very large roadmap needs a later replanning cycle. Invalid or truncated
-   JSON falls back to the `web` preset, and the planner uses the same model/port
-   as the workers.
-7. **Read-only batches are sequential in the durable runner.** They are safe to
-   parallelize and are the next throughput improvement; writers stay serialized.
-8. **The old client crash is unreproduced.** No dump was found. If it recurs,
-   inspect `%LOCALAPPDATA%\llm-client\logs\app.log`,
-   `%LOCALAPPDATA%\llm-client\logs\server-8081.log` and Windows Event Viewer.
+6. **Replanning is bounded.** Only `project` runs replan, the planner returns
+   4-12 tasks, `max_replans` defaults to 3, and invalid/truncated JSON ends
+   replanning. File ownership across replan batches is not re-checked.
+7. **Worktree mode is opt-in and consequential.** It needs a clean tree with a
+   HEAD commit and writes one `team:` commit per writer to the current branch.
+   A conflict blocks the run and keeps the worktree, but there is no three-way
+   resolution UI yet. A writer interrupted after its commit but before its task
+   save can re-run from the new HEAD.
+8. **Parallel readers need server slots.** With Tiel's `--parallel 1` the
+   read-only batch is still serial; `--parallel 2` exposes two slots, but each
+   slot gets half of the configured context.
+9. **A writer can stay in its own test loop.** The live worktree run's third
+   writer kept editing `test-app.js` and re-running Node. Edits count as
+   progress, so the 4 hour subagent cap and Stop are the backstop; a task-level
+   time/test-loop guard is next.
+10. **The old client crash is unreproduced.** No dump was found. If it recurs,
+    inspect `%LOCALAPPDATA%\llm-client\logs\app.log`,
+    `%LOCALAPPDATA%\llm-client\logs\server-8081.log` and Windows Event Viewer.
 
 ## Next, in order
 
-1. **Planner refinement**: replan after a milestone, grow the graph beyond one
-   planner pass, and check file ownership across tasks. The `project` preset is
-   live and verified.
-2. **Parallel read-only batches** in the durable runner; writers stay serialized.
-3. **Per-child model/profile**: Edge0 as planner/reviewer and Tiel as workers
-   needs a second server port and a runner-side selector.
-4. **Worktree isolation** for writers with three-way apply and conflict
-   handling; the shared-workspace path remains the default.
+1. **Worktree conflict resolution UI**: show the applied commit, the kept
+   worktree and allow a retry/abort after a three-way conflict.
+2. **Task-level time/token budget** and a writer test-loop guard, so one writer
+   cannot spend hours on its own harness.
+3. **Edge0 Settings toggle and auto-start**, plus per-child model overrides for
+   custom agents.
+4. **Planner ownership validation across replan batches**, and a larger graph
+   than one compact planner pass.
 5. **Physical Android device pass**; the fake-adb loop passes, but real
    rendering, logcat and performance still need hardware.
 6. **LSP rename/code actions/formatters**; diagnostics and navigation exist.

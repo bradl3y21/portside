@@ -157,14 +157,14 @@ Every child, blocking or background, writes two files:
 %LOCALAPPDATA%\llm-client\projects\<project>\subagents\<chat>\<id>.msgs.json
 ```
 
-The first is metadata (agent, prompt, status, report, worktree, timestamps);
-the second is the full child conversation, updated after every tool round. The
-metadata file is separate so the panel can poll status without reading
-transcripts.
+The first is metadata (agent, prompt, status, report, worktree, model, port,
+timestamps); the second is the full child conversation, updated after every
+tool round. The metadata file is separate so the panel can poll status without
+reading transcripts.
 
 `Ctrl+Alt+A` opens the **Agents** panel (also in the palette):
 
-- the list shows status, agent, description and age;
+- the list shows status, agent, description, age and the model:port that ran it;
 - selecting a child shows its report and complete transcript;
 - background children have Stop; every child with a worktree has Diff, Apply
   and Remove;

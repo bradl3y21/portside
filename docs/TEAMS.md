@@ -62,11 +62,11 @@ returns, the lead still inspects the result, runs the gate and asks for its own
 independent review.
 
 The `project` preset starts with one read-only planner task. The planner returns
-a JSON task graph (1-24 tasks, dependencies, files, acceptance checks). The host
-validates it, adds the tasks and ensures a final review exists; if the JSON is
-invalid or the planner fails, the host falls back to the `web` preset graph.
-This is the multi-day path: the graph can describe a roadmap larger than one
-sitting, and the supervisor adds fix/verify tasks from failed reviews.
+a compact JSON task graph (4-12 tasks, dependencies, owned files). The host
+validates it, synthesizes prompts/acceptance checks and ensures a final review
+exists; if the JSON is invalid or the planner fails, the host falls back to the
+`web` preset graph. This is the multi-day path: the graph can describe a roadmap
+larger than one sitting, and milestone replanning can extend it.
 
 ## Durable team runs (v1)
 
@@ -89,6 +89,42 @@ app restart. The chat `/team` command remains the model-driven path.
   retried with its attempt recorded.
 - The run strip in the Team tab shows status, current task, gate/review, a task
   list and pause/resume/stop; the composer queues steering for the next task.
+
+### Parallel read-only work
+
+Research and verification tasks may run together, up to the server's parallel
+slots. Writers always run alone: the scheduler gives a ready writer priority and
+never mixes it with another task. On a `--parallel 1` server the batch is still
+one task at a time.
+
+### Edge0 planner and reviewer
+
+If an Edge0 server is healthy on `settings.e_port` (default 8000) and it is not
+the main port, planner/reviewer tasks route there with the Edge0 profile while
+writers stay on the main Tiel port. If Edge0 is not running, those tasks fall
+back to the main model. Member records show `model:port` in the Team and Agents
+lists.
+
+### Replanning after a milestone
+
+When a `project` run's tasks are done and the review passes, a read-only
+replanner reads the goal, board and last review. It returns either additional
+tasks or `{"tasks":[]}`. Additional batches get a new gate/review and are
+bounded by `budget.max_replans` (default 3); an empty plan marks the run done.
+
+### Isolated writer worktrees
+
+The Team start form has a `worktrees` checkbox. It is off by default. When it is
+on and the project is a clean git tree with a HEAD commit:
+
+- each writer gets a detached worktree from the current HEAD;
+- its patch is applied to the main tree with `git apply --3way`;
+- the applied changes are committed as `team: <task title>`;
+- the worktree is removed and the next writer starts from the new HEAD.
+
+A dirty tree, a missing HEAD, or a conflict blocks the run and keeps the
+worktree for inspection. With the checkbox off, or a tree that is not ready,
+writers use the shared serialized workspace and no commits are created.
 
 The old phase-based `team` tool still runs one research -> implement -> review
 cycle in the chat. The durable runner is the long-horizon path.
@@ -150,4 +186,9 @@ the board and steering stay together.
 - A `project` run on Tiel planned 8 tasks in one compact JSON graph; the host
   validated it, ran all writers and a verify task, and finished with
   `VERDICT: PASS`.
-- `cargo test`: **239 passed, 5 ignored, 0 failed** (2026-12-03).
+- A worktree-mode project run applied its first two writers as `team:` commits
+  and kept `git status` clean; the third writer remained in its own Node test
+  harness, which is recorded as a remaining task-level guard risk.
+- Parallel-batch policy, Edge0 planner/reviewer routing, milestone replanning
+  and worktree apply/commit each have deterministic tests.
+- `cargo test`: **244 passed, 5 ignored, 0 failed** (2026-12-03).

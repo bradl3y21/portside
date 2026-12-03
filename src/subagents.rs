@@ -35,6 +35,8 @@ pub struct Child {
     pub status: String,
     pub report: String,
     pub worktree: String,
+    pub model: String,
+    pub port: u16,
     pub started: u64,
     pub finished: u64,
     pub consumed: bool,
@@ -55,6 +57,10 @@ pub struct Record {
     pub status: String,
     pub report: String,
     pub worktree: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub port: u16,
     pub started: u64,
     pub finished: u64,
 }
@@ -161,6 +167,8 @@ pub fn save_meta(project: &str, chat: &str, id: &str) -> Result<(), String> {
         status: child.status,
         report: child.report,
         worktree: child.worktree,
+        model: child.model,
+        port: child.port,
         started: child.started,
         finished: child.finished,
     };
@@ -415,6 +423,8 @@ mod tests {
             status: RUNNING.into(),
             report: String::new(),
             worktree: String::new(),
+            model: "test".into(),
+            port: 0,
             started: now(),
             finished: 0,
             consumed: false,

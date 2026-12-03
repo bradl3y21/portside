@@ -79,6 +79,9 @@ pub struct TeamBudget {
     /// Supervisor cycles after the planned tasks are done.
     #[serde(default = "default_cycles")]
     pub max_cycles: u32,
+    /// Replanning passes after a passing review. Zero disables replanning.
+    #[serde(default = "default_replans")]
+    pub max_replans: u32,
     /// A run with no completed task for this long is blocked.
     #[serde(default = "default_idle_secs")]
     pub max_idle_secs: u64,
@@ -99,6 +102,9 @@ fn default_failures() -> u32 {
 fn default_cycles() -> u32 {
     20
 }
+fn default_replans() -> u32 {
+    3
+}
 fn default_idle_secs() -> u64 {
     60 * 60
 }
@@ -115,6 +121,7 @@ impl Default for TeamBudget {
             max_attempts_per_task: default_attempts(),
             max_consecutive_failures: default_failures(),
             max_cycles: default_cycles(),
+            max_replans: default_replans(),
             max_idle_secs: default_idle_secs(),
         }
     }
@@ -193,6 +200,11 @@ pub struct TeamRun {
     /// planned; a project run starts with one read-only planner task.
     #[serde(default = "default_planned")]
     pub planned: bool,
+    /// Writers run in isolated git worktrees and their patches are applied to
+    /// the main tree one at a time. Default false keeps the shared-workspace
+    /// path, which needs no clean tree and no commits.
+    #[serde(default)]
+    pub isolate_writers: bool,
     #[serde(default)]
     pub board: Vec<BoardEntry>,
     #[serde(default)]
@@ -211,6 +223,10 @@ pub struct TeamRun {
     pub resume_count: u32,
     #[serde(default)]
     pub cycles: u32,
+    #[serde(default)]
+    pub replans: u32,
+    #[serde(default)]
+    pub replan_done: bool,
     #[serde(default)]
     pub consecutive_failures: u32,
     #[serde(default)]
@@ -244,6 +260,7 @@ impl TeamRun {
             budget: TeamBudget::default(),
             tasks,
             planned,
+            isolate_writers: false,
             board: Vec::new(),
             gate: String::new(),
             gate_pending: false,
@@ -253,6 +270,8 @@ impl TeamRun {
             last_error: String::new(),
             resume_count: 0,
             cycles: 0,
+            replans: 0,
+            replan_done: false,
             consecutive_failures: 0,
             last_progress: now,
             version: TEAM_VERSION,
@@ -668,34 +687,104 @@ impl TeamRun {
     /// empty or invalid the caller falls back to the preset. A review task is
     /// always present, so the run cannot finish without a verdict.
     pub fn apply_plan(&mut self, tasks: Vec<TeamTask>) -> Result<(), String> {
+        self.apply_plan_inner(tasks, false)
+    }
+
+    /// Add tasks after a milestone review. Always adds a fresh review for the
+    /// new work, even though the old review is still in the graph.
+    pub fn apply_extension(&mut self, tasks: Vec<TeamTask>) -> Result<(), String> {
+        self.apply_plan_inner(tasks, true)
+    }
+
+    fn apply_plan_inner(
+        &mut self,
+        tasks: Vec<TeamTask>,
+        force_review: bool,
+    ) -> Result<(), String> {
         if tasks.is_empty() {
             return Err("the planner returned no tasks".into());
         }
         let mut candidate = self.clone();
         let mut ids: HashSet<String> = candidate.tasks.iter().map(|task| task.id.clone()).collect();
+        let mut added = Vec::new();
         for task in &tasks {
             if !ids.insert(task.id.clone()) {
                 return Err(format!("planner task id {} is duplicated", task.id));
             }
+            added.push(task.id.clone());
         }
         for task in tasks {
             candidate.add_task(task)?;
         }
-        if !candidate.tasks.iter().any(|task| task.phase == Phase::Review) {
-            let writers: Vec<String> = candidate
-                .tasks
-                .iter()
-                .filter(|task| task.is_writer())
-                .map(|task| task.id.clone())
-                .collect();
+        let has_review = candidate.tasks.iter().any(|task| task.phase == Phase::Review);
+        if force_review || !has_review {
+            let mut deps: Vec<String> = if force_review {
+                candidate
+                    .tasks
+                    .iter()
+                    .filter(|task| added.contains(&task.id) && task.is_writer())
+                    .map(|task| task.id.clone())
+                    .collect()
+            } else {
+                candidate
+                    .tasks
+                    .iter()
+                    .filter(|task| task.is_writer())
+                    .map(|task| task.id.clone())
+                    .collect()
+            };
+            if deps.is_empty() {
+                deps = added.clone();
+            }
             let goal = candidate.goal.clone();
-            candidate.add_review_task(&writers, &goal)?;
+            candidate.add_review_task(&deps, &goal)?;
         }
         candidate.validate()?;
         candidate.planned = true;
         candidate.updated = store::now();
         *self = candidate;
         Ok(())
+    }
+
+    /// Add the read-only replan pass that runs after a passing review. It sees
+    /// every completed task and returns either new tasks or an empty plan.
+    pub fn add_replan_task(&mut self, goal: &str) -> Result<String, String> {
+        if self.replans >= self.budget.max_replans.max(1) {
+            return Err("the replan budget is exhausted".into());
+        }
+        let deps: Vec<String> = self
+            .tasks
+            .iter()
+            .filter(|task| matches!(task.status, TaskStatus::Done | TaskStatus::Skipped))
+            .map(|task| task.id.clone())
+            .collect();
+        let existing: Vec<String> = self.tasks.iter().map(|task| task.id.clone()).collect();
+        let id = self.next_id("replan");
+        self.tasks.push(TeamTask {
+            id: id.clone(),
+            title: "replan the remaining work".into(),
+            phase: Phase::Research,
+            agent: "explore".into(),
+            prompt: replan_prompt(goal, &self.review, &existing),
+            depends_on: deps,
+            files: Vec::new(),
+            acceptance: vec![
+                "Return {\"tasks\":[]} when the goal is fully met".into(),
+                "Return only additional tasks with new ids".into(),
+            ],
+            status: TaskStatus::Pending,
+            attempts: 0,
+            owner: "replanner".into(),
+            report: String::new(),
+            evidence: Vec::new(),
+            started: 0,
+            finished: 0,
+        });
+        self.replans = self.replans.saturating_add(1);
+        self.replan_done = false;
+        self.status = RunStatus::Running;
+        self.updated = store::now();
+        Ok(id)
     }
 
     /// The safe path when the planner is unavailable or its JSON is invalid.
@@ -817,11 +906,15 @@ impl TeamRun {
             .iter()
             .filter(|task| task.status == TaskStatus::Pending)
             .count();
-        format!(
+        let mut out = format!(
             "{} · {done}/{} done · {running} running · {pending} pending · {blocked} blocked",
             run_status_name(self.status),
             self.tasks.len()
-        )
+        );
+        if self.replans > 0 {
+            out.push_str(&format!(" · {} replan(s)", self.replans));
+        }
+        out
     }
 }
 
@@ -871,6 +964,26 @@ pub fn plan_task(goal: &str) -> TeamTask {
         started: 0,
         finished: 0,
     }
+}
+
+pub fn replan_prompt(goal: &str, review: &str, existing: &[String]) -> String {
+    format!(
+        "You are the replanner for a long-horizon Portside team. The planned tasks are complete \
+         and the reviewer passed. Read the goal, the last review and the board.\n\nGoal: {goal}\n\n\
+         Last review:\n{}\n\nExisting task ids: {}\n\nReturn ONE compact JSON object and nothing \
+         else:\n{{\"tasks\":[]}} when the goal is fully met, or\n\
+         {{\"tasks\":[{{\"id\":\"r1\",\"title\":\"short title\",\"phase\":\"research|implement|review|verify|fix\",\"agent\":\"explore|general|review\",\"depends_on\":[\"t1\"],\"files\":[\"path\"]}}]}}\n\n\
+         Rules:\n\
+         - Return 1 to 6 additional tasks, or an empty tasks array to finish.\n\
+         - Use new ids r1..rN that do not collide with the existing ids.\n\
+         - Do not repeat completed work. Depend only on completed ids or earlier new ids.\n\
+         - Writers must name the files they own; do not overlap another writer.\n\
+         - Include a final review task only if you added writer tasks; the host also adds one.\n\
+         - Do not include prompt, acceptance, owner or prose fields.\n\
+         - Never truncate the JSON. Do not edit files.",
+        head_chars(review, 4000),
+        existing.join(", ")
+    )
 }
 
 pub fn planner_prompt(goal: &str) -> String {
@@ -1554,6 +1667,35 @@ mod tests {
         assert!(run.validate().is_ok());
         assert!(run.tasks.iter().any(|task| task.id == "research"));
         assert!(run.tasks.iter().any(|task| task.phase == Phase::Review));
+    }
+
+    #[test]
+    fn replan_extension_adds_new_work_and_a_fresh_review() {
+        let mut run = sample("build an app", "project");
+        run.apply_fallback_plan().unwrap();
+        run.start();
+        let review = run.add_review_task(&[], "build an app").unwrap();
+        run.mark_running(&review);
+        run.finish_task(&review, "VERDICT: PASS", vec![]);
+        run.review = "VERDICT: PASS".into();
+        assert!(run.add_replan_task("build an app").is_ok());
+        assert_eq!(run.replans, 1);
+        assert!(run.tasks.iter().any(|task| task.id.starts_with("replan")));
+
+        let extension = r#"{"tasks":[
+          {"id":"r1","title":"more","phase":"implement","agent":"general","prompt":"more work","files":["a.txt"]}
+        ]}"#;
+        run.apply_extension(parse_plan(extension, "build an app"))
+            .unwrap();
+        assert!(run.tasks.iter().any(|task| task.id == "r1"));
+        assert!(
+            run.tasks
+                .iter()
+                .filter(|task| task.phase == Phase::Review)
+                .count()
+                >= 2
+        );
+        assert!(run.validate().is_ok());
     }
 
     #[test]

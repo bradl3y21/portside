@@ -699,6 +699,8 @@ body.is-resizing {
 .team-head .ghost { width: auto; flex: 0 0 auto; padding: 0 8px; }
 .team-start { display: flex; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--border); }
 .team-start input { flex: 1; min-width: 0; }
+.team-start .team-isolate { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.team-start .team-isolate input { flex: 0 0 auto; min-width: 0; accent-color: var(--accent); }
 .team-start select { flex: 0 0 auto; }
 .team-start .accent { width: auto; flex: 0 0 auto; padding: 0 14px; }
 .team-run { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--border); background: var(--panel-2); }

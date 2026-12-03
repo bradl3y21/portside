@@ -919,7 +919,11 @@
       return;
     }
     if (teamRunStatus) teamRunStatus.textContent = run.status || "unknown";
-    if (teamRunProgress) teamRunProgress.textContent = run.summary || "";
+    if (teamRunProgress) {
+      teamRunProgress.textContent = `${run.summary || ""}${
+        run.isolate_writers ? " · isolated worktrees" : ""
+      }`;
+    }
     const tasks = run.tasks || [];
     const current =
       tasks.find((task) => task.status === "running") ||
@@ -933,6 +937,7 @@
     }
     if (teamRunGate) {
       const bits = [];
+      if (run.isolate_writers) bits.push("isolated worktrees");
       if (run.gate_pending) bits.push("gate pending");
       else if (run.gate) bits.push((run.gate.split("\n")[0] || "").trim());
       if (run.review) {
@@ -1001,8 +1006,9 @@
       return;
     }
     const preset = teamPreset ? teamPreset.value : "web";
+    const isolate = !!$("#team-isolate")?.checked;
     if (teamGoal) teamGoal.value = "";
-    ipc("team_start", { goal, preset })
+    ipc("team_start", { goal, preset, isolate })
       .then((d) => {
         state.teamRun = d.run || null;
         state.teamChat = true;
@@ -1017,6 +1023,7 @@
         renderTeamRun();
         renderTeamChrome();
         refreshTeam();
+        if (d.run && d.run.last_error) setStatus("team started", d.run.last_error);
       })
       .catch(showError);
   }
@@ -1056,7 +1063,9 @@
       .then((data) => {
         const members = data.children || [];
         const signature = members
-          .map((m) => [m.id, m.agent, m.status, m.description, (m.report || "").length].join(":"))
+          .map((m) =>
+            [m.id, m.agent, m.status, m.description, m.model || "", m.port || 0, (m.report || "").length].join(":")
+          )
           .join("|");
         state.team = members;
         if (signature !== teamSignature) {
@@ -1084,8 +1093,9 @@
       const row = document.createElement("button");
       row.className = "file-row" + (member.id === teamMemberId ? " is-active" : "");
       const age = member.age ? ` · ${member.age}s` : "";
-      row.textContent = `${member.status} · ${member.agent} · ${member.description}${age}`;
-      row.title = member.prompt || member.description;
+      const model = member.model ? ` · ${member.model}:${member.port || ""}` : "";
+      row.textContent = `${member.status} · ${member.agent} · ${member.description}${age}${model}`;
+      row.title = `${member.prompt || member.description}${model}`;
       row.addEventListener("click", () => selectTeamMember(member.id));
       teamList.append(row);
     }
@@ -1129,7 +1139,8 @@
       const status = document.createElement("div");
       status.className = "meta";
       const age = member.age ? ` · ${member.age}s` : "";
-      status.textContent = `${member.status}${age}`;
+      const model = member.model ? ` · ${member.model}:${member.port || ""}` : "";
+      status.textContent = `${member.status}${age}${model}`;
       card.append(role, status);
       const detail = String(member.report || "").trim().split("\n")[0];
       if (detail) {

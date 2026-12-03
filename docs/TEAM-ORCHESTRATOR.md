@@ -50,6 +50,19 @@ one report. It is not enough for a multi-day project:
   validates it, synthesizes the prompts and acceptance checks, forces read-only
   phases to explore/review agents, and falls back to the `web` preset when the
   JSON is invalid or truncated. The planner gets an 8192-token output budget.
+- Read-only research and verification tasks run in parallel up to the server's
+  slots. A writer always runs alone, so two writers never edit together.
+- Planner and review tasks route to a healthy Edge0 server on `settings.e_port`
+  when one is running; writers stay on the main Tiel port. Subagent records now
+  carry `model` and `port`, shown in the Team/Agents lists.
+- After a passing `project` review, a read-only replanner can add up to
+  `budget.max_replans` new task batches. It returns `{"tasks":[]}` to finish;
+  each added batch gets a fresh review and gate.
+- Isolated writer worktrees are opt-in (the Team tab `worktrees` checkbox). They
+  need a clean git tree with a HEAD commit. Each writer patch is applied to the
+  main tree with `git apply --3way`, committed as `team: <title>`, and the
+  worktree is removed. A conflict or dirty tree blocks the run and keeps the
+  worktree for inspection; otherwise the shared serialized path is used.
 - A review `VERDICT: FAIL` adds a fix task and a follow-up review. `UNKNOWN`
   adds a read-only verification task and another review. The cycle/task budgets
   bound this loop. A reviewer that returns no text gets an explicit UNKNOWN,
@@ -78,6 +91,7 @@ TeamRun {
   id, project, chat, goal, preset, workspace,
   status: Planning | Running | Paused | Blocked | Done | Failed | Stopped,
   created, updated, resume_count,
+  planned, isolate_writers, replans, replan_done,
   budget: TeamBudget,
   tasks: Vec<TeamTask>,
   board: Vec<BoardEntry>,
@@ -102,7 +116,7 @@ BoardEntry {
 
 TeamBudget {
   max_wall_secs, max_tasks, max_attempts_per_task,
-  max_consecutive_failures, max_cycles, max_idle_secs,
+  max_consecutive_failures, max_cycles, max_replans, max_idle_secs,
 }
 ```
 
@@ -208,9 +222,12 @@ new task and no new evidence blocks the run instead of spinning.
 
 - Per subagent: existing 4 hour wall clock, repeated-call guard, stall guard.
 - Per team: wall clock (default 7 days), max tasks (200), attempts per task (3),
-  consecutive failures (3), supervisor cycles (20), idle time (1 hour).
-- Writers remain serialized in the shared workspace until worktree isolation and
-  an explicit merge/apply step are verified.
+  consecutive failures (3), supervisor cycles (20), replan passes (3), idle time
+  (1 hour).
+- Writers are serialized in the shared workspace by default. The opt-in
+  worktree mode requires a clean tree with a HEAD commit; each writer patch is
+  three-way applied and committed, and a conflict blocks instead of forcing a
+  merge. The main tree is checked clean before every apply.
 - Gate and approvals remain in force. A blocked run reports the exact command,
   file or decision it needs.
 
@@ -230,8 +247,8 @@ and renders durable state; it does not depend on a model turn being open.
 
 ## Implementation status
 
-1. **Done** — `src/team.rs`: data model, preset plan, dependency scheduler,
-   retry/budget, atomic persistence, 9 unit tests.
+1. **Done** - `src/team.rs`: data model, preset plan, dependency scheduler,
+   retry/budget/replan rules, atomic persistence and 14 module tests.
 2. **Done** — background runner per run, task prompt builder, subagent calls,
    pause/resume/stop, save after each transition.
 3. **Done** — `team_start`, `team_status`, `team_pause`, `team_resume`,
@@ -241,16 +258,23 @@ and renders durable state; it does not depend on a model turn being open.
 5. **Done** - `project` planner: compact JSON graph, host validation and prompt
    synthesis, read-only agent enforcement, and preset fallback. Live 8-task run
    ended in `VERDICT: PASS`.
-6. **Open** - per-writer worktrees with explicit merge/apply; only after the
-   shared-workspace path is stable.
+6. **Done** - parallel read-only research/verify batches, with writers kept
+   serialized.
+7. **Done** - Edge0 planner/reviewer routing on a healthy `settings.e_port`,
+   plus `model`/`port` in child records and Team/Agents rows.
+8. **Done** - milestone replanning after a passing `project` review, bounded by
+   `budget.max_replans`.
+9. **Done** - opt-in isolated writer worktrees: clean-tree check, `git apply
+   --3way`, one `team:` commit per writer, worktree cleanup, and a blocked run
+   with the worktree kept on conflict.
 
 ## Next
 
-- **Planner refinement**: replan after a milestone, grow the graph beyond one
-  planner pass, and check file ownership across tasks.
-- **Parallel read-only batches**: the durable runner currently walks a batch
-  sequentially. Parallel research is safe because those agents cannot write.
-- **Per-child model/profile**: a mixed team (Edge0 planner/reviewer, Tiel
-  workers) needs a second server port and a runner that selects it.
-- **Token/cost budget** and an auto-continue policy across app restarts.
-- **Worktree isolation** with three-way apply for writers.
+- **Worktree conflict UX**: a three-way conflict currently blocks the run and
+  keeps the worktree. Add a resolution/apply view and a retry step.
+- **Planner refinement**: ownership checks across replans and a larger graph
+  beyond one planner pass.
+- **Mixed-model settings**: expose the Edge0 team toggle/port in Settings and
+  optionally start Edge0 for a run instead of requiring it to be healthy first.
+- **Token/cost budget**, auto-start on login, and a notification policy for
+  multi-day runs.
