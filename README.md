@@ -159,7 +159,7 @@ llm-client web [model.gguf] [--autostart] [--ask "prompt"] [--page N]
 ```
 
 wry/WebView2 window with a server sidebar (status, VRAM headroom, Start/Stop)
-and a streaming chat pane. Four tabs: **Chat**, **Voice**, **Models** and
+and a streaming chat pane. Five tabs: **Chat**, **Team**, **Voice**, **Models** and
 **Settings**.
 
 - **Voice** runs Haru-4B locally: start the server, press Talk, and speak. Haru

@@ -385,6 +385,7 @@
       approvalTitle.textContent = d.title || "Approval";
       approvalBody.textContent = d.body || "";
       approval.hidden = false;
+      window.focus();
       $("#approval-allow").focus();
     },
 

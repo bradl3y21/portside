@@ -2033,6 +2033,7 @@
     $("#approval-body").textContent = d.body || "";
     $("#approval-panel").hidden = false;
     setStatus("approval required", d.title || "");
+    window.focus();
     $("#approval-apply").focus();
   }
 

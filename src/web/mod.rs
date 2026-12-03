@@ -870,6 +870,7 @@ pub fn run(
                 reply,
             }) => {
                 app.approvals.insert(id, reply);
+                window.set_focus();
                 eval(
                     &webview,
                     event_js(
