@@ -17,7 +17,7 @@ tools, not an IDE.
 - Latest release: **v0.3.0** —
   `https://github.com/bradl3y21/portside/releases/tag/v0.3.0`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `d24c4dd`; public commit: TBD.
+- Source commit: `d24c4dd`; public commit: `fb7bd13`.
 - `cargo test`: **239 passed, 5 ignored, 0 failed**.
 - Binary: **14,100,480 bytes (13.45 MiB)** of a **30 MB** budget.
 
@@ -153,7 +153,7 @@ bundle a model. Setup and troubleshooting: `docs/INSTALL.md`.
 
 The engine release is `engine-v0.1.0` in `llama-moe-tier`: the CUDA asset
 bundles the CUDA 13.5 runtime and was verified on an RTX 5080; the CPU asset is
-the fallback. The client installer release is `v0.2.0`. The public snapshot was
+the fallback. The client installer release is `v0.3.0`. The public snapshot was
 verified with a fresh clone plus `cargo check`, and the no-gh/no-git install
 path was verified with HTTP zip downloads.
 
@@ -161,6 +161,7 @@ path was verified with HTTP zip downloads.
 
 Public commits (clean snapshot):
 
+- `fb7bd13` project planner: compact JSON graph, host validation and fallback;
 - `00b4bc2` durable teams from the Team tab: task graph, background runner,
   gate/supervisor, pause/resume/stop and restart resume;
 - `670d82a` keep subagent evidence and stop read loops;
