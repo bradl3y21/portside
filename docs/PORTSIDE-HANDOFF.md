@@ -22,7 +22,7 @@ tools, not an IDE.
 - `cargo test`: **309 passed, 5 ignored, 0 failed**.
 - Context engine: **v2, 23 Python tests passed**.
 - Binary: **14,815,744 bytes (14.13 MiB)** of a **30 MB** budget.
-- Installer: **5,275,118 bytes**.
+- Installer: **5,275,066 bytes**.
 
 ## What changed in v0.13.0
 
@@ -426,7 +426,7 @@ opens the Browser / Files / Network split pane.
 ## Size and tests
 
 - Binary: **14,815,744 bytes (14.13 MiB)** of a **30 MB** budget.
-- Installer: **5,275,118 bytes**.
+- Installer: **5,275,066 bytes**.
 - `cargo test`: **309 passed, 5 ignored, 0 failed** (2026-12-04).
 - Context engine: **v2, 23 Python tests passed**.
 
