@@ -18,7 +18,7 @@ tools, not an IDE.
 - Latest release: **v0.14.0** â€”
   `https://github.com/bradl3y21/portside/releases/tag/v0.14.0`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `PENDING`; public commit: `PENDING`.
+- Source commit: `0e72cfa`; public commit: `9a54cc0`.
 - `cargo test`: **320 passed, 5 ignored, 0 failed**.
 - Context engine: **v2, 23 Python tests passed**; Rust port in `src/context.rs`
   with 10 module tests.
@@ -502,6 +502,8 @@ path was verified with HTTP zip downloads.
 
 Public commits (clean snapshot):
 
+- `9a54cc0` port the context engine into the Rust runtime;
+- `a01e6ac` docs: correct the v0.13.0 installer size;
 - `59c99dc` enrich conflict cards and expose team budgets;
 - `afcbe9e` docs: record the v0.12.0 public commit;
 - `3cf59bc` merge workspaces and nest the workspace list;
