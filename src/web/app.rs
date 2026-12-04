@@ -1653,7 +1653,7 @@ fn scan_models() -> Vec<Model> {
                 bits.push(format!("{} ctx", i.context));
             }
             bits.push("edge0".into());
-            meta = bits.join("  Ã‚Â·  ");
+            meta = bits.join("  |  ");
         }
         rows.push(Model {
             path: p.display().to_string(),

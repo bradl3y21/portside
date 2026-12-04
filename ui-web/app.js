@@ -889,8 +889,8 @@
     const hint = $("#team-hint");
     if (hint) {
       hint.textContent = working
-        ? "Enter steers the running team · Shift+Enter newline"
-        : "Enter sends · Shift+Enter newline";
+        ? "Enter steers the running team | Shift+Enter newline"
+        : "Enter sends | Shift+Enter newline";
     }
   }
 
@@ -2427,9 +2427,12 @@
   // --------------------------------------------------------------- session / status
   function setSession(s) {
     if (!s) return;
-    $("#st-tokens").textContent = `${s.in} / ${s.out} out`;
-    $("#st-context").textContent = `${s.ctx} / ${s.max}`;
-    $("#st-speed").textContent = `${s.speed} tok/s`;
+    const tokens = $("#st-tokens");
+    const context = $("#st-context");
+    const speed = $("#st-speed");
+    if (tokens) tokens.textContent = `${s.in} / ${s.out} out`;
+    if (context) context.textContent = `${s.ctx} / ${s.max}`;
+    if (speed) speed.textContent = `${s.speed} tok/s`;
     if (typeof s.team === "boolean") {
       const entering = s.team && !state.teamChat;
       state.teamChat = s.team;
@@ -2710,7 +2713,10 @@
     if (s.model && s.model !== state.modelName) {
       state.modelName = s.model;
       const name = $("#model-name");
-      if (name) name.textContent = s.model;
+      if (name) {
+        name.textContent = s.model;
+        name.title = s.model;
+      }
     }
     if (typeof s.compacting === "boolean") {
       if (s.compacting) setCompaction(true, s.detail || "");
@@ -2754,27 +2760,31 @@
     const newChatButton = $("#project-new-chat");
     if (newChatButton) newChatButton.disabled = !active;
     const defaultButton = $("#project-default");
-    if (defaultButton) defaultButton.disabled = !active || active.default;
+    if (defaultButton) {
+      defaultButton.disabled = !active;
+      defaultButton.hidden = !active || active.default;
+      defaultButton.textContent = "default";
+    }
     const pinButton = $("#project-pin");
     if (pinButton) {
       pinButton.disabled = !active;
       pinButton.textContent = active && active.pinned ? "unpin" : "pin";
     }
     const removeButton = $("#project-remove");
-    if (removeButton) removeButton.disabled = !active || active.default;
+    if (removeButton) {
+      removeButton.disabled = !active;
+      removeButton.hidden = !active || active.default;
+    }
+    const others = state.projects.filter((project) => project.id !== state.project);
+    const title = $("#projects-title");
+    if (title) title.hidden = !others.length;
     const box = $("#projects");
     box.replaceChildren();
-    if (!state.projects.length) {
-      const empty = document.createElement("div");
-      empty.className = "empty";
-      empty.textContent = "no projects";
-      box.append(empty);
-      return;
-    }
-    for (const project of state.projects) {
+    box.hidden = !others.length;
+    if (!others.length) return;
+    for (const project of others) {
       const button = document.createElement("button");
       button.className = "ghost";
-      if (project.id === state.project) button.classList.add("is-active");
       const marker = project.default ? "  *" : project.pinned ? "  ^" : "";
       button.textContent = project.name + marker;
       button.title = project.path + (project.default ? "\ndefault project" : project.pinned ? "\npinned" : "");
@@ -3282,6 +3292,7 @@
     state.selModel = path || "";
     state.modelName = name || "no model";
     $("#model-name").textContent = state.modelName;
+    $("#model-name").title = state.modelName;
     renderModels();
   }
 

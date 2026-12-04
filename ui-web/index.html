@@ -18,7 +18,7 @@
 
 <div id="body">
   <aside id="side">
-    <button class="ghost is-active" id="new-chat" title="New chat in the default project">+ New chat</button>
+    <button class="ghost new-chat" id="new-chat" title="New chat in the default project">+ New chat</button>
     <button class="ghost" id="new-window" title="Open a separate chat-only window">+ New window</button>
     <button class="ghost" id="new-split" title="Open a new chat beside this window">+ Split</button>
 
@@ -37,7 +37,7 @@
         <button class="ghost" id="project-remove" title="Remove from the list; the folder is kept">remove</button>
       </div>
     </div>
-    <div class="section">-- projects --</div>
+    <div class="section" id="projects-title">-- projects --</div>
     <div class="projects" id="projects"></div>
     <button class="ghost" id="open-project">+ Open folder</button>
 
@@ -53,10 +53,6 @@
     <div class="detail" id="detail" aria-live="polite"></div>
     <div class="rule"></div>
 
-    <div class="section">-- session --</div>
-    <div class="session"><span class="k">tokens</span><span id="st-tokens">0 / 0 out</span></div>
-    <div class="session"><span class="k">context</span><span id="st-context">0 / 32768</span></div>
-    <div class="session"><span class="k">speed</span><span id="st-speed">0.0 tok/s</span></div>
     <button class="ghost context-open" id="context-open">inspect context</button>
 
     <div class="actions">
@@ -287,7 +283,7 @@
         <span class="panel-spacer"></span>
         <button class="ghost" id="team-stop" title="Stop the running team">Stop</button>
         <button class="ghost" id="team-refresh" title="Refresh team">refresh</button>
-        <button class="ghost" id="team-new" title="Start a new team chat">+ new</button>
+        <button class="ghost" id="team-new" title="Start a new team chat">+ new team</button>
       </div>
 
       <div class="team-run" id="team-run" hidden>
@@ -327,7 +323,7 @@
       </div>
 
       <div class="team-start" id="team-start">
-        <input id="team-goal" placeholder="Team goal: build a landing page, app or site…" autocomplete="off">
+        <input id="team-goal" placeholder="Describe the team goal..." aria-label="Team goal" autocomplete="off">
         <select id="team-preset" aria-label="Team preset">
           <option value="web">web</option>
           <option value="app">app</option>
@@ -355,7 +351,7 @@
           <div class="team-composer">
             <textarea id="team-draft" rows="1" placeholder="Steer the team…" spellcheck="false"></textarea>
             <div class="team-composer-actions">
-              <span class="meta" id="team-hint">Enter sends · Shift+Enter newline</span>
+              <span class="meta" id="team-hint">Enter sends | Shift+Enter newline</span>
               <span class="spacer"></span>
               <button class="primary" id="team-send">Send</button>
             </div>
@@ -468,7 +464,7 @@
             <input id="hf-query" placeholder="Search GGUF models on Hugging Face" spellcheck="false" autocomplete="off">
             <button class="ghost" id="hf-search-button">Search</button>
           </div>
-          <div class="hf-status" id="hf-status" role="status" aria-live="polite"></div>
+          <div class="hf-status" id="hf-status" role="status" aria-live="polite">Search for a GGUF repo to begin.</div>
           <div class="hf-results" id="hf-results" hidden></div>
           <div class="hf-card" id="hf-card" hidden></div>
           <div class="hf-files" id="hf-files" hidden></div>
@@ -485,8 +481,8 @@
 
     <!-- ---------------- settings -->
     <section class="page pad" data-page="settings" hidden>
-      <h1>Server</h1>
-      <p class="lede">Used the next time you press Start. Changes do not restart a running server.</p>
+      <h1>Settings</h1>
+      <p class="lede">Client defaults. Changes do not restart a running server.</p>
 
       <div class="settings-col">
         <h2>Coding</h2>

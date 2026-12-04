@@ -5,8 +5,8 @@
 snapshot is `C:\Users\magnu\Documents\Default Project\portside-public`. It does
 not cover The Quiet Reach, Blender, or any game asset work.
 
-Updated 2026-12-04 after the project-default/sidebar polish and the Hugging
-Face model browser.
+Updated 2026-12-04 after the UI polish pass: compact project sidebar, theme
+controls, and a cleaner Team/Models/Settings layout.
 
 Portside is a local Windows client for local models: one small Rust binary and
 the WebView2 runtime Windows already has. It is a coding console with reviewable
@@ -15,14 +15,36 @@ tools, not an IDE.
 ## Current release
 
 - Public repo: `https://github.com/bradl3y21/portside`
-- Latest release: **v0.9.0** â€”
-  `https://github.com/bradl3y21/portside/releases/tag/v0.9.0`
+- Latest release: **v0.9.1** â€”
+  `https://github.com/bradl3y21/portside/releases/tag/v0.9.1`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `f00956f`; public commit: `d3b00c7`.
+- Source commit: `PENDING`; public commit: `PENDING`.
 - `cargo test`: **296 passed, 5 ignored, 0 failed**.
 - Context engine: **v2, 23 Python tests passed**.
 - Binary: **14,696,448 bytes (14.02 MiB)** of a **30 MB** budget.
-- Installer: **5,252,523 bytes**.
+- Installer: **5,253,051 bytes**.
+
+## What changed in v0.9.1
+
+- **Sidebar fits at the default window size.** The project list and chat list
+  show whole rows instead of clipping, and model/status, inspect-context and
+  the Start/Stop/External row are visible without scrolling. The sidebar still
+  scrolls on shorter windows.
+- **Project card is quieter.** The current project is removed from the project
+  list (no duplicate active row), `default` and `remove` are hidden while the
+  active project is the default, and the action row fits on one line.
+- **Controls use the dark theme.** Selects and checkboxes are styled instead of
+  using native white Windows controls; the Search button and project actions
+  use the app palette. The Settings page is titled **Settings**, not Server.
+- **Team page layout.** The start form wraps cleanly, checkboxes/selects match
+  the theme, the right-hand side no longer gets a horizontal scrollbar, and the
+  member report text wraps.
+- **Models page cleanup.** The local model metadata separator is fixed
+  (`145B | edge0-145b-q3k | 131072 ctx`), HF empty-state borders no longer show
+  when hidden, and the HF search/card/file list is verified with the Qwen4
+  35B card and split-set grouping.
+- **Reading width.** Assistant bubbles cap at 820 px instead of spanning the
+  full chat pane.
 
 ## What changed in v0.9.0
 
@@ -331,7 +353,7 @@ opens the Browser / Files / Network split pane.
 ## Size and tests
 
 - Binary: **14,696,448 bytes (14.02 MiB)** of a **30 MB** budget.
-- Installer: **5,252,523 bytes**.
+- Installer: **5,253,051 bytes**.
 - `cargo test`: **296 passed, 5 ignored, 0 failed** (2026-12-04).
 - Context engine: **v2, 23 Python tests passed**.
 
@@ -378,7 +400,7 @@ bundle a model. Setup and troubleshooting: `docs/INSTALL.md`.
 
 The engine release is `engine-v0.1.0` in `llama-moe-tier`: the CUDA asset
 bundles the CUDA 13.5 runtime and was verified on an RTX 5080; the CPU asset is
-the fallback. The client installer release is `v0.9.0`. The public snapshot was
+the fallback. The client installer release is `v0.9.1`. The public snapshot was
 verified with a fresh clone plus `cargo check`, and the no-gh/no-git install
 path was verified with HTTP zip downloads.
 
