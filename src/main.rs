@@ -23,6 +23,7 @@ mod profiles;
 mod processes;
 mod project_config;
 mod projects;
+mod rea_broker;
 mod search;
 mod server;
 mod settings;

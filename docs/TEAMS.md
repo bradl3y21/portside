@@ -1,6 +1,6 @@
 # Team chats
 
-Status: **implemented**, 2026-12-03.
+Status: **implemented**, 2026-12-04.
 
 A team chat is a normal Portside chat marked as a team. All of its team
 interaction lives in the **Team** tab: the chat transcript and composer, the
@@ -195,6 +195,51 @@ A dirty tree, a missing HEAD, or a conflict blocks the run and keeps the
 worktree for inspection. With the checkbox off, or a tree that is not ready,
 writers use the shared serialized workspace and no commits are created.
 
+### Conflict resolution
+
+A `patch_conflict` is not a dead end. The Team tab shows a conflict card with
+the task, kept worktree and files, plus five actions:
+
+- **take theirs** - resolve every conflicted file with the writer's version;
+- **keep ours** - keep the main tree's version;
+- **write markers** - leave diff3 conflict markers in the main tree and block
+  the run so the user or the lead agent can edit the files and then press
+  **commit resolved**;
+- **commit resolved** - verify there are no unmerged files and no `<<<<<<<`
+  markers, commit the resolution, remove the worktree and resume the run;
+- **discard** - remove the worktree and block the run so it can plan different
+  work.
+
+The backend always starts with a real `git apply --3way`. Ours/theirs resolve
+per file, then require a clean index before committing; a clean three-way apply
+commits directly. The resolution is a normal `team:` commit, and the resumed
+run continues at the gate. Conflict paths are validated so a card cannot point
+outside Portside's worktree folder.
+
+### Dual review
+
+`dual review` on the start form asks for two independent clean-context reviews
+after the writers and gate pass. The primary review uses Edge0; the second
+review (`review_local`) uses Tiel. The host merges the two verdicts
+deterministically: **PASS only if both pass**, **FAIL if either fails**, and
+**UNKNOWN** otherwise. The merged report keeps both reviews, capped, so a
+disagreement stays visible.
+
+The option needs a healthy Edge0 on `e_port`; without it the run records
+`second independent review needs a healthy Edge0` and uses the single reviewer.
+The primary and second reviews never share the writer board or conversation.
+
+### REA broker/cache
+
+When a plan assigns `"agent":"rea"`, the REA tools go through one host-side
+broker. Calls are serialized, so parallel scouts cannot hammer the same native
+tool at once, and successful results are cached by **target content hash + tool
++ canonical arguments** under `%LOCALAPPDATA%\llm-client\rea-cache`. Cache
+hits/misses are exposed in the server payload. Errors are never cached. The
+cache key sorts object keys, so equivalent argument objects share an entry.
+This keeps large evidence out of prompts (the normal result summarizer still
+runs) and avoids repeated analysis of the same binary or file.
+
 The old phase-based `team` tool still runs one research -> implement -> review
 cycle in the chat. The durable runner is the long-horizon path.
 
@@ -285,5 +330,17 @@ the board and steering stay together.
 - Headless: `llm-client team <project> <workspace> <preset> <goal...> --port N`
   runs the durable scheduler against an already-running server. Smoke runs:
   shared workspace 34s and worktrees 49s, both 6/6 with gate/review PASS.
-- `cargo test`: **282 passed, 5 ignored, 0 failed**; shipped context engine:
-  **v2, 23 Python tests passed** (2026-12-03).
+- P2: a conflicted worktree produces a conflict card and all five actions;
+  take-theirs, keep-ours and markers are covered by a real git test, and the
+  marker path refuses to commit while `<<<<<<<` remains.
+- P2: the REA broker cache key is stable across argument order, separates
+  targets and tools, and round-trips a cached result.
+- P2: a dual-review run schedules one second review on `review_local` with the
+  writer dependencies; merged verdicts are PASS/PASS, FAIL on either failure,
+  and UNKNOWN otherwise.
+- P2: `tools/team_eval.py` appends a hidden `test_hidden_*` suite after the
+  public gate and records it separately. Hidden subset (greet, models, docs):
+  team and baseline both pass the public and hidden checks; see
+  `docs/TEAM-EVAL.md`.
+- `cargo test`: **288 passed, 5 ignored, 0 failed**; shipped context engine:
+  **v2, 23 Python tests passed** (2026-12-04).

@@ -5,8 +5,8 @@
 snapshot is `C:\Users\magnu\Documents\Default Project\portside-public`. It does
 not cover The Quiet Reach, Blender, or any game asset work.
 
-Updated 2026-12-03 after real parallel team execution: team server slots,
-parallel writers in disjoint worktrees, and a planner JSON repair.
+Updated 2026-12-04 after the P2 harness release: conflict resolution UI,
+host-side REA broker/cache, dual review and hidden-test eval.
 
 Portside is a local Windows client for local models: one small Rust binary and
 the WebView2 runtime Windows already has. It is a coding console with reviewable
@@ -15,13 +15,41 @@ tools, not an IDE.
 ## Current release
 
 - Public repo: `https://github.com/bradl3y21/portside`
-- Latest release: **v0.7.0** â€”
-  `https://github.com/bradl3y21/portside/releases/tag/v0.7.0`
+- Latest release: **v0.8.0** â€”
+  `https://github.com/bradl3y21/portside/releases/tag/v0.8.0`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `8580ce6`; public commit: `04fe67a`.
-- `cargo test`: **282 passed, 5 ignored, 0 failed**.
+- Source commit: `cff73b0`; public commit: `PENDING`.
+- `cargo test`: **288 passed, 5 ignored, 0 failed**.
 - Context engine: **v2, 23 Python tests passed**.
-- Binary: **14,382,080 bytes (13.72 MiB)** of a **30 MB** budget.
+- Binary: **14,548,480 bytes (13.87 MiB)** of a **30 MB** budget.
+- Installer: **5,224,680 bytes**.
+
+## What changed in v0.8.0
+
+- **Conflict resolution UI and backend**: a `patch_conflict` keeps its writer
+  worktree and shows a Team-tab card with **take theirs**, **keep ours**,
+  **write markers**, **commit resolved** and **discard**. The host applies with
+  `git apply --3way`, resolves ours/theirs per file, or leaves diff3 markers in
+  the main tree. A resolution commits as a normal `team:` commit and resumes the
+  run. Marker commits are refused while `<<<<<<<` remains.
+- **Host-side REA broker/cache**: `mcp__rea__*` calls are serialized through one
+  broker and successful results are cached by target content hash + tool +
+  canonical arguments in `%LOCALAPPDATA%\llm-client\rea-cache`; hits/misses are
+  reported in the server payload.
+- **Dual review**: the Team start form has **dual review**. The primary
+  clean-context review runs on Edge0 and a second independent review
+  (`review_local`) runs on Tiel; the host merges verdicts deterministically
+  (PASS only if both pass, FAIL if either fails, otherwise UNKNOWN). It needs a
+  healthy Edge0 and otherwise records a clear notice and uses one reviewer.
+- **Hidden-test eval**: each fixture has an unseen `test_hidden_*` suite that is
+  copied in after the public gate, run with the same gate, and recorded
+  separately. The team and baseline never see the hidden files. Hidden subset
+  (greet, models, docs): **3/3 team and 3/3 baseline** on both checks.
+- `tools/team_eval.py` now refuses to run a task when the model server is
+  unhealthy, so a llama-server crash is reported instead of scored as a team
+  failure.
+- Public eval remains **team 8/10, baseline 8/10**; `render` and `double` were
+  local llama-server crashes, not harness decisions. See `docs/TEAM-EVAL.md`.
 
 ## What changed in v0.7.0
 
@@ -263,10 +291,9 @@ opens the Browser / Files / Network split pane.
 
 ## Size and tests
 
-- Binary: **14,212,608 bytes (13.55 MiB)** of a **30 MB** budget.
-- `cargo test`: **251 passed, 5 ignored, 0 failed** (2026-12-03).
-- Context engine: **16 Python tests passed**; the v2 run project passed **23/23**
-  and is awaiting audit/port.
+- Binary: **14,548,480 bytes (13.87 MiB)** of a **30 MB** budget.
+- `cargo test`: **288 passed, 5 ignored, 0 failed** (2026-12-04).
+- Context engine: **v2, 23 Python tests passed**.
 
 ## Private publishing
 
@@ -311,7 +338,7 @@ bundle a model. Setup and troubleshooting: `docs/INSTALL.md`.
 
 The engine release is `engine-v0.1.0` in `llama-moe-tier`: the CUDA asset
 bundles the CUDA 13.5 runtime and was verified on an RTX 5080; the CPU asset is
-the fallback. The client installer release is `v0.6.0`. The public snapshot was
+the fallback. The client installer release is `v0.8.0`. The public snapshot was
 verified with a fresh clone plus `cargo check`, and the no-gh/no-git install
 path was verified with HTTP zip downloads.
 
@@ -513,9 +540,11 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
    replanning. File ownership across replan batches is not re-checked.
 7. **Worktree mode is opt-in and consequential.** It needs a clean tree with a
    HEAD commit and writes one `team:` commit per writer to the current branch.
-   A conflict blocks the run and keeps the worktree, but there is no three-way
-   resolution UI yet. A writer interrupted after its commit but before its task
-   save can re-run from the new HEAD.
+   A conflict blocks the run and keeps the worktree; the Team tab can take
+   theirs, keep ours, write diff3 markers, commit a manual resolution or discard.
+   It is not an automatic semantic merge: the markers path still needs a human
+   or the lead agent to edit and commit. A writer interrupted after its commit
+   but before its task save can re-run from the new HEAD.
 8. **Team slots trade context for concurrency.** A durable team restarts the
    app-owned Tiel server at `settings.team_parallel` slots (default 2); llama.cpp
    divides `-c` across slots (102400 becomes 2 x 51200). Normal chat restores one
@@ -531,8 +560,9 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
 
 ## Next, in order
 
-1. **Worktree conflict resolution UI**: show the applied commit, the kept
-   worktree and allow a retry/abort after a three-way conflict.
+1. **Conflict card follow-ups**: show the applied commit and a per-file source
+   diff in the card, and let the lead agent request a model-assisted marker
+   resolution before the commit.
 2. **Budget and Edge0 Settings**: expose per-task time/token limits and the
    Edge0 handoff toggle/port, with optional auto-start.
 3. **Port the context engine into Rust**: use its hash-addressed storage,

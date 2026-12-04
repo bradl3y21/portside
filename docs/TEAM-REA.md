@@ -1,6 +1,7 @@
 # Team reverse engineering with REA
 
-Status: **design note**, 2026-12-03. No code changes.
+Status: **P1 broker/cache implemented**, 2026-12-04. The cross-process queue and
+evidence IDs are still open.
 
 ## Verdict
 
@@ -82,9 +83,11 @@ list the server:
 }
 ```
 
-This is the fastest path. The host-side broker is still the better long-term
-shape because it can queue calls, cache by target hash + tool + arguments and
-keep large evidence out of prompts.
+This is the fastest path. A host-side broker/cache is now live as well: REA
+calls are serialized through one broker and cached by target hash + tool +
+canonical arguments, so parallel scouts do not re-analyze the same function.
+The next step is a cross-process queue and a context-engine-backed evidence
+store that returns stable evidence IDs instead of raw JSON.
 
 Phases, reusing the existing research -> implement -> review machinery:
 
@@ -208,10 +211,13 @@ evidence and can invalidate each other if mixed.
 
 **P1 - evidence broker and cache:**
 
-- One REA connection with a request queue and concurrency limit.
-- Cache by target hash + tool + arguments; return evidence IDs.
-- Per-agent tool allowlists; keep the catalog out of the prompt until enabled.
-- Use the context engine for large evidence and board summaries.
+- **Done:** one host-side broker serializes REA calls; the per-process mutex is
+  the current queue and concurrency limit.
+- **Partial:** results are cached by target content hash + tool + canonical
+  arguments. The cache returns the raw result; evidence IDs are still open.
+- **Done:** REA scouts only receive the read-only `mcp__rea__*` schemas when the
+  project allows MCP and lists the server.
+- **Open:** use the context engine for large evidence and board summaries.
 
 **P2 - deeper analysis and reporting:**
 

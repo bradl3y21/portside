@@ -4205,6 +4205,179 @@ fn apply_writer_worktree(
     Ok(format!("applied {} bytes as commit {hash}", patch.len()))
 }
 
+fn team_conflict_worktree(task: &team::TeamTask) -> Option<String> {
+    task.evidence
+        .iter()
+        .rev()
+        .find_map(|entry| entry.strip_prefix("writer worktree: ").map(str::trim))
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+}
+
+fn commit_conflict_resolution(
+    project: &str,
+    chat: &str,
+    root: &Path,
+    worktree: &Path,
+    title: &str,
+    suffix: &str,
+) -> Result<String, String> {
+    let message = format!("team: {title} ({suffix})");
+    let commit = git_output(
+        root,
+        &[
+            "-c",
+            "user.name=Portside",
+            "-c",
+            "user.email=portside@local",
+            "commit",
+            "-m",
+            &message,
+            "--no-verify",
+        ],
+    )?;
+    if !commit.status.success() {
+        return Err(format!(
+            "git commit failed: {}",
+            String::from_utf8_lossy(&commit.stderr).trim()
+        ));
+    }
+    let hash = git_output(root, &["rev-parse", "--short", "HEAD"])
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .unwrap_or_else(|| "(unknown)".into());
+    let text = worktree.display().to_string();
+    let _ = git_output(root, &["worktree", "remove", "--force", &text]);
+    let _ = git_output(root, &["worktree", "prune"]);
+    clear_writer_worktree_record(project, chat, &text);
+    Ok(format!("committed {hash}"))
+}
+
+/// Resolve a kept worktree after a `patch_conflict`.
+///
+/// `ours` keeps the main tree's conflicting files; `theirs` takes the writer's
+/// conflicting files; `markers` applies the 3-way patch, leaves conflict markers
+/// in the main tree and keeps the worktree so the user/agent can resolve and
+/// then call `team_conflict_commit`.
+fn resolve_writer_worktree(
+    project: &str,
+    chat: &str,
+    root: &Path,
+    worktree: &Path,
+    title: &str,
+    strategy: &str,
+) -> Result<String, String> {
+    let canonical_root = fs::canonicalize(worktree_root(project)).unwrap_or_else(|_| worktree_root(project));
+    let path = fs::canonicalize(worktree).map_err(|_| "the writer worktree no longer exists")?;
+    if !path.starts_with(&canonical_root) {
+        return Err("the writer worktree is outside Portside's worktree folder".into());
+    }
+    let status = git_output(root, &["status", "--porcelain"])?;
+    if !status.status.success() {
+        return Err(format!(
+            "git status failed: {}",
+            String::from_utf8_lossy(&status.stderr).trim()
+        ));
+    }
+    if !String::from_utf8_lossy(&status.stdout).trim().is_empty() {
+        return Err("the main worktree is dirty; resolve the conflict before another apply".into());
+    }
+    let patch = worktree_patch(&path)?;
+    if patch.is_empty() {
+        let text = path.display().to_string();
+        let _ = git_output(root, &["worktree", "remove", "--force", &text]);
+        clear_writer_worktree_record(project, chat, &text);
+        return Ok("the writer worktree had no changes".into());
+    }
+    let temp = std::env::temp_dir().join(format!(
+        "portside-team-conflict-{}.patch",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    fs::write(&temp, &patch).map_err(|e| format!("{}: {e}", temp.display()))?;
+    let temp_text = temp.display().to_string();
+    let out = git_output(root, &["apply", "--3way", "--index", &temp_text])?;
+    let _ = fs::remove_file(&temp);
+    if out.status.success() {
+        let note = commit_conflict_resolution(project, chat, root, &path, title, "merge: clean")?;
+        return Ok(format!("{note}; no conflicts"));
+    }
+
+    let unmerged = git_output(root, &["diff", "--name-only", "--diff-filter=U"])?;
+    let files: Vec<String> = String::from_utf8_lossy(&unmerged.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    if files.is_empty() {
+        let _ = git_output(root, &["reset", "--hard"]);
+        return Err(format!(
+            "git apply --3way failed without conflict markers: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+
+    if strategy == "markers" {
+        return Ok(format!(
+            "conflict markers left in the main tree for {}; resolve them, then press Commit resolved",
+            files.join(", ")
+        ));
+    }
+    if strategy == "ours" || strategy == "theirs" {
+        let flag = if strategy == "ours" { "--ours" } else { "--theirs" };
+        for file in &files {
+            let _ = git_output(root, &["checkout", flag, "--", file]);
+            let _ = git_output(root, &["add", "--", file]);
+        }
+        let remain = git_output(root, &["diff", "--name-only", "--diff-filter=U"])?;
+        if !String::from_utf8_lossy(&remain.stdout).trim().is_empty() {
+            let _ = git_output(root, &["reset", "--hard"]);
+            return Err("some files are still unmerged; no resolution was committed".into());
+        }
+        let status = git_output(root, &["status", "--porcelain"])?;
+        if String::from_utf8_lossy(&status.stdout).trim().is_empty() {
+            let text = path.display().to_string();
+            let _ = git_output(root, &["worktree", "remove", "--force", &text]);
+            let _ = git_output(root, &["worktree", "prune"]);
+            clear_writer_worktree_record(project, chat, &text);
+            return Ok(format!("kept {strategy}; no committed change"));
+        }
+        let note = commit_conflict_resolution(project, chat, root, &path, title, &format!("merge: {strategy}"))?;
+        return Ok(format!("{note}; kept {strategy} for {}", files.join(", ")));
+    }
+    let _ = git_output(root, &["reset", "--hard"]);
+    Err(format!("unknown conflict strategy {strategy}; use ours, theirs or markers"))
+}
+
+fn commit_marker_resolution(
+    project: &str,
+    chat: &str,
+    root: &Path,
+    worktree: &Path,
+    title: &str,
+) -> Result<String, String> {
+    let add = git_output(root, &["add", "-A"])?;
+    if !add.status.success() {
+        return Err(format!(
+            "git add failed: {}",
+            String::from_utf8_lossy(&add.stderr).trim()
+        ));
+    }
+    let unmerged = git_output(root, &["diff", "--name-only", "--diff-filter=U"])?;
+    if !String::from_utf8_lossy(&unmerged.stdout).trim().is_empty() {
+        return Err("there are still unmerged files; resolve them before committing".into());
+    }
+    let markers = git_output(root, &["grep", "-n", "<<<<<<<"])?;
+    if markers.status.success() && !String::from_utf8_lossy(&markers.stdout).trim().is_empty() {
+        return Err("conflict markers are still present; remove every <<<<<<< before committing".into());
+    }
+    commit_conflict_resolution(project, chat, root, worktree, title, "merge: markers")
+}
+
 fn clear_writer_worktree_record(project: &str, chat: &str, worktree: &str) {
     let id = subagents::list(project, chat)
         .into_iter()
@@ -4474,13 +4647,15 @@ fn run_subagent(
             .filter(|agent| agent.subagent_capable() && !agent.hidden)
             .cloned()
     };
-    if !matches!(agent, "explore" | "review" | "general" | "rea") && custom.is_none() {
+    if !matches!(agent, "explore" | "review" | "review_local" | "general" | "rea")
+        && custom.is_none()
+    {
         return format!(
-            "subagent failed: unknown agent {agent}; use explore, review, general, rea or a project \
-             subagent ID"
+            "subagent failed: unknown agent {agent}; use explore, review, review_local, general, \
+             rea or a project subagent ID"
         );
     }
-    let review = agent == "review";
+    let review = agent == "review" || agent == "review_local";
     let general = agent == "general";
     let rea = agent == "rea";
     let mut custom_system = custom
@@ -5152,6 +5327,20 @@ fn team_run_json(run: &team::TeamRun) -> Value {
     } else {
         String::new()
     };
+    let conflict = run
+        .tasks
+        .iter()
+        .find(|task| task.failure_code() == "patch_conflict")
+        .and_then(|task| {
+            let path = team_conflict_worktree(task)?;
+            Some(json!({
+                "task": task.id,
+                "title": task.title,
+                "path": path,
+                "files": task.files,
+                "error": truncate_for_model(task.report.trim(), 2000),
+            }))
+        });
     json!({
         "id": run.id,
         "chat": run.chat,
@@ -5160,6 +5349,7 @@ fn team_run_json(run: &team::TeamRun) -> Value {
         "status": team::run_status_name(run.status),
         "summary": run.summary(),
         "final_summary": final_summary,
+        "conflict": conflict,
         "max_parallel": run.max_parallel.max(1),
         "running": running,
         "created": run.created,
@@ -5169,6 +5359,7 @@ fn team_run_json(run: &team::TeamRun) -> Value {
         "gate_pending": run.gate_pending,
         "gate_passed": run.gate_passed,
         "isolate_writers": run.isolate_writers,
+        "debate_reviews": run.debate_reviews,
         "plan_with_edge0": run.plan_with_edge0,
         "edge_planned": run.edge_planned,
         "long_run": run.long_run,
@@ -6013,6 +6204,7 @@ fn team_process_result(
                     return blocked;
                 }
             };
+            evidence.push(format!("writer worktree: {path}"));
             if let Some(test) = changed.iter().find(|file| team::is_test_path(file)) {
                 team_fail(
                     run,
@@ -6164,17 +6356,56 @@ fn team_process_result(
                 }
             }
         }
-        run.finish_task(&task.id, out, evidence);
+        run.finish_task(&task.id, out, evidence.clone());
         if task.id.starts_with("replan") {
             team_expand_replan(run, out);
         }
         if task.phase == team::Phase::Review {
-            run.review = out.to_string();
-            match team_verdict(out) {
-                Some("pass") => {}
-                Some("fail") => team_review_failed(run),
-                Some("unknown") => team_review_unknown(run, out),
-                _ => team_review_unknown(run, out),
+            let debate_review = task.agent == "review_local" || task.id.starts_with("review-debate");
+            if run.debate_reviews && !run.debate_done && !debate_review {
+                run.review = out.to_string();
+                if team_verdict(out) == Some("pass") {
+                    let goal = run.goal.clone();
+                    match run.add_debate_review(&goal) {
+                        Ok(id) => {
+                            evidence.push(format!("scheduled second review {id}"));
+                            let _ = team::save(run);
+                            notify_team(
+                                ctx,
+                                run_id,
+                                "running",
+                                "primary review passed; second independent review scheduled",
+                            );
+                            return false;
+                        }
+                        Err(e) => {
+                            run.last_error = format!("second review unavailable: {e}");
+                        }
+                    }
+                }
+                match team_verdict(out) {
+                    Some("pass") => {}
+                    Some("fail") => team_review_failed(run),
+                    Some("unknown") => team_review_unknown(run, out),
+                    _ => team_review_unknown(run, out),
+                }
+            } else if debate_review && !run.review.trim().is_empty() {
+                let combined = team_merge_reviews(&run.review, out);
+                run.review = combined;
+                match team_verdict(&run.review) {
+                    Some("pass") => {}
+                    Some("fail") => team_review_failed(run),
+                    Some("unknown") => team_review_unknown(run, &run.review.clone()),
+                    _ => team_review_unknown(run, &run.review.clone()),
+                }
+            } else {
+                run.review = out.to_string();
+                match team_verdict(out) {
+                    Some("pass") => {}
+                    Some("fail") => team_review_failed(run),
+                    Some("unknown") => team_review_unknown(run, out),
+                    _ => team_review_unknown(run, out),
+                }
             }
         }
     }
@@ -6607,6 +6838,23 @@ fn team_gate_step(ctx: &TeamRunContext, run: &mut team::TeamRun) -> bool {
     }
 }
 
+fn team_merge_reviews(primary: &str, second: &str) -> String {
+    let p = team_verdict(primary).unwrap_or("unknown");
+    let s = team_verdict(second).unwrap_or("unknown");
+    let verdict = if p == "pass" && s == "pass" {
+        "PASS"
+    } else if p == "fail" || s == "fail" {
+        "FAIL"
+    } else {
+        "UNKNOWN"
+    };
+    format!(
+        "VERDICT: {verdict}\nPrimary review:\n{}\n\nSecond review:\n{}",
+        head_chars(primary.trim(), 4000),
+        head_chars(second.trim(), 4000)
+    )
+}
+
 fn team_verdict(report: &str) -> Option<&'static str> {
     let upper = report.to_ascii_uppercase();
     let pos = upper.find("VERDICT:")?;
@@ -6722,6 +6970,9 @@ fn team_endpoint(
     main_profile: ModelProfile,
     task: &team::TeamTask,
 ) -> (u16, ModelProfile) {
+    if task.agent == "review_local" {
+        return (main_port, main_profile);
+    }
     if let Some(port) = edge_port {
         if task.id == "plan"
             || task.id.starts_with("replan")
@@ -8618,7 +8869,14 @@ fn run_tool_inner(
     }
     if name.starts_with("mcp__") {
         return match project_config::mcp_policy_for(permissions, name) {
-            Policy::Allow => crate::mcp::call_model(name, args),
+            Policy::Allow => {
+                if name.starts_with("mcp__rea__") {
+                    let target = crate::rea_broker::target_from_args(args, workspace);
+                    crate::rea_broker::call(name, args, &target)
+                } else {
+                    crate::mcp::call_model(name, args)
+                }
+            }
             _ => format!(
                 "{name} is disabled: set permissions.mcp to \"allow\" in the project's \
                  .portside.json to use MCP tools"
@@ -13005,6 +13263,10 @@ impl App {
             "low_vram": self.low_vram,
             "port": self.port,
             "slots": self.server_parallel,
+            "rea_broker": {
+                "hits": crate::rea_broker::stats().0,
+                "misses": crate::rea_broker::stats().1,
+            },
         })
     }
 
@@ -16312,6 +16574,15 @@ impl App {
                     run.last_error =
                         "Edge0 planning handoff unavailable; planning on Tiel".into();
                 }
+                let debate = args
+                    .get("debate")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                run.debate_reviews = debate && ctx.can_handoff;
+                if debate && !run.debate_reviews && run.last_error.is_empty() {
+                    run.last_error =
+                        "second independent review needs a healthy Edge0".into();
+                }
                 let mut team_parallel = self.settings.team_parallel_limit();
                 if run.plan_with_edge0 {
                     // Tiel is about to be stopped for Edge0. Do not reload it now
@@ -16561,6 +16832,182 @@ impl App {
                     return Err("no team run to steer".into());
                 };
                 run.push_steering(&text);
+                team::save(&run)?;
+                Ok(Reply {
+                    data: json!({ "run": team_run_json(&run) }),
+                    events: Vec::new(),
+                })
+            }
+
+            "team_conflict_apply" => {
+                let id = args
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let strategy = args
+                    .get("strategy")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("theirs");
+                let Some(mut run) = id.and_then(|id| team::load(&self.project, id)) else {
+                    return Err("no team run for this conflict".into());
+                };
+                let Some(task) = run
+                    .tasks
+                    .iter()
+                    .find(|task| task.failure_code() == "patch_conflict")
+                    .cloned()
+                else {
+                    return Err("no patch conflict to resolve".into());
+                };
+                let Some(worktree) = team_conflict_worktree(&task) else {
+                    return Err("the conflicted task has no kept worktree".into());
+                };
+                let ws = self.workspace()?;
+                let note = resolve_writer_worktree(
+                    &self.project,
+                    &self.chat_id,
+                    ws.root(),
+                    Path::new(&worktree),
+                    &task.title,
+                    strategy,
+                )?;
+                if strategy == "markers" {
+                    if let Some(member) = run.task_mut(&task.id) {
+                        member.report = note.clone();
+                        member.evidence.push(format!("conflict markers: {note}"));
+                    }
+                    run.status = team::RunStatus::Blocked;
+                    team::save(&run)?;
+                    return Ok(Reply {
+                        data: json!({
+                            "run": team_run_json(&run),
+                            "markers": true,
+                        }),
+                        events: Vec::new(),
+                    });
+                }
+                if let Some(member) = run.task_mut(&task.id) {
+                    member.status = team::TaskStatus::Done;
+                    member.report = format!("conflict resolved ({strategy}): {note}");
+                    member.evidence.retain(|entry| !entry.starts_with("failure:"));
+                    member.evidence.push(format!("conflict resolved: {strategy}"));
+                    member.finished = store::now();
+                }
+                run.status = team::RunStatus::Running;
+                run.last_error.clear();
+                if run.acceptance.is_none() {
+                    run.acceptance = self.gate.clone();
+                }
+                team_capture_base_commit(&mut run);
+                team::save(&run)?;
+                let mut ctx = self.team_context(proxy.clone())?;
+                ctx.chat = run.chat.clone();
+                let mut parallel = run.max_parallel.max(1);
+                if let Err(e) = self.set_server_parallel(parallel) {
+                    run.last_error = format!("server slots unchanged: {e}");
+                    parallel = 1;
+                }
+                ctx.max_parallel = parallel as usize;
+                let run = start_team_runner(ctx, run)?;
+                Ok(Reply {
+                    data: json!({ "run": team_run_json(&run) }),
+                    events: Vec::new(),
+                })
+            }
+
+            "team_conflict_commit" => {
+                let id = args
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let Some(mut run) = id.and_then(|id| team::load(&self.project, id)) else {
+                    return Err("no team run for this conflict".into());
+                };
+                let Some(task) = run
+                    .tasks
+                    .iter()
+                    .find(|task| task.failure_code() == "patch_conflict")
+                    .cloned()
+                else {
+                    return Err("no patch conflict to commit".into());
+                };
+                let Some(worktree) = team_conflict_worktree(&task) else {
+                    return Err("the conflicted task has no kept worktree".into());
+                };
+                let ws = self.workspace()?;
+                let note = commit_marker_resolution(
+                    &self.project,
+                    &self.chat_id,
+                    ws.root(),
+                    Path::new(&worktree),
+                    &task.title,
+                )?;
+                if let Some(member) = run.task_mut(&task.id) {
+                    member.status = team::TaskStatus::Done;
+                    member.report = format!("conflict markers resolved: {note}");
+                    member.evidence.retain(|entry| !entry.starts_with("failure:"));
+                    member.evidence.push("conflict resolved: markers".into());
+                    member.finished = store::now();
+                }
+                run.status = team::RunStatus::Running;
+                run.last_error.clear();
+                if run.acceptance.is_none() {
+                    run.acceptance = self.gate.clone();
+                }
+                team_capture_base_commit(&mut run);
+                team::save(&run)?;
+                let mut ctx = self.team_context(proxy.clone())?;
+                ctx.chat = run.chat.clone();
+                let mut parallel = run.max_parallel.max(1);
+                if let Err(e) = self.set_server_parallel(parallel) {
+                    run.last_error = format!("server slots unchanged: {e}");
+                    parallel = 1;
+                }
+                ctx.max_parallel = parallel as usize;
+                let run = start_team_runner(ctx, run)?;
+                Ok(Reply {
+                    data: json!({ "run": team_run_json(&run) }),
+                    events: Vec::new(),
+                })
+            }
+
+            "team_conflict_discard" => {
+                let id = args
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let Some(mut run) = id.and_then(|id| team::load(&self.project, id)) else {
+                    return Err("no team run for this conflict".into());
+                };
+                let Some(task) = run
+                    .tasks
+                    .iter()
+                    .find(|task| task.failure_code() == "patch_conflict")
+                    .cloned()
+                else {
+                    return Err("no patch conflict to discard".into());
+                };
+                let Some(worktree) = team_conflict_worktree(&task) else {
+                    return Err("the conflicted task has no kept worktree".into());
+                };
+                let text = worktree.clone();
+                let _ = git_output(Path::new(&run.workspace), &["worktree", "remove", "--force", &text]);
+                let _ = git_output(Path::new(&run.workspace), &["worktree", "prune"]);
+                clear_writer_worktree_record(&self.project, &self.chat_id, &text);
+                if let Some(member) = run.task_mut(&task.id) {
+                    member.status = team::TaskStatus::Failed;
+                    member.report = "conflict discarded by user; the worktree was removed".into();
+                    member.evidence.retain(|entry| !entry.starts_with("failure:"));
+                    member.evidence.push("conflict discarded".into());
+                    member.finished = store::now();
+                }
+                run.status = team::RunStatus::Blocked;
+                run.last_error = "the conflicted task was discarded; resume to plan different work".into();
                 team::save(&run)?;
                 Ok(Reply {
                     data: json!({ "run": team_run_json(&run) }),
@@ -19200,6 +19647,37 @@ mod context_tests {
     }
 
     #[test]
+    fn a_conflicted_task_exposes_a_conflict_card() {
+        let mut run = team::TeamRun::new("p-team", "c-team", "goal", "web", "C:\\work");
+        if let Some(task) = run.task_mut("implement") {
+            task.status = team::TaskStatus::Blocked;
+            task.report = "worktree apply failed: conflict".into();
+            task.evidence.push("failure: patch_conflict".into());
+            task.evidence
+                .push("writer worktree: C:\\work\\wt".into());
+        }
+        let value = team_run_json(&run);
+        assert_eq!(
+            value.pointer("/conflict/task").and_then(|v| v.as_str()),
+            Some("implement")
+        );
+        assert_eq!(
+            value.pointer("/conflict/path").and_then(|v| v.as_str()),
+            Some("C:\\work\\wt")
+        );
+    }
+
+    #[test]
+    fn reviews_merge_deterministically() {
+        assert!(team_merge_reviews("VERDICT: PASS\nok", "VERDICT: PASS\nok")
+            .starts_with("VERDICT: PASS"));
+        assert!(team_merge_reviews("VERDICT: PASS\nok", "VERDICT: FAIL\nbad")
+            .starts_with("VERDICT: FAIL"));
+        assert!(team_merge_reviews("VERDICT: PASS\nok", "VERDICT: UNKNOWN\nwhy")
+            .starts_with("VERDICT: UNKNOWN"));
+    }
+
+    #[test]
     fn a_writer_prompt_is_bounded_even_with_a_huge_board() {
         let mut run = team::TeamRun::new("p-team", "c-team", "goal", "web", "C:\\work");
         run.mark_running("research");
@@ -19712,6 +20190,62 @@ mod context_tests {
 
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(worktree_root(&project));
+    }
+
+    #[test]
+    fn conflict_resolution_keeps_ours_takes_theirs_and_writes_markers() {
+        for strategy in ["ours", "theirs", "markers"] {
+            let base = std::env::temp_dir().join(format!("portside-conflict-{}-{}", strategy, store::new_id()));
+            let _ = fs::remove_dir_all(&base);
+            fs::create_dir_all(&base).unwrap();
+            let git = |args: &[&str]| {
+                let out = git_output(&base, args).unwrap();
+                assert!(
+                    out.status.success(),
+                    "git {args:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+            git(&["init"]);
+            git(&["config", "user.email", "test@example.com"]);
+            git(&["config", "user.name", "Portside Test"]);
+            fs::write(base.join("a.txt"), "one\n").unwrap();
+            git(&["add", "."]);
+            git(&["commit", "-m", "base"]);
+
+            let project = format!("test-{}", store::new_id());
+            let wt = git_worktree(&project, &base).unwrap();
+            fs::write(wt.join("a.txt"), "theirs\n").unwrap();
+            fs::write(base.join("a.txt"), "ours\n").unwrap();
+            git(&["add", "."]);
+            git(&["commit", "-m", "ours"]);
+
+            let note = resolve_writer_worktree(
+                &project,
+                "chat",
+                &base,
+                &wt,
+                "resolve",
+                strategy,
+            )
+            .unwrap();
+            let text = fs::read_to_string(base.join("a.txt")).unwrap();
+            match strategy {
+                "ours" => assert_eq!(text.trim(), "ours", "{note}"),
+                "theirs" => assert_eq!(text.trim(), "theirs", "{note}"),
+                _ => {
+                    assert!(text.contains("<<<<<<<"), "{text}");
+                    fs::write(base.join("a.txt"), "resolved\n").unwrap();
+                    commit_marker_resolution(&project, "chat", &base, &wt, "resolve").unwrap();
+                    assert_eq!(
+                        fs::read_to_string(base.join("a.txt")).unwrap().trim(),
+                        "resolved"
+                    );
+                }
+            }
+            let _ = fs::remove_dir_all(&base);
+            let _ = fs::remove_dir_all(worktree_root(&project));
+        }
     }
 
     #[test]

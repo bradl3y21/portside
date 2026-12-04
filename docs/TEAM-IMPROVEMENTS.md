@@ -37,7 +37,7 @@ Implemented in the working tree:
   <goal...> --port N` runs the same durable scheduler against an already-running
   server. Live smoke: shared-workspace fixture **34s, 6/6 tasks, gate PASS,
   review PASS**; worktree fixture **49s, 6/6, gate PASS, review PASS**.
-- **Tests**: `cargo test` is **282 passed, 5 ignored** serially.
+- **Tests**: `cargo test` is **288 passed, 5 ignored** serially.
 
 Still open in P0:
 
@@ -73,16 +73,28 @@ Still open in P0:
 ## P2 implementation status
 
 - **Adaptive retry budgets** — a retry gets 1.5× time/tokens, up to two retries.
-- **Patch conflict reporting** — a failed three-way apply records
-  `patch_conflict`, keeps the worktree, and blocks the run with the git error.
+- **Semantic-merge UI** — a conflicted worktree shows a Team-tab card with
+  **take theirs**, **keep ours**, **write markers**, **commit resolved** and
+  **discard**. The backend does a real `git apply --3way`, resolves per-file
+  with ours/theirs, or leaves diff3 markers in the main tree for the
+  user/agent to finish. A successful resolution commits and resumes the run.
+- **Host-side REA broker/cache** — REA calls are serialized through one broker
+  and cached by target hash + tool + canonical arguments in
+  `%LOCALAPPDATA%\llm-client\rea-cache`; cache hits/misses are reported in the
+  server payload. The broker still needs a cross-process queue and a
+  context-engine backed evidence store.
+- **Multi-model debate** — the Team start form has **dual review**: the primary
+  clean-context review uses Edge0 and a second independent clean-context review
+  (`review_local`) runs on Tiel. The host merges verdicts deterministically:
+  PASS only if both pass, FAIL if either fails, otherwise UNKNOWN.
 - **Parallel interface note** — peers and owned files are injected into the
   writer prompt; a formal interface-contract synthesis pass is still open.
 - **REA scout allowlist** — a plan can request `"agent":"rea"` on a research or
   verify task; the scout receives the read-only `mcp__rea__*` schemas when the
-  project allows MCP and lists the rea server. The host-side broker/cache is
-  still the next step.
-- **Semantic merge UI and multi-model debate** — not started; they need a
-  dedicated design pass.
+  project allows MCP and lists the rea server.
+- **Larger hidden-test eval** — `tools/team_eval.py` now appends an unseen
+  `test_hidden_*` suite after each public gate and records it separately; the
+  hidden tests are never visible to the team or baseline.
 
 
 ## Executive summary

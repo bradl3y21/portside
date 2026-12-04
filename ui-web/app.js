@@ -703,6 +703,9 @@
   const teamSummary = $("#team-summary");
   const teamSummaryBody = $("#team-summary-body");
   const teamSummaryStatus = $("#team-summary-status");
+  const teamConflict = $("#team-conflict");
+  const teamConflictBody = $("#team-conflict-body");
+  const teamConflictStatus = $("#team-conflict-status");
   const teamPause = $("#team-pause");
   const teamResume = $("#team-resume");
   const teamTasks = $("#team-tasks");
@@ -927,6 +930,20 @@
     if (teamSummary) teamSummary.hidden = !finished || !finalSummary;
     if (teamSummaryStatus) teamSummaryStatus.textContent = finished ? run.status : "";
     if (teamSummaryBody) teamSummaryBody.textContent = finalSummary;
+    const conflict = run.conflict;
+    if (teamConflict) teamConflict.hidden = !conflict;
+    if (conflict) {
+      if (teamConflictStatus) teamConflictStatus.textContent = conflict.task || "";
+      if (teamConflictBody) {
+        teamConflictBody.textContent = [
+          `task: ${conflict.title || conflict.task} (${conflict.task})`,
+          `worktree: ${conflict.path}`,
+          `files: ${(conflict.files || []).join(", ") || "(none)"}`,
+          "",
+          conflict.error || "",
+        ].join("\n");
+      }
+    }
     if (teamRunStatus) teamRunStatus.textContent = run.status || "unknown";
     if (teamRunProgress) {
       teamRunProgress.textContent = `${run.summary || ""}${
@@ -1022,8 +1039,9 @@
     const isolate = !!$("#team-isolate")?.checked;
     const edgePlan = !!$("#team-edge")?.checked;
     const longRun = !!$("#team-long")?.checked;
+    const debate = !!$("#team-debate")?.checked;
     if (teamGoal) teamGoal.value = "";
-    ipc("team_start", { goal, preset, isolate, edge_plan: edgePlan, long_run: longRun })
+    ipc("team_start", { goal, preset, isolate, edge_plan: edgePlan, long_run: longRun, debate })
       .then((d) => {
         state.teamRun = d.run || null;
         state.teamChat = true;
@@ -1295,6 +1313,31 @@
         setStatus("team paused", "resume when ready");
       })
       .catch(showError);
+  });
+
+  teamConflict?.querySelectorAll("[data-conflict]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const run = state.teamRun;
+      if (!run || !run.conflict) return;
+      const action = button.dataset.conflict;
+      const call =
+        action === "discard"
+          ? ipc("team_conflict_discard", { id: run.id })
+          : action === "commit"
+            ? ipc("team_conflict_commit", { id: run.id })
+            : ipc("team_conflict_apply", { id: run.id, strategy: action });
+      call
+        .then((d) => {
+          state.teamRun = d.run || state.teamRun;
+          setStatus(
+            d.markers ? "conflict markers written" : "conflict resolved",
+            d.markers ? "resolve the files in the main tree, then press commit resolved" : ""
+          );
+          renderTeamRun();
+          renderTeamChrome();
+        })
+        .catch(showError);
+    });
   });
 
   teamResume?.addEventListener("click", () => {

@@ -75,6 +75,11 @@ python tools/team_eval.py --port 8081 --out tools/team_eval_results.json
 python tools/team_eval.py --port 8081 --tasks greet,math,slug --baseline
 ```
 
+Each fixture has an unseen `test_hidden_*.py` suite. The runner copies it into
+the repo **after** the public gate, runs the same gate, removes it, and records
+a separate `hidden` result. A task only passes if both the public and hidden
+checks pass. The team and baseline never see the hidden files.
+
 The ten fixtures cover: a one-file bug, a two-file module fix, a string
 normalizer, a CLI bug, a config value, a dataclass/service change, docs, a
 backwards-compatible alias, a formatter, and a two-module arithmetic fix.
@@ -112,6 +117,28 @@ What this shows:
 - Final small-task tally: team **8/10**, baseline **8/10** (the two server-crash
   cases fail for both). The team is not faster on one-file tasks; it adds
   contracts, test locks and an independent review.
+
+### Hidden-test results (2026-12-04)
+
+Tiel 35B, 64k context, 4608 MiB expert cache, serial. This subset was rerun at
+64k after the same suite crashed the 102k-context server mid-`docs`; that is the
+resource issue seen in `render`/`double`, not a harness decision.
+
+| Fixture | Team public | Team hidden | Baseline public | Baseline hidden | Team time | Baseline time |
+| --- | --- | --- | --- | --- | --- | --- |
+| greet | PASS | PASS | PASS | PASS | 17.2s | 14.6s |
+| models | PASS | PASS | PASS | PASS | 36.9s | 11.3s |
+| docs | PASS | PASS | PASS | PASS | 39.1s | 9.8s |
+
+Team **3/3** hidden, baseline **3/3** hidden; no test files changed. The hidden
+suites add an unseen second case: `greet("Bob")`, a mixed active/inactive user
+list, and the `## Usage` README section. They are copied in only after the
+public gate and removed afterwards.
+
+This is not a substitute for the full ten-task run: it checks that a solution
+generalizes past the public fixture. On these one-file tasks the team is still
+slower than the single agent (17-39s vs 10-15s); the value is the contract,
+gate, test lock and independent review.
 
 The eval is a harness check on small tasks, not a SWE-bench score. Larger tasks
 with hidden tests are the next measurement.

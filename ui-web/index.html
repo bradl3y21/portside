@@ -297,6 +297,21 @@
         <pre id="team-summary-body"></pre>
       </div>
 
+      <div class="team-conflict" id="team-conflict" hidden>
+        <div class="team-board-head">
+          <span class="section">-- conflict --</span>
+          <span class="meta" id="team-conflict-status"></span>
+        </div>
+        <pre id="team-conflict-body"></pre>
+        <div class="team-conflict-actions">
+          <button class="ghost" data-conflict="theirs">take theirs</button>
+          <button class="ghost" data-conflict="ours">keep ours</button>
+          <button class="ghost" data-conflict="markers">write markers</button>
+          <button class="accent" data-conflict="commit">commit resolved</button>
+          <button class="ghost danger" data-conflict="discard">discard</button>
+        </div>
+      </div>
+
       <div class="team-start" id="team-start">
         <input id="team-goal" placeholder="Team goal: build a landing page, app or site…" autocomplete="off">
         <select id="team-preset" aria-label="Team preset">
@@ -310,6 +325,9 @@
         </label>
         <label class="team-isolate" title="Run the project planner on Edge0, then swap back to Tiel for writers">
           <input type="checkbox" id="team-edge"> Edge0 plan
+        </label>
+        <label class="team-isolate" title="Second independent clean-context review on the other model; needs Edge0">
+          <input type="checkbox" id="team-debate"> dual review
         </label>
         <label class="team-isolate" title="Long-run budgets: 4x task time/tokens and a 6 hour idle limit">
           <input type="checkbox" id="team-long"> long run

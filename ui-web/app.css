@@ -712,6 +712,11 @@ body.is-resizing {
 .team-summary { margin: 8px 10px 0; border: 1px solid var(--border-selected); border-radius: 8px; background: linear-gradient(180deg, #161c27, var(--panel)); padding: 8px 10px; max-height: 300px; overflow: auto; }
 .team-summary[hidden] { display: none !important; }
 .team-summary pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.45 var(--mono); color: var(--text-secondary); }
+.team-conflict { margin: 8px 10px 0; border: 1px solid var(--amber); border-radius: 8px; background: color-mix(in srgb, var(--amber) 8%, var(--panel)); padding: 8px 10px; }
+.team-conflict[hidden] { display: none !important; }
+.team-conflict pre { margin: 0 0 8px; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.45 var(--mono); color: var(--text-secondary); max-height: 220px; overflow: auto; }
+.team-conflict-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.team-conflict-actions .danger { color: var(--red); }
 .team-run-actions { display: flex; gap: 6px; margin-left: auto; }
 .team-run-actions .ghost { width: auto; min-width: 64px; padding: 0 8px; text-align: center; }
 .team-tasks { border: 1px solid var(--border-selected); border-radius: 8px; background: linear-gradient(180deg, #161c27, var(--panel)); padding: 8px 10px; }

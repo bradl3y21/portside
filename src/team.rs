@@ -405,6 +405,16 @@ pub struct TeamRun {
     /// extended, for multi-hour team work.
     #[serde(default)]
     pub long_run: bool,
+    /// Run a second independent clean-context review on the main model and
+    /// merge the two verdicts deterministically. Needs a healthy Edge0 so the
+    /// two reviews are actually different models. The second reviewer is
+    /// `review_local` (Tiel); the primary review uses Edge0.
+    #[serde(default)]
+    pub debate_reviews: bool,
+    /// True once the debate review has been scheduled; prevents a second
+    /// debate loop.
+    #[serde(default)]
+    pub debate_done: bool,
     /// Server slots reserved for this run; persisted so a restart knows what
     /// the run expected.
     #[serde(default = "default_parallel")]
@@ -480,6 +490,8 @@ impl TeamRun {
             plan_with_edge0: false,
             edge_planned: false,
             long_run: false,
+            debate_reviews: false,
+            debate_done: false,
             max_parallel: 1,
             isolate_writers: false,
             board: Vec::new(),
@@ -1115,6 +1127,47 @@ impl TeamRun {
 
     /// Add the read-only replan pass that runs after a passing review. It sees
     /// every completed task and returns either new tasks or an empty plan.
+    /// Schedule one second, independent clean-context review on the main model.
+    /// The primary review uses Edge0 when available; the caller must have
+    /// already established that the two models differ.
+    pub fn add_debate_review(&mut self, goal: &str) -> Result<String, String> {
+        if self.debate_done || !self.debate_reviews {
+            return Err("the debate review is not enabled or already scheduled".into());
+        }
+        let deps: Vec<String> = self
+            .tasks
+            .iter()
+            .filter(|task| {
+                task.is_writer() && matches!(task.status, TaskStatus::Done | TaskStatus::Skipped)
+            })
+            .map(|task| task.id.clone())
+            .collect();
+        let id = self.next_id("review-debate");
+        self.tasks.push(TeamTask {
+            id: id.clone(),
+            title: "second independent review (Tiel)".into(),
+            phase: Phase::Review,
+            agent: "review_local".into(),
+            prompt: review_prompt(goal),
+            depends_on: deps,
+            files: Vec::new(),
+            acceptance: default_acceptance(Phase::Review),
+            max_secs: 0,
+            max_tokens: 0,
+            status: TaskStatus::Pending,
+            attempts: 0,
+            owner: "reviewer-2".into(),
+            report: String::new(),
+            evidence: Vec::new(),
+            started: 0,
+            finished: 0,
+        });
+        self.debate_done = true;
+        self.status = RunStatus::Running;
+        self.updated = store::now();
+        Ok(id)
+    }
+
     pub fn add_replan_task(&mut self, goal: &str) -> Result<String, String> {
         if self.replans >= self.budget.max_replans.max(1) {
             return Err("the replan budget is exhausted".into());
@@ -2330,6 +2383,24 @@ mod tests {
         let schema: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(schema["title"], "Portside team task contract");
         assert!(schema["properties"]["files"].is_object());
+    }
+
+    #[test]
+    fn a_debate_review_is_scheduled_on_the_local_reviewer() {
+        let mut run = sample("goal", "web");
+        run.debate_reviews = true;
+        run.start();
+        for id in ["research", "implement", "frontend"] {
+            run.mark_running(id);
+            run.finish_task(id, "done", vec![]);
+        }
+        let id = run.add_debate_review("goal").unwrap();
+        let task = run.task(&id).unwrap();
+        assert_eq!(task.agent, "review_local");
+        assert_eq!(task.phase, Phase::Review);
+        assert!(run.debate_done);
+        assert!(task.depends_on.iter().any(|dep| dep == "implement"));
+        assert!(!run.add_debate_review("goal").is_ok());
     }
 
     #[test]

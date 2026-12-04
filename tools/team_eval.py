@@ -201,6 +201,101 @@ TASKS: list[Task] = [
 ]
 
 
+HIDDEN_TESTS: dict[str, dict[str, str]] = {
+    "greet": {
+        "test_hidden_greet.py": py_test(
+            "test_hidden_greet",
+            "from hello import greet\n\n\nclass HiddenGreetTests(unittest.TestCase):\n"
+            "    def test_other_name(self):\n"
+            '        self.assertEqual(greet("Bob"), "Hello, Bob!")\n',
+        )
+    },
+    "math": {
+        "test_hidden_math.py": py_test(
+            "test_hidden_math",
+            "from mathx import add\n\n\nclass HiddenMathTests(unittest.TestCase):\n"
+            "    def test_more(self):\n"
+            "        self.assertEqual(add(10, -3), 7)\n"
+            "        self.assertEqual(add(0, 0), 0)\n",
+        )
+    },
+    "slug": {
+        "test_hidden_slug.py": py_test(
+            "test_hidden_slug",
+            "from textutil import slugify\n\n\nclass HiddenSlugTests(unittest.TestCase):\n"
+            "    def test_more(self):\n"
+            '        self.assertEqual(slugify("A/B"), "a-b")\n'
+            '        self.assertEqual(slugify("Hello  World"), "hello-world")\n',
+        )
+    },
+    "cli": {
+        "test_hidden_cli.py": py_test(
+            "test_hidden_cli",
+            "import subprocess, sys, unittest\n\n\nclass HiddenCliTests(unittest.TestCase):\n"
+            "    def test_bob(self):\n"
+            '        out = subprocess.check_output([sys.executable, "app.py", "--name", "Bob"], text=True)\n'
+            '        self.assertEqual(out.strip(), "Hello, Bob!")\n',
+        )
+    },
+    "config": {
+        "test_hidden_config.py": py_test(
+            "test_hidden_config",
+            "import json, unittest\n\n\nclass HiddenConfigTests(unittest.TestCase):\n"
+            "    def test_values(self):\n"
+            '        with open("config.json", encoding="utf-8") as fh:\n'
+            "            cfg = json.load(fh)\n"
+            "        self.assertEqual(cfg['port'], 8080)\n"
+            "        self.assertEqual(cfg['host'], '127.0.0.1')\n",
+        )
+    },
+    "models": {
+        "test_hidden_models.py": py_test(
+            "test_hidden_models",
+            "from models import User\nfrom service import active_users\n\n\nclass HiddenModelsTests(unittest.TestCase):\n"
+            "    def test_mixed(self):\n"
+            "        users = [User('a', 'a@x', True), User('b', 'b@x', True), User('c', 'c@x', False)]\n"
+            "        self.assertEqual(active_users(users), ['a', 'b'])\n",
+        )
+    },
+    "docs": {
+        "test_hidden_docs.py": py_test(
+            "test_hidden_docs",
+            "import unittest\n\n\nclass HiddenDocsTests(unittest.TestCase):\n"
+            "    def test_usage(self):\n"
+            '        text = open("README.md", encoding="utf-8").read()\n'
+            "        self.assertIn('## Usage', text)\n"
+            "        self.assertIn('python app.py', text)\n",
+        )
+    },
+    "alias": {
+        "test_hidden_alias.py": py_test(
+            "test_hidden_alias",
+            "from legacy import sum_values\n\n\nclass HiddenAliasTests(unittest.TestCase):\n"
+            "    def test_empty(self):\n"
+            "        self.assertEqual(sum_values([]), 0)\n"
+            "        self.assertEqual(sum_values([2]), 2)\n",
+        )
+    },
+    "render": {
+        "test_hidden_render.py": py_test(
+            "test_hidden_render",
+            "from report import render\n\n\nclass HiddenRenderTests(unittest.TestCase):\n"
+            "    def test_bob(self):\n"
+            '        self.assertEqual(render("Bob"), "name: Bob")\n',
+        )
+    },
+    "double": {
+        "test_hidden_double.py": py_test(
+            "test_hidden_double",
+            "from b import quadruple\n\n\nclass HiddenDoubleTests(unittest.TestCase):\n"
+            "    def test_zero_and_negative(self):\n"
+            "        self.assertEqual(quadruple(0), 0)\n"
+            "        self.assertEqual(quadruple(-2), -8)\n",
+        )
+    },
+}
+
+
 def run(cmd: list[str] | str, cwd: str, timeout: int) -> subprocess.CompletedProcess:
     return subprocess.run(
         cmd,
@@ -265,6 +360,31 @@ def test_hashes(task: Task, root: str) -> dict[str, str]:
         with open(path, "rb") as fh:
             hashes[rel] = hashlib.sha256(fh.read()).hexdigest()
     return hashes
+
+
+def run_hidden(task: Task, root: str) -> dict:
+    files = HIDDEN_TESTS.get(task.name, {})
+    if not files:
+        return {"ok": True, "output": "(no hidden test)"}
+    paths = []
+    try:
+        for rel, text in files.items():
+            path = os.path.join(root, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True) if os.path.dirname(path) else None
+            with open(path, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(text)
+            paths.append(path)
+        out = run(task.gate, cwd=root, timeout=120)
+        return {
+            "ok": out.returncode == 0,
+            "output": (out.stdout + out.stderr)[-2000:],
+        }
+    finally:
+        for path in paths:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 
 def run_team(binary: str, port: int, task: Task, root: str, project: str) -> dict:
@@ -357,6 +477,9 @@ def main() -> int:
         print(f"== {task.name}: team", flush=True)
         team_result = run_team(args.binary, args.port, task, team_root, project)
         team_result["test_files_changed"] = before != test_hashes(task, team_root)
+        hidden = run_hidden(task, team_root)
+        team_result["hidden"] = hidden
+        team_result["ok"] = team_result["ok"] and hidden["ok"]
         team_result["dir"] = team_root
 
         row = {"task": task.name, "team": team_result}
@@ -376,14 +499,17 @@ def main() -> int:
                 print(f"== {task.name}: baseline", flush=True)
                 base_result = run_baseline(args.binary, args.port, task, base_root)
                 base_result["test_files_changed"] = before != test_hashes(task, base_root)
+                base_hidden = run_hidden(task, base_root)
+                base_result["hidden"] = base_hidden
+                base_result["ok"] = base_result["ok"] and base_hidden["ok"]
                 base_result["dir"] = base_root
             row["baseline"] = base_result
         results.append(row)
         team = "PASS" if team_result["ok"] else "FAIL"
-        extra = ""
+        extra = f" hidden={('PASS' if team_result['hidden']['ok'] else 'FAIL')}"
         if args.baseline:
             base = "PASS" if row["baseline"]["ok"] else "FAIL"
-            extra = f" baseline={base}"
+            extra += f" baseline={base}"
         print(
             f"{task.name:10s} team={team} {team_result['seconds']:6.1f}s{extra}",
             flush=True,
