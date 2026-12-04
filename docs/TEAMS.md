@@ -342,5 +342,9 @@ the board and steering stay together.
   public gate and records it separately. Hidden subset (greet, models, docs):
   team and baseline both pass the public and hidden checks; see
   `docs/TEAM-EVAL.md`.
-- `cargo test`: **288 passed, 5 ignored, 0 failed**; shipped context engine:
+- Full 102k run: **team 10/10, hidden 10/10**, no test files changed. The
+  server's reasoning-preserve prompt path was the cause of the earlier
+  intermittent crashes; `--no-reasoning-preserve` is now a default llama-server
+  argument.
+- `cargo test`: **289 passed, 5 ignored, 0 failed**; shipped context engine:
   **v2, 23 Python tests passed** (2026-12-04).

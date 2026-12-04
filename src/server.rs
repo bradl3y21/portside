@@ -141,6 +141,12 @@ impl Profile {
             self.port.to_string(),
             "--jinja".into(),
             "--no-warmup".into(),
+            // The GLM/Tiel chat template otherwise appends a bare ` thinking`
+            // to the prompt. The MoE-tier tokenizer override strips that tag,
+            // and that path has crashed the server mid-request in long team
+            // runs. The client already resends its transcript, so preserving
+            // the model's reasoning across turns buys little.
+            "--no-reasoning-preserve".into(),
             "--spec-type".into(),
             "none".into(),
             "--parallel".into(),
@@ -666,13 +672,25 @@ pub fn launch(
     let expert_gpu = free
         .map(|f| f > model_mib.saturating_add(1536))
         .unwrap_or(false);
-    let cache = match cache_override {
-        Some(c) => c,
-        None => match free {
-            Some(f) if f > rail => f - rail,
-            Some(_) => 0,
-            None => 4096,
-        },
+    let n_cpu_moe = if n_expert > 0 && !expert_gpu {
+        g.block_count().unwrap_or(0) as u32
+    } else {
+        0
+    };
+    // The MoE cache only caches experts that live in host memory. Passing it
+    // when every expert is on the GPU makes the server print "MoE cache is
+    // disabled" and wastes a misleading argument.
+    let cache = if n_cpu_moe == 0 {
+        0
+    } else {
+        match cache_override {
+            Some(c) => c,
+            None => match free {
+                Some(f) if f > rail => f - rail,
+                Some(_) => 0,
+                None => 4096,
+            },
+        }
     };
 
     let mut extra = extra;
@@ -688,11 +706,7 @@ pub fn launch(
         ctx,
         parallel,
         cache_mib: cache,
-        n_cpu_moe: if n_expert > 0 && !expert_gpu {
-            g.block_count().unwrap_or(0) as u32
-        } else {
-            0
-        },
+        n_cpu_moe,
         pack: pack.map(|p| p.display().to_string()),
         extra,
         env: Vec::new(),
@@ -720,11 +734,15 @@ pub fn launch(
 
     println!("model     {}", model.display());
     if n_expert > 0 {
-        println!(
-            "experts   {n_expert} per layer, {} each -> cache {cache} MiB holds ~{}",
-            util::human_bytes(per_expert),
-            if per_expert > 0 { cache as u64 * 1024 * 1024 / per_expert } else { 0 }
-        );
+        if n_cpu_moe > 0 {
+            println!(
+                "experts   {n_expert} per layer, {} each -> cache {cache} MiB holds ~{}",
+                util::human_bytes(per_expert),
+                if per_expert > 0 { cache as u64 * 1024 * 1024 / per_expert } else { 0 }
+            );
+        } else {
+            println!("experts   {n_expert} per layer, {} each (all on GPU)", util::human_bytes(per_expert));
+        }
     }
     match free {
         Some(f) => {
@@ -1287,6 +1305,34 @@ mod log_tests {
         let list = serde_json::json!([{"id": 0}, {"id": 1}]);
         assert_eq!(slots_from_json(&list), Some(2));
         assert_eq!(slots_from_json(&serde_json::json!({"status": "ok"})), None);
+    }
+
+    #[test]
+    fn server_args_disable_reasoning_preserve() {
+        let profile = Profile {
+            model: "m.gguf".into(),
+            port: 8081,
+            ctx: 1024,
+            parallel: 1,
+            cache_mib: 0,
+            n_cpu_moe: 0,
+            pack: None,
+            extra: Vec::new(),
+            env: Vec::new(),
+        };
+        let args = profile.args();
+        assert!(args.iter().any(|arg| arg == "--no-reasoning-preserve"));
+        assert!(!args.iter().any(|arg| arg == "--moe-cache-mib"));
+
+        let with_cache = Profile {
+            cache_mib: 1024,
+            n_cpu_moe: 2,
+            ..profile
+        };
+        assert!(with_cache
+            .args()
+            .iter()
+            .any(|arg| arg == "--moe-cache-mib"));
     }
 
     #[test]

@@ -140,5 +140,34 @@ generalizes past the public fixture. On these one-file tasks the team is still
 slower than the single agent (17-39s vs 10-15s); the value is the contract,
 gate, test lock and independent review.
 
+### Full 102k run (2026-12-04)
+
+Tiel 35B, **102400 context**, 6144 MiB cache request, one server process for all
+ten fixtures. This was the configuration that used to crash.
+
+| Fixture | Team | Hidden | Team time |
+| --- | --- | --- | --- |
+| greet | PASS | PASS | 31.4s |
+| math | PASS | PASS | 25.9s |
+| slug | PASS | PASS | 48.8s |
+| cli | PASS | PASS | 27.1s |
+| config | PASS | PASS | 29.2s |
+| models | PASS | PASS | 43.5s |
+| docs | PASS | PASS | 40.1s |
+| alias | PASS | PASS | 17.0s |
+| render | PASS | PASS | 24.9s |
+| double | PASS | PASS | 37.5s |
+
+**Team 10/10**, hidden **10/10**, no test files changed. A direct server run and
+a second run through `llm-client serve` both passed 10/10.
+
+The earlier intermittent failures were not a VRAM or harness decision. The
+MoE-tier server's **reasoning-preserve** prompt path was the trigger: the log
+ended on a request carrying the ` thinking` block, and the process disappeared
+without a CUDA error or a Windows event. `--no-reasoning-preserve` is now a
+default llama-server argument. With it, the 102k server stayed alive at roughly
+**670-800 MiB free** for the entire suite. The earlier `render`/`double`
+failures were the same server fault; they pass at 102k now.
+
 The eval is a harness check on small tasks, not a SWE-bench score. Larger tasks
 with hidden tests are the next measurement.

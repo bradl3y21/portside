@@ -37,7 +37,7 @@ Implemented in the working tree:
   <goal...> --port N` runs the same durable scheduler against an already-running
   server. Live smoke: shared-workspace fixture **34s, 6/6 tasks, gate PASS,
   review PASS**; worktree fixture **49s, 6/6, gate PASS, review PASS**.
-- **Tests**: `cargo test` is **288 passed, 5 ignored** serially.
+- **Tests**: `cargo test` is **289 passed, 5 ignored** serially.
 
 Still open in P0:
 

@@ -5,8 +5,8 @@
 snapshot is `C:\Users\magnu\Documents\Default Project\portside-public`. It does
 not cover The Quiet Reach, Blender, or any game asset work.
 
-Updated 2026-12-04 after the P2 harness release: conflict resolution UI,
-host-side REA broker/cache, dual review and hidden-test eval.
+Updated 2026-12-04 after the v0.8.1 server-stability fix: the 102k Tiel server
+now passes the full ten-fixture suite with hidden tests.
 
 Portside is a local Windows client for local models: one small Rust binary and
 the WebView2 runtime Windows already has. It is a coding console with reviewable
@@ -15,14 +15,33 @@ tools, not an IDE.
 ## Current release
 
 - Public repo: `https://github.com/bradl3y21/portside`
-- Latest release: **v0.8.0** â€”
-  `https://github.com/bradl3y21/portside/releases/tag/v0.8.0`
+- Latest release: **v0.8.1** â€”
+  `https://github.com/bradl3y21/portside/releases/tag/v0.8.1`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commits: `cff73b0` (code), `580eb9d` (docs); public commit: `dbce07d`.
-- `cargo test`: **288 passed, 5 ignored, 0 failed**.
+- Source commits: `PENDING`; public commit: `PENDING`.
+- `cargo test`: **289 passed, 5 ignored, 0 failed**.
 - Context engine: **v2, 23 Python tests passed**.
 - Binary: **14,548,480 bytes (13.87 MiB)** of a **30 MB** budget.
-- Installer: **5,224,680 bytes**.
+- Installer: **5,225,139 bytes**.
+
+## What changed in v0.8.1
+
+- **The 102k server crash is fixed.** The MoE-tier server's reasoning-preserve
+  prompt path was the trigger: the log ended on a request carrying the
+  ` thinking` block and the process disappeared without a CUDA error or a
+  Windows event. `--no-reasoning-preserve` is now a default llama-server
+  argument, so the server no longer enters that path.
+- **Full 102k validation**: team **10/10**, hidden **10/10**, no test files
+  changed, on one server process at 102400 context. A direct server run and a
+  run through `llm-client serve` both passed 10/10. The server stayed alive at
+  roughly 670-800 MiB free for the whole suite.
+- `render` and `double` were the same server fault, not harness decisions; they
+  now pass at 102k. The old 8/10 public result is historical.
+- The MoE cache argument is only passed when experts actually live on the CPU.
+  Before, it was passed with every expert on the GPU and the server logged
+  "MoE cache is disabled"; the startup line no longer claims a cache that is
+  not used.
+- `tools/team_eval_102k.json` records the full 102k run.
 
 ## What changed in v0.8.0
 
@@ -292,7 +311,8 @@ opens the Browser / Files / Network split pane.
 ## Size and tests
 
 - Binary: **14,548,480 bytes (13.87 MiB)** of a **30 MB** budget.
-- `cargo test`: **288 passed, 5 ignored, 0 failed** (2026-12-04).
+- Installer: **5,225,139 bytes**.
+- `cargo test`: **289 passed, 5 ignored, 0 failed** (2026-12-04).
 - Context engine: **v2, 23 Python tests passed**.
 
 ## Private publishing
@@ -338,7 +358,7 @@ bundle a model. Setup and troubleshooting: `docs/INSTALL.md`.
 
 The engine release is `engine-v0.1.0` in `llama-moe-tier`: the CUDA asset
 bundles the CUDA 13.5 runtime and was verified on an RTX 5080; the CPU asset is
-the fallback. The client installer release is `v0.8.0`. The public snapshot was
+the fallback. The client installer release is `v0.8.1`. The public snapshot was
 verified with a fresh clone plus `cargo check`, and the no-gh/no-git install
 path was verified with HTTP zip downloads.
 
@@ -560,6 +580,10 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
 10. **The old client crash is unreproduced.** No dump was found. If it recurs,
     inspect `%LOCALAPPDATA%\llm-client\logs\app.log`,
     `%LOCALAPPDATA%\llm-client\logs\server-8081.log` and Windows Event Viewer.
+11. **102k is still close to the 16 GB limit.** The fixed server passes the full
+    suite at 102400 context but leaves only ~670-800 MiB free on an RTX 5080.
+    Closing other GPU apps or using a smaller context keeps more headroom. The
+    app defaults to 32k; the 102k figure is for the eval and power users.
 
 ## Next, in order
 

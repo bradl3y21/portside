@@ -535,8 +535,8 @@ fn cmd_serve(o: &Opts) -> Result<(), String> {
             if headroom > 0 && headroom < 800 {
                 println!(
                     "WARNING: headroom fell to {headroom} MiB while loading. Below ~800 MiB the \
-                     driver pages and decode can drop 3-10x. Try --cache-mib {}.",
-                    profile.cache_mib.saturating_sub(1536)
+                     driver pages and decode can drop 3-10x. Use a smaller --ctx or close other \
+                     GPU apps."
                 );
             } else if headroom > 0 {
                 println!("vram headroom {headroom} MiB");
