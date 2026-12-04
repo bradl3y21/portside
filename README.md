@@ -111,7 +111,9 @@ told the search failed and answers from its own knowledge.
 
 The GUI also compacts automatically: when the last request used 82% of the
 context window, everything except the last three turns is replaced by one
-summary message before the next request goes out. The window shows
+summary message before the next request goes out. The dropped messages are kept
+in a hash-addressed project context store, and the summary request gets a
+token-budgeted, deduplicated subset rather than every message. The window shows
 `compacting context...` while it happens.
 
 Chats are saved as JSON under `%LOCALAPPDATA%\llm-client\chats`, one file per

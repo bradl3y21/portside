@@ -22,6 +22,8 @@ Contents:
 - `V2.md` — the v2 acceptance brief the second team run implemented.
 - `SPEC.md` — the original v1 contract.
 
-This is a Python prototype for the app's context layer. The Rust runtime still
-owns its own context assembly; this module is the reference design and test
-fixture for porting the selection/storage rules into Rust.
+This is a Python prototype for the app's context layer. The Rust port lives in
+`src/context.rs`: the same blob store, budgeted selection, board renderer, JSONL
+store and deterministic summary. Chat compaction uses the blob store and
+selection; team prompts use the board renderer. This Python module remains the
+reference design and test fixture.

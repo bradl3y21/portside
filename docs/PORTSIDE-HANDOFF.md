@@ -5,8 +5,8 @@
 snapshot is `C:\Users\magnu\Documents\Default Project\portside-public`. It does
 not cover The Quiet Reach, Blender, or any game asset work.
 
-Updated 2026-12-04 after the conflict-card follow-ups and the team budget /
-Edge0 settings pass.
+Updated 2026-12-04 after porting the context engine into Rust and wiring it into
+chat compaction and team board rendering.
 
 Portside is a local Windows client for local models: one small Rust binary and
 the WebView2 runtime Windows already has. It is a coding console with reviewable
@@ -15,14 +15,35 @@ tools, not an IDE.
 ## Current release
 
 - Public repo: `https://github.com/bradl3y21/portside`
-- Latest release: **v0.13.0** â€”
-  `https://github.com/bradl3y21/portside/releases/tag/v0.13.0`
+- Latest release: **v0.14.0** â€”
+  `https://github.com/bradl3y21/portside/releases/tag/v0.14.0`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `2d8de9e`; public commit: `59c99dc`.
-- `cargo test`: **309 passed, 5 ignored, 0 failed**.
-- Context engine: **v2, 23 Python tests passed**.
-- Binary: **14,815,744 bytes (14.13 MiB)** of a **30 MB** budget.
-- Installer: **5,275,066 bytes**.
+- Source commit: `PENDING`; public commit: `PENDING`.
+- `cargo test`: **320 passed, 5 ignored, 0 failed**.
+- Context engine: **v2, 23 Python tests passed**; Rust port in `src/context.rs`
+  with 10 module tests.
+- Binary: **14,877,184 bytes (14.19 MiB)** of a **30 MB** budget.
+- Installer: **5,292,422 bytes**.
+
+## What changed in v0.14.0
+
+- **Rust context engine.** Ported the v2 Python engine to `src/context.rs`:
+  SHA-256 blob store, budgeted item selection, compact team-board rendering,
+  JSONL item/board storage with dedupe/GC, and deterministic extractive
+  summaries.
+- **Chat compaction** now keeps the dropped messages in a hash-addressed
+  per-project context store, then summarizes a token-budgeted, deduplicated
+  selection of them instead of every message. Per-message bodies use the
+  deterministic summary, and the compaction status shows the source blob's
+  short digest.
+- **Team board** rendering now comes from the context engine: dependency
+  reports first, then entries sharing a task file, then newest. Duplicate
+  summaries collapse, each summary is deterministically shortened, and the
+  rendered board stays within 2000 tokens.
+- The Python engine remains the reference fixture; its README points at the
+  Rust port. New tests cover token estimates, blob addressing, selection,
+  board priority/dedupe/budget, JSONL storage, compaction/GC and the message
+  conversion used by chat compaction.
 
 ## What changed in v0.13.0
 
@@ -425,10 +446,10 @@ opens the Browser / Files / Network split pane.
 
 ## Size and tests
 
-- Binary: **14,815,744 bytes (14.13 MiB)** of a **30 MB** budget.
-- Installer: **5,275,066 bytes**.
-- `cargo test`: **309 passed, 5 ignored, 0 failed** (2026-12-04).
-- Context engine: **v2, 23 Python tests passed**.
+- Binary: **14,877,184 bytes (14.19 MiB)** of a **30 MB** budget.
+- Installer: **5,292,422 bytes**.
+- `cargo test`: **320 passed, 5 ignored, 0 failed** (2026-12-04).
+- Context engine: **v2, 23 Python tests passed**; Rust port: **10 tests**.
 
 ## Private publishing
 
@@ -473,7 +494,7 @@ bundle a model. Setup and troubleshooting: `docs/INSTALL.md`.
 
 The engine release is `engine-v0.1.0` in `llama-moe-tier`: the CUDA asset
 bundles the CUDA 13.5 runtime and was verified on an RTX 5080; the CPU asset is
-the fallback. The client installer release is `v0.13.0`. The public snapshot was
+the fallback. The client installer release is `v0.14.0`. The public snapshot was
 verified with a fresh clone plus `cargo check`, and the no-gh/no-git install
 path was verified with HTTP zip downloads.
 
@@ -696,7 +717,8 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
    32 mission turns. Compaction is still a single blocking call.
 4. **The Edge0 planning handoff needs an app-owned Tiel server.** External
    `serve` processes cannot be swapped; the checkbox then falls back to Tiel.
-   There is no Settings toggle or auto-start yet. Edge0's thinking pass is slow
+   Settings now has the Edge0 plan default and an auto-start toggle, but the
+   handoff still needs an app-owned server. Edge0's thinking pass is slow
    (minutes); the planner budget is 1800s and a failed load restores Tiel.
 5. **Durable runs need the app open.** A closed app is recovered on the next
    launch and auto-resumes when the Team tab polls and the server is healthy,
@@ -734,24 +756,21 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
 
 ## Next, in order
 
-1. **Port the context engine into Rust**: use its hash-addressed storage,
-   budget selection and board rendering for chat/team compaction, with the
-   Python module as the reference and test fixture.
-2. **Planner ownership validation across replan batches**, and a larger graph
+1. **Planner ownership validation across replan batches**, and a larger graph
    than one compact planner pass.
-3. **Physical Android device pass**; the fake-adb loop passes, but real
+2. **Physical Android device pass**; the fake-adb loop passes, but real
    rendering, logcat and performance still need hardware.
-4. **LSP rename/code actions/formatters**; diagnostics and navigation exist.
-5. **Grow the eval matrix** to 20â€“50 tasks and record real-model baselines.
-6. **Deeper semantic map**: LSP symbol ranking is in; tree-sitter/PageRank and
+3. **LSP rename/code actions/formatters**; diagnostics and navigation exist.
+4. **Grow the eval matrix** to 20â€“50 tasks and record real-model baselines.
+5. **Deeper semantic map**: LSP symbol ranking is in; tree-sitter/PageRank and
    symbol-aware search across files are next.
-7. **Per-child live token counts** in the Agents panel.
-8. **Mission queue**: unfinished missions resume on boot/chat open; a queue
+6. **Per-child live token counts** in the Agents panel.
+7. **Mission queue**: unfinished missions resume on boot/chat open; a queue
    that runs multiple missions while the parent chat stays idle is next.
-9. **iOS via remote Mac/CI**; local iOS on Windows is not possible.
-10. **REA provider setup and evidence UI**; the preset exposes 14 core tools and
-    a target path, but deep native analysis still needs Hopper/Ghidra/IDA.
-11. **Hugging Face auth and richer cards**: a Hub token for gated/private repos,
+8. **iOS via remote Mac/CI**; local iOS on Windows is not possible.
+9. **REA provider setup and evidence UI**; the preset exposes 14 core tools and
+   a target path, but deep native analysis still needs Hopper/Ghidra/IDA.
+10. **Hugging Face auth and richer cards**: a Hub token for gated/private repos,
     README rendering, and model-card images from the repo itself.
 
 ## Rules

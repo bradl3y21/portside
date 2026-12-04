@@ -2368,12 +2368,64 @@ fn compacted_history(
     out
 }
 
+/// Convert dropped messages into context items. Users outrank assistants,
+/// assistants outrank tool results, tool-call names are kept, and each message
+/// body is deterministically shortened before selection.
+fn compaction_items(
+    history: &[Msg],
+    split: usize,
+    keep_user: Option<usize>,
+) -> (Vec<crate::context::ContextItem>, Vec<String>) {
+    let mut items = Vec::new();
+    for (index, message) in history[..split.min(history.len())].iter().enumerate() {
+        if message.role == "system" {
+            continue;
+        }
+        let mut body = message.content.clone();
+        if message.role == "assistant" {
+            if let Some(calls) = message.tool_calls.as_ref().and_then(|v| v.as_array()) {
+                let names: Vec<&str> = calls
+                    .iter()
+                    .filter_map(|c| c.pointer("/function/name").and_then(|x| x.as_str()))
+                    .collect();
+                if !names.is_empty() {
+                    body.push_str(&format!(" [tool calls: {}]", names.join(", ")));
+                }
+            }
+        }
+        let body = crate::context::summarize_text(&body, 3000);
+        if body.is_empty() {
+            continue;
+        }
+        let importance = match message.role.as_str() {
+            "user" => 3,
+            "assistant" => 2,
+            "tool" => 1,
+            _ => 0,
+        };
+        items.push(crate::context::ContextItem::new(
+            format!("m{index}"),
+            &message.role,
+            body,
+            importance,
+            vec![message.role.clone()],
+            index as u64,
+        ));
+    }
+    let pinned = keep_user
+        .map(|index| format!("m{index}"))
+        .into_iter()
+        .collect();
+    (items, pinned)
+}
+
 #[derive(Clone, Debug)]
 pub struct CompactReport {
     before: usize,
     after: usize,
     summary: String,
     duration_ms: u64,
+    source_digest: Option<String>,
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
@@ -2381,12 +2433,22 @@ fn elapsed_ms(started: Instant) -> u64 {
 }
 
 impl CompactReport {
+    fn detail(&self) -> String {
+        let source = self
+            .source_digest
+            .as_deref()
+            .map(|digest| format!("; source {}", &digest[..digest.len().min(8)]))
+            .unwrap_or_default();
+        format!("{} -> {} messages{source}", self.before, self.after)
+    }
+
     fn unchanged(len: usize, started: Instant) -> Self {
         Self {
             before: len,
             after: len,
             summary: String::new(),
             duration_ms: elapsed_ms(started),
+            source_digest: None,
         }
     }
 }
@@ -2395,6 +2457,7 @@ impl CompactReport {
 /// A single long turn is cut inside itself, keeping the request and a recent tail.
 pub(crate) fn compact_history(
     port: u16,
+    project: &str,
     history: &mut Vec<Msg>,
     keep_turns: usize,
     hook_root: &Path,
@@ -2410,6 +2473,46 @@ pub(crate) fn compact_history(
     if split == 0 {
         return Ok(CompactReport::unchanged(history.len(), started));
     }
+    // Keep the full dropped history in the project's hash-addressed context
+    // store, then ask for a summary of a budgeted selection rather than every
+    // message. This is the chat-compaction use of the ported engine.
+    let source_digest = {
+        let mut source = String::new();
+        for message in &history[..split] {
+            if message.role == "system" {
+                continue;
+            }
+            if let Ok(line) = serde_json::to_string(message) {
+                source.push_str(&line);
+                source.push('\n');
+            }
+        }
+        if source.is_empty() {
+            None
+        } else {
+            let root = crate::context::root_for(project);
+            let digest = crate::context::BlobStore::new(root.join("blobs"))
+                .and_then(|blobs| blobs.put(source.as_bytes()))
+                .ok();
+            if let Some(digest) = digest.as_ref() {
+                if let Ok(store) = crate::context::ContextStore::new(&root) {
+                    let item = crate::context::ContextItem::new(
+                        digest.clone(),
+                        "source",
+                        source,
+                        0,
+                        vec!["compaction".into()],
+                        store::now(),
+                    );
+                    let _ = store.append_item(&item);
+                }
+            }
+            digest
+        }
+    };
+    let (items, pinned) = compaction_items(history, split, keep_user);
+    let pinned_refs: Vec<&str> = pinned.iter().map(String::as_str).collect();
+    let chosen = crate::context::select_context(&items, 12_000, &pinned_refs, "", &[]);
     let mut transcript = String::new();
     if let Some(note) = hook_note {
         if !note.trim().is_empty() {
@@ -2418,29 +2521,8 @@ pub(crate) fn compact_history(
             transcript.push_str("\n\n");
         }
     }
-    for m in &history[..split] {
-        if m.role == "system" {
-            continue;
-        }
-        let mut body: String = m.content.chars().take(3000).collect();
-        if m.role == "assistant" {
-            if let Some(calls) = m.tool_calls.as_ref().and_then(|v| v.as_array()) {
-                let names: Vec<&str> = calls
-                    .iter()
-                    .filter_map(|c| {
-                        c.pointer("/function/name")
-                            .and_then(|x| x.as_str())
-                    })
-                    .collect();
-                if !names.is_empty() {
-                    body.push_str(&format!(" [tool calls: {}]", names.join(", ")));
-                }
-            }
-        }
-        if body.trim().is_empty() {
-            continue;
-        }
-        transcript.push_str(&format!("{}: {}\n\n", m.role, body));
+    for item in chosen {
+        transcript.push_str(&format!("{}: {}\n\n", item.role, item.text));
     }
     if transcript.trim().is_empty() {
         return Ok(CompactReport::unchanged(history.len(), started));
@@ -2502,6 +2584,7 @@ pub(crate) fn compact_history(
         after,
         summary,
         duration_ms: elapsed_ms(started),
+        source_digest,
     })
 }
 
@@ -7684,7 +7767,7 @@ fn team_task_args(run: &team::TeamRun, task: &team::TeamTask) -> Value {
         prompt.push_str("Dependency reports:\n");
         prompt.push_str(&head_chars(&run.dependency_context(task), 6_000));
         prompt.push_str("\n\nShared board:\n");
-        prompt.push_str(&head_chars(&run.board_context(10), 8_000));
+        prompt.push_str(&run.board_context_for(Some(task), 2_000));
         prompt.push_str("\n\n");
         prompt.push_str(&run.ledger_summary());
         prompt.push_str("\n\n");
@@ -11274,9 +11357,9 @@ fn spawn_agent(
                 Some(format!("{} messages, about {} tokens", msgs.len(), total)),
             );
             let started = Instant::now();
-            match compact_history(port, &mut msgs, 3, &hook_root, "auto") {
+            match compact_history(port, &project, &mut msgs, 3, &hook_root, "auto") {
                 Ok(report) if report.after < report.before => {
-                    let detail = format!("{} -> {} messages", report.before, report.after);
+                    let detail = report.detail();
                     send_status(&proxy, "compacted".into(), Some(detail.clone()));
                     let record = store::CompactionRecord {
                         status: "compacted".into(),
@@ -11862,10 +11945,9 @@ fn spawn_agent(
                         "compacting context...".into(),
                         Some(format!("{} messages, about {} tokens", msgs.len(), total)),
                     );
-                    match compact_history(port, &mut msgs, 3, &hook_root, "auto") {
+                    match compact_history(port, &project, &mut msgs, 3, &hook_root, "auto") {
                         Ok(report) if report.after < report.before => {
-                            let detail =
-                                format!("{} -> {} messages", report.before, report.after);
+                            let detail = report.detail();
                             send_status(&proxy, "compacted".into(), Some(detail.clone()));
                             let record = store::CompactionRecord {
                                 status: "compacted".into(),
@@ -16274,13 +16356,14 @@ impl App {
                     let port = self.port;
                     let mut history = self.history.clone();
                     let hook_root = PathBuf::from(&self.settings.workspace);
+                    let project = self.project.clone();
                     self.compacting = true;
                     self.compaction_started = Some(Instant::now());
                     self.status = "compacting...".into();
                     self.detail = format!("{count} messages");
                     std::thread::spawn(move || {
                         let result =
-                            compact_history(port, &mut history, 3, &hook_root, "manual");
+                            compact_history(port, &project, &mut history, 3, &hook_root, "manual");
                         let _ = proxy.send_event(UserEvent::Compacted { history, result });
                     });
                     return Ok(Reply {
@@ -18887,7 +18970,7 @@ impl App {
                 self.recount();
                 if report.after < report.before {
                     self.status = "compacted".into();
-                    self.detail = format!("{} -> {} messages", report.before, report.after);
+                    self.detail = report.detail();
                     ok = true;
                     if !self.chat_id.is_empty() {
                         store_snapshot(&self.project, &self.chat_id, &self.history);
@@ -21587,5 +21670,31 @@ mod conflict_card_tests {
             .contains("+one changed"));
         assert!(!conflict_head(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod compaction_context_tests {
+    use super::*;
+
+    #[test]
+    fn dropped_messages_become_prioritized_context_items() {
+        let history = vec![
+            Msg::user("please fix the build"),
+            Msg::assistant_tool_calls(
+                "checking".into(),
+                serde_json::json!([{"function": {"name": "read_file"}}]),
+            ),
+            Msg::system("not part of the context"),
+            Msg::tool_result("1".into(), "x".repeat(12_000)),
+        ];
+        let (items, pinned) = compaction_items(&history, history.len(), Some(0));
+        assert_eq!(items.len(), 3);
+        assert_eq!(pinned, vec!["m0".to_string()]);
+        assert_eq!(items[0].importance, 3);
+        assert_eq!(items[1].importance, 2);
+        assert!(items[1].text.contains("[tool calls: read_file]"));
+        assert_eq!(items[2].importance, 1);
+        assert!(items[2].text.chars().count() <= 3000);
     }
 }

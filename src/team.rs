@@ -1281,28 +1281,23 @@ impl TeamRun {
 
     /// Compact board text for a task prompt. Direct dependencies are returned
     /// separately in full by `dependency_context`.
-    pub fn board_context(&self, limit: usize) -> String {
+    /// The board for one task prompt: dependency reports first, then entries
+    /// that share a task file, then newest. Summaries are compacted and the
+    /// rendered text stays within `max_tokens`.
+    pub fn board_context_for(&self, task: Option<&TeamTask>, max_tokens: usize) -> String {
         if self.board.is_empty() {
             return "(no teammate has reported yet)".into();
         }
-        let start = self.board.len().saturating_sub(limit.clamp(1, 32));
-        let mut out = String::new();
-        for entry in &self.board[start..] {
-            if !out.is_empty() {
-                out.push_str("\n\n");
-            }
-            out.push_str(&format!(
-                "## {} ({}, {})\n{}",
-                entry.task,
-                entry.owner,
-                phase_name(entry.phase),
-                head_chars(entry.summary.trim(), 1800)
-            ));
-            if !entry.files.is_empty() {
-                out.push_str(&format!("\nfiles: {}", entry.files.join(", ")));
-            }
-        }
-        out
+        let entries = context_board_entries(&self.board);
+        let dependencies = task.map(|task| task.depends_on.as_slice()).unwrap_or(&[]);
+        let files = task.map(|task| task.files.as_slice()).unwrap_or(&[]);
+        crate::context::render_board(
+            &entries,
+            task.map(|task| task.id.as_str()),
+            dependencies,
+            files,
+            max_tokens,
+        )
     }
 
     pub fn dependency_context(&self, task: &TeamTask) -> String {
@@ -2232,6 +2227,21 @@ impl TeamRun {
     }
 }
 
+fn context_board_entries(entries: &[BoardEntry]) -> Vec<crate::context::TeamBoardEntry> {
+    entries
+        .iter()
+        .map(|entry| crate::context::TeamBoardEntry {
+            task: entry.task.clone(),
+            owner: entry.owner.clone(),
+            phase: phase_name(entry.phase).to_string(),
+            summary: crate::context::summarize_text(entry.summary.trim(), 1800),
+            files: entry.files.clone(),
+            evidence: entry.evidence.clone(),
+            created: entry.at,
+        })
+        .collect()
+}
+
 fn first_line(text: &str) -> String {
     text.lines()
         .find(|line| !line.trim().is_empty())
@@ -2981,7 +2991,7 @@ mod tests {
         run.tasks[0].files = vec!["index.html".into()];
         run.mark_running("research");
         run.finish_task("research", "a plan", vec!["evidence".into()]);
-        let board = run.board_context(4);
+        let board = run.board_context_for(None, 2_000);
         assert!(board.contains("research"));
         assert!(board.contains("a plan"));
         assert!(board.contains("index.html"));

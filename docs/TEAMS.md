@@ -46,7 +46,10 @@ The sidebar shows team chats as a team marker plus the title. Opening a team cha
 
 The host builds the role prompts, so the model only supplies a one-line goal.
 Members share a live team board of earlier reports. Every member appears in the
-subagent card list and in the Team view.
+subagent card list and in the Team view. For each task, the prompt renders the
+board with dependency reports first, then entries that share a task file, then
+newest entries. Duplicate summaries collapse, each summary is deterministically
+shortened, and the rendered board stays within a 2000-token budget.
 
 ## Phases
 

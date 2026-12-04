@@ -6,6 +6,7 @@
 mod agents;
 mod chat;
 mod commands;
+mod context;
 mod dl;
 mod docs;
 mod edge0;

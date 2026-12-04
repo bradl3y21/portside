@@ -720,6 +720,7 @@ pub fn run(opts: &PrintOptions) -> Result<(), String> {
             if crate::web::app::estimate_tokens(&msgs) > 24_000 {
                 let _ = crate::web::app::compact_history(
                     opts.port,
+                    &project_name,
                     &mut msgs,
                     3,
                     &root,
