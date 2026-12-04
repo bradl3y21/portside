@@ -213,6 +213,12 @@ project is identified by its canonical path, so legacy entries with hand-written
 ids still resolve to the same folder. The old flat chat directory is migrated
 into the first project without deleting the originals.
 
+Each normal chat row has a small move action. It moves the transcript and every
+sidecar (todos, mission, turns, compaction, checkpoints, redo and subagent
+records) to another project. Moving the open chat switches to that project and
+reopens it; moving a closed chat leaves the current project in place. Team chats
+are tied to their run and are not movable yet.
+
 Project-level config lives in `.portside.json`: the verification gate, shell and
 write policy, ordered Claude-style permission rules, project instructions, LSP
 servers and named local `references`. The **Settings** tab edits the client

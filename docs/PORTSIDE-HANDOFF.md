@@ -5,8 +5,8 @@
 snapshot is `C:\Users\magnu\Documents\Default Project\portside-public`. It does
 not cover The Quiet Reach, Blender, or any game asset work.
 
-Updated 2026-12-04 after the UI polish pass: compact project sidebar, theme
-controls, and a cleaner Team/Models/Settings layout.
+Updated 2026-12-04 after the chat move/warp pass: a chat and all of its
+sidecars can move between projects.
 
 Portside is a local Windows client for local models: one small Rust binary and
 the WebView2 runtime Windows already has. It is a coding console with reviewable
@@ -15,14 +15,30 @@ tools, not an IDE.
 ## Current release
 
 - Public repo: `https://github.com/bradl3y21/portside`
-- Latest release: **v0.9.1** â€”
-  `https://github.com/bradl3y21/portside/releases/tag/v0.9.1`
+- Latest release: **v0.10.0** â€”
+  `https://github.com/bradl3y21/portside/releases/tag/v0.10.0`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `5b6cdb3`; public commit: `5c2dfc7`.
-- `cargo test`: **296 passed, 5 ignored, 0 failed**.
+- Source commit: `PENDING`; public commit: `PENDING`.
+- `cargo test`: **298 passed, 5 ignored, 0 failed**.
 - Context engine: **v2, 23 Python tests passed**.
-- Binary: **14,696,448 bytes (14.02 MiB)** of a **30 MB** budget.
-- Installer: **5,253,051 bytes**.
+- Binary: **14,720,000 bytes (14.04 MiB)** of a **30 MB** budget.
+- Installer: **5,258,197 bytes**.
+
+## What changed in v0.10.0
+
+- **Chat move/warp.** A normal chat row has a move action and a project picker.
+  Moving moves the transcript and every sidecar: checkpoints, todos, mission,
+  compaction audit, turns, redo and the subagent record directory.
+- Moving the open chat switches to the destination project and reopens it;
+  moving a closed chat leaves the current project in place.
+- A destination that already has the same chat id is refused, and an invalid or
+  empty chat id is rejected.
+- Team chats are deliberately blocked: their run state and worktrees are tied
+  to the project, so a later pass must migrate the run instead of only the
+  transcript.
+- Covered by a sidecar round-trip test and a team-chat rejection test; the UI
+  move flow was verified with two disposable projects for both open and closed
+  chats.
 
 ## What changed in v0.9.1
 
@@ -352,9 +368,9 @@ opens the Browser / Files / Network split pane.
 
 ## Size and tests
 
-- Binary: **14,696,448 bytes (14.02 MiB)** of a **30 MB** budget.
-- Installer: **5,253,051 bytes**.
-- `cargo test`: **296 passed, 5 ignored, 0 failed** (2026-12-04).
+- Binary: **14,720,000 bytes (14.04 MiB)** of a **30 MB** budget.
+- Installer: **5,258,197 bytes**.
+- `cargo test`: **298 passed, 5 ignored, 0 failed** (2026-12-04).
 - Context engine: **v2, 23 Python tests passed**.
 
 ## Private publishing
@@ -400,7 +416,7 @@ bundle a model. Setup and troubleshooting: `docs/INSTALL.md`.
 
 The engine release is `engine-v0.1.0` in `llama-moe-tier`: the CUDA asset
 bundles the CUDA 13.5 runtime and was verified on an RTX 5080; the CPU asset is
-the fallback. The client installer release is `v0.9.1`. The public snapshot was
+the fallback. The client installer release is `v0.10.0`. The public snapshot was
 verified with a fresh clone plus `cargo check`, and the no-gh/no-git install
 path was verified with HTTP zip downloads.
 
@@ -494,7 +510,9 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
   commands. Portside creates `Documents\Portside` as the default project;
   global **+ New chat** starts there, project rows have their own **+ chat**,
   and the header sets default/pin/removes a registry entry. Temp/eval project
-  entries are forgotten at startup without deleting folders or chats.
+  entries are forgotten at startup without deleting folders or chats. A normal
+  chat can move to another project with its transcript and sidecars; team chats
+  stay tied to their run.
 - Project context: `AGENTS.md`, `.portside/rules/*.md` and skills from
   `.portside`/`.claude`/`.agents`; skill bodies load on demand through
   `skill(name)`. See `docs/HARNESS.md`.

@@ -42,6 +42,7 @@
     hfHits: [],
     hfQuery: "",
     hfRepo: "",
+    moveChat: null,
     hfInfo: null,
     hfFiles: [],
     hfDownloading: false,
@@ -2886,12 +2887,72 @@
           .catch(showError);
       });
 
+      const move = document.createElement("button");
+      move.className = "ghost chat-window chat-move";
+      move.textContent = "⇄";
+      move.title = "Move this chat to another project";
+      move.setAttribute("aria-label", `Move ${c.title} to another project`);
+      move.addEventListener("click", (event) => {
+        event.stopPropagation();
+        openMoveChat(c);
+      });
+
       row.append(b);
       if (!c.team) {
-        row.append(pop, split);
+        row.append(pop, split, move);
       }
       box.append(row);
     }
+  }
+
+  function openMoveChat(chat) {
+    state.moveChat = chat || null;
+    const modal = $("#move-chat");
+    const list = $("#move-list");
+    const label = $("#move-chat-label");
+    if (!modal || !list || !label || !chat) return;
+    label.textContent = `Move “${chat.title}” to another project:`;
+    list.replaceChildren();
+    const targets = state.projects.filter((project) => project.id !== state.project);
+    if (!targets.length) {
+      const empty = document.createElement("div");
+      empty.className = "move-empty";
+      empty.textContent = "Open another project first.";
+      list.append(empty);
+    } else {
+      for (const project of targets) {
+        const button = document.createElement("button");
+        button.className = "move-project";
+        const name = document.createElement("span");
+        name.className = "move-project-name";
+        name.textContent = project.name + (project.default ? "  ·  default" : "");
+        const path = document.createElement("span");
+        path.className = "move-project-path";
+        path.textContent = project.path;
+        button.append(name, path);
+        button.addEventListener("click", () => moveChatTo(project.id));
+        list.append(button);
+      }
+    }
+    modal.hidden = false;
+  }
+
+  function closeMoveChat() {
+    const modal = $("#move-chat");
+    if (modal) modal.hidden = true;
+    state.moveChat = null;
+  }
+
+  function moveChatTo(project) {
+    if (!state.moveChat) return;
+    const id = state.moveChat.id;
+    ipc("move_chat", { id, project })
+      .then((d) => {
+        closeMoveChat();
+        applyProject(d);
+        setStatus("chat moved", "the transcript and sidecars moved with it");
+      })
+      .catch(showError);
   }
 
   function setModels(models) {
@@ -4122,6 +4183,8 @@
     ipc("hf_cancel").catch((error) => hfStatus(error.message, true));
   });
 
+  $("#move-cancel")?.addEventListener("click", closeMoveChat);
+
   for (const id of ["start-server", "stop-server", "external"]) {
     $(`#${id}`).addEventListener("click", () => {
       const cmd = id === "start-server" ? "start_server" : id === "stop-server" ? "stop_server" : "launch_external";
@@ -5037,6 +5100,10 @@
 
   // F5 reloads from disk in debug builds, so a CSS/JS edit is F5, not a build.
   addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("#move-chat").hidden) {
+      closeMoveChat();
+      return;
+    }
     if (e.key === "F5") {
       e.preventDefault();
       location.reload();

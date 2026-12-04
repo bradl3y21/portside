@@ -351,6 +351,129 @@ pub fn remove_redo(project: &str, chat_id: &str) {
     }
 }
 
+fn copy_file_if_exists(src: &Path, dst: &Path) -> Result<bool, String> {
+    if !src.is_file() {
+        return Ok(false);
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    fs::copy(src, dst).map_err(|e| format!("{} -> {}: {e}", src.display(), dst.display()))?;
+    Ok(true)
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let target = dst.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir_all(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), &target)
+                .map_err(|e| format!("{} -> {}: {e}", entry.path().display(), target.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_path(path: &Path) {
+    if path.is_dir() {
+        let _ = fs::remove_dir_all(path);
+    } else {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Move a normal chat and every sidecar to another project. Team chats are
+/// deliberately rejected: their run state and worktrees are project-bound.
+pub fn move_chat(from_project: &str, to_project: &str, chat_id: &str) -> Result<(), String> {
+    if from_project.trim() == to_project.trim() {
+        return Err("the chat is already in that project".into());
+    }
+    if chat_id.trim().is_empty()
+        || chat_id.contains(['/', '\\'])
+        || chat_id.contains("..")
+    {
+        return Err("invalid chat id".into());
+    }
+    let session = load(from_project, chat_id)?;
+    if session.team {
+        return Err("team chats cannot be moved yet; the run is tied to its project".into());
+    }
+    let source_chat = dir(from_project).join(format!("{chat_id}.json"));
+    let target_chat = dir(to_project).join(format!("{chat_id}.json"));
+    if target_chat.exists() {
+        return Err("that project already has a chat with this id".into());
+    }
+
+    let pairs = [
+        (
+            checkpoint_path(from_project, chat_id),
+            checkpoint_path(to_project, chat_id),
+        ),
+        (
+            todos_path(from_project, chat_id),
+            todos_path(to_project, chat_id),
+        ),
+        (
+            mission_path(from_project, chat_id),
+            mission_path(to_project, chat_id),
+        ),
+        (
+            compaction_path(from_project, chat_id),
+            compaction_path(to_project, chat_id),
+        ),
+        (
+            turns_path(from_project, chat_id),
+            turns_path(to_project, chat_id),
+        ),
+        (
+            redo_path(from_project, chat_id),
+            redo_path(to_project, chat_id),
+        ),
+    ];
+    let source_subagents = dir(from_project).join("subagents").join(chat_id);
+    let target_subagents = dir(to_project).join("subagents").join(chat_id);
+
+    let mut copied: Vec<PathBuf> = Vec::new();
+    let fail = |error: String, copied: &[PathBuf]| {
+        for path in copied {
+            remove_path(path);
+        }
+        Err(error)
+    };
+    for (source, target) in &pairs {
+        match copy_file_if_exists(source, target) {
+            Ok(true) => copied.push(target.clone()),
+            Ok(false) => {}
+            Err(e) => return fail(e, &copied),
+        }
+    }
+    if source_subagents.is_dir() {
+        if let Err(e) = copy_dir_all(&source_subagents, &target_subagents) {
+            return fail(e, &copied);
+        }
+        copied.push(target_subagents.clone());
+    }
+
+    let mut moved = session;
+    moved.project = to_project.to_string();
+    if let Err(e) = save(&moved) {
+        return fail(e, &copied);
+    }
+
+    // The destination is complete. Source cleanup should not fail the move;
+    // anything left behind is visible but the chat already exists in its new
+    // project.
+    for (source, _) in &pairs {
+        let _ = fs::remove_file(source);
+    }
+    remove_path(&source_subagents);
+    let _ = fs::remove_file(&source_chat);
+    Ok(())
+}
+
 pub fn save(s: &Session) -> Result<(), String> {
     let path = dir(&s.project).join(format!("{}.json", s.id));
     let body = serde_json::to_string(s).map_err(|e| e.to_string())?;
@@ -385,6 +508,87 @@ pub fn list(project: &str) -> Vec<Session> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chat_moves_with_all_sidecars() {
+        let from = format!("move-from-{}-{}", std::process::id(), now());
+        let to = format!("move-to-{}-{}", std::process::id(), now());
+        let chat = "chat-move";
+        let session = Session {
+            id: chat.into(),
+            title: "move me".into(),
+            updated: now(),
+            msgs: vec![Msg::user("hello")],
+            project: from.clone(),
+            team: false,
+        };
+        save(&session).unwrap();
+        fs::write(checkpoint_path(&from, chat), "checkpoint").unwrap();
+        fs::write(todos_path(&from, chat), "todos").unwrap();
+        fs::write(mission_path(&from, chat), "mission").unwrap();
+        fs::write(compaction_path(&from, chat), "compaction").unwrap();
+        fs::write(turns_path(&from, chat), "turns").unwrap();
+        fs::write(redo_path(&from, chat), "redo").unwrap();
+        let subagents = dir(&from).join("subagents").join(chat);
+        fs::create_dir_all(&subagents).unwrap();
+        fs::write(subagents.join("child.json"), "child").unwrap();
+
+        move_chat(&from, &to, chat).unwrap();
+
+        let loaded = load(&to, chat).unwrap();
+        assert_eq!(loaded.project, to);
+        assert_eq!(loaded.title, "move me");
+        assert!(load(&from, chat).is_err());
+        assert_eq!(
+            fs::read_to_string(checkpoint_path(&to, chat)).unwrap(),
+            "checkpoint"
+        );
+        assert_eq!(fs::read_to_string(todos_path(&to, chat)).unwrap(), "todos");
+        assert_eq!(
+            fs::read_to_string(mission_path(&to, chat)).unwrap(),
+            "mission"
+        );
+        assert_eq!(
+            fs::read_to_string(compaction_path(&to, chat)).unwrap(),
+            "compaction"
+        );
+        assert_eq!(fs::read_to_string(turns_path(&to, chat)).unwrap(), "turns");
+        assert_eq!(fs::read_to_string(redo_path(&to, chat)).unwrap(), "redo");
+        assert_eq!(
+            fs::read_to_string(
+                dir(&to)
+                    .join("subagents")
+                    .join(chat)
+                    .join("child.json")
+            )
+            .unwrap(),
+            "child"
+        );
+        assert!(!dir(&from).join(format!("{chat}.json")).exists());
+
+        let _ = fs::remove_dir_all(dir(&from).parent().unwrap());
+        let _ = fs::remove_dir_all(dir(&to).parent().unwrap());
+    }
+
+    #[test]
+    fn a_team_chat_cannot_be_moved() {
+        let from = format!("move-team-from-{}-{}", std::process::id(), now());
+        let to = format!("move-team-to-{}-{}", std::process::id(), now());
+        let chat = "chat-team";
+        let session = Session {
+            id: chat.into(),
+            title: "team".into(),
+            updated: now(),
+            msgs: Vec::new(),
+            project: from.clone(),
+            team: true,
+        };
+        save(&session).unwrap();
+        assert!(move_chat(&from, &to, chat).is_err());
+        assert!(load(&from, chat).is_ok());
+        let _ = fs::remove_dir_all(dir(&from).parent().unwrap());
+        let _ = fs::remove_dir_all(dir(&to).parent().unwrap());
+    }
 
     #[test]
     fn redo_record_round_trips() {

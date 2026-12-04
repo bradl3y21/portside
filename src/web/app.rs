@@ -13989,6 +13989,41 @@ impl App {
         })
     }
 
+    /// Load a saved chat into the live transcript. Kept separate from the IPC
+    /// handler so moving an open chat to another project can reopen it there.
+    fn open_chat_state(&mut self, id: &str) -> Result<Option<String>, String> {
+        let s = store::load(&self.project, id)?;
+        self.cancel.store(true, Ordering::Relaxed);
+        self.history = s.msgs.clone();
+        self.entries = entries_from(&s.msgs);
+        self.chat_id = s.id.clone();
+        self.team = s.team;
+        let mut in_tok = 0u64;
+        let mut out_tok = 0u64;
+        for m in &s.msgs {
+            if m.role == "system" {
+                continue;
+            }
+            let n = (m.content.len() / 4) as u64;
+            match m.role.as_str() {
+                "assistant" => out_tok += n,
+                "user" | "tool" => in_tok += n,
+                _ => {}
+            }
+        }
+        self.stats_in = in_tok;
+        self.stats_out = out_tok;
+        self.ctx = estimate_tokens(&s.msgs);
+        self.speed = "0.0".into();
+        self.generating = false;
+        self.compaction_started = None;
+        self.last_compaction = store::load_compaction(&self.project, &self.chat_id);
+        self.turns = store::load_turns(&self.project, &self.chat_id);
+        self.current_turn = None;
+        self.detail = format!("loaded: {}", s.title);
+        Ok(self.mission_resume_prompt())
+    }
+
     pub fn switch_project(&mut self, path: &str) -> Result<Reply, String> {
         let project = projects::ensure(&mut self.projects, path)?;
         self.cancel.store(true, Ordering::Relaxed);
@@ -16309,6 +16344,45 @@ impl App {
                 self.switch_project(&path)
             }
 
+            "move_chat" => {
+                let id = args
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .ok_or("move_chat needs a chat id")?;
+                let target_id = args
+                    .get("project")
+                    .and_then(|x| x.as_str())
+                    .ok_or("move_chat needs a project id")?;
+                let Some(target) = projects::find(&self.projects, target_id).cloned() else {
+                    return Err("no such project".into());
+                };
+                if target.id == self.project {
+                    return Err("the chat is already in that project".into());
+                }
+                if self.chat_id == id && self.generating {
+                    return Err("stop the current turn before moving this chat".into());
+                }
+                let open = self.chat_id == id;
+                store::move_chat(&self.project, &target.id, id)?;
+                if open {
+                    self.switch_project(&target.path)?;
+                    self.open_chat_state(id)?;
+                } else {
+                    self.chats = store::list(&self.project)
+                        .into_iter()
+                        .map(|s| Chat {
+                            id: s.id,
+                            title: s.title,
+                            team: s.team,
+                        })
+                        .collect();
+                }
+                Ok(Reply {
+                    data: self.project_snapshot(),
+                    events: Vec::new(),
+                })
+            }
+
             "open_chat_window" => {
                 let id = args
                     .get("id")
@@ -16353,36 +16427,7 @@ impl App {
                     .get("id")
                     .and_then(|x| x.as_str())
                     .ok_or("open_chat needs an id")?;
-                let s = store::load(&self.project, id)?;
-                self.cancel.store(true, Ordering::Relaxed);
-                self.history = s.msgs.clone();
-                self.entries = entries_from(&s.msgs);
-                self.chat_id = s.id.clone();
-                self.team = s.team;
-                let mut in_tok = 0u64;
-                let mut out_tok = 0u64;
-                for m in &s.msgs {
-                    if m.role == "system" {
-                        continue;
-                    }
-                    let n = (m.content.len() / 4) as u64;
-                    match m.role.as_str() {
-                        "assistant" => out_tok += n,
-                        "user" | "tool" => in_tok += n,
-                        _ => {}
-                    }
-                }
-                self.stats_in = in_tok;
-                self.stats_out = out_tok;
-                self.ctx = estimate_tokens(&s.msgs);
-                self.speed = "0.0".into();
-                self.generating = false;
-                self.compaction_started = None;
-                self.last_compaction = store::load_compaction(&self.project, &self.chat_id);
-                self.turns = store::load_turns(&self.project, &self.chat_id);
-                self.current_turn = None;
-                self.detail = format!("loaded: {}", s.title);
-                let resume_mission = self.mission_resume_prompt();
+                let resume_mission = self.open_chat_state(id)?;
                 Ok(Reply {
                     data: json!({
                         "entries": self.transcript(),

@@ -1902,6 +1902,53 @@ body.is-dragging #pane, body.is-dragging #pane * { cursor: copy; }
   padding: 0 8px;
 }
 
+.move-card { width: min(520px, calc(100vw - 40px)); }
+
+.move-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 10px;
+  max-height: 420px;
+  overflow-y: auto;
+}
+
+.move-project {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  text-align: left;
+  background: var(--chip);
+}
+
+.move-project:hover {
+  border-color: var(--border-selected);
+  background: var(--hover);
+}
+
+.move-project-name {
+  font-size: 12px;
+  color: var(--text);
+}
+
+.move-project-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 10px/1.35 var(--mono);
+  color: var(--muted);
+}
+
+.move-empty {
+  padding: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
 .context-body {
   display: flex;
   flex-direction: column;
