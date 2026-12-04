@@ -18,7 +18,7 @@ tools, not an IDE.
 - Latest release: **v0.9.1** â€”
   `https://github.com/bradl3y21/portside/releases/tag/v0.9.1`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `PENDING`; public commit: `PENDING`.
+- Source commit: `5b6cdb3`; public commit: `5c2dfc7`.
 - `cargo test`: **296 passed, 5 ignored, 0 failed**.
 - Context engine: **v2, 23 Python tests passed**.
 - Binary: **14,696,448 bytes (14.02 MiB)** of a **30 MB** budget.
@@ -408,6 +408,8 @@ path was verified with HTTP zip downloads.
 
 Public commits (clean snapshot):
 
+- `5c2dfc7` polish: compact sidebar, themed controls and cleaner Team/Models layout;
+- `0946a93` docs: record the v0.9.0 public commit;
 - `d3b00c7` default projects and Hugging Face model browser;
 - `ce93480` docs: record the v0.8.1 public commit;
 - `2d3a368` fix: stabilize the 102k llama server;
