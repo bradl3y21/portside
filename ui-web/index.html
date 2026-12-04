@@ -18,11 +18,25 @@
 
 <div id="body">
   <aside id="side">
-    <button class="ghost is-active" id="new-chat">+ New chat</button>
+    <button class="ghost is-active" id="new-chat" title="New chat in the default project">+ New chat</button>
     <button class="ghost" id="new-window" title="Open a separate chat-only window">+ New window</button>
     <button class="ghost" id="new-split" title="Open a new chat beside this window">+ Split</button>
 
     <div class="gap-12"></div>
+    <div class="section">-- project --</div>
+    <div class="project-current" id="project-current">
+      <div class="project-current-head">
+        <span class="project-current-name" id="project-current-name">no project</span>
+        <span class="project-current-badge" id="project-current-badge"></span>
+      </div>
+      <div class="project-current-path" id="project-current-path"></div>
+      <div class="project-current-actions">
+        <button class="ghost" id="project-new-chat" title="New chat in this project">+ chat</button>
+        <button class="ghost" id="project-default" title="Use this project for new chats">default</button>
+        <button class="ghost" id="project-pin" title="Pin this project">pin</button>
+        <button class="ghost" id="project-remove" title="Remove from the list; the folder is kept">remove</button>
+      </div>
+    </div>
     <div class="section">-- projects --</div>
     <div class="projects" id="projects"></div>
     <button class="ghost" id="open-project">+ Open folder</button>
@@ -438,11 +452,35 @@
     <!-- ---------------- models -->
     <section class="page pad" data-page="models" hidden>
       <div class="page-head">
-        <h1>Local models</h1>
+        <h1>Models</h1>
         <button class="ghost" id="refresh-models">Refresh</button>
       </div>
-      <p class="lede">Pick the model Start will launch.</p>
-      <div class="model-list" id="models-list"></div>
+      <div class="models-grid">
+        <div class="models-col">
+          <h2>Local</h2>
+          <p class="lede">Pick the model Start will launch.</p>
+          <div class="model-list" id="models-list"></div>
+        </div>
+        <div class="models-col">
+          <h2>Hugging Face</h2>
+          <p class="lede">Search GGUF repos, inspect the model card, and download into your models folder.</p>
+          <div class="hf-search">
+            <input id="hf-query" placeholder="Search GGUF models on Hugging Face" spellcheck="false" autocomplete="off">
+            <button class="ghost" id="hf-search-button">Search</button>
+          </div>
+          <div class="hf-status" id="hf-status" role="status" aria-live="polite"></div>
+          <div class="hf-results" id="hf-results" hidden></div>
+          <div class="hf-card" id="hf-card" hidden></div>
+          <div class="hf-files" id="hf-files" hidden></div>
+          <div class="hf-download" id="hf-download" hidden>
+            <div class="hf-download-head">
+              <span id="hf-download-label">downloading</span>
+              <button class="ghost" id="hf-cancel" title="Cancel and keep the partial file for resume">cancel</button>
+            </div>
+            <div class="hf-progress" aria-hidden="true"><div class="hf-progress-bar" id="hf-progress-bar"></div></div>
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- ---------------- settings -->

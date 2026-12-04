@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::{hf, util};
@@ -15,15 +16,32 @@ pub struct Outcome {
     pub verified: Option<bool>,
 }
 
-/// Download repo/path into dest_dir/repo/path, resuming a `.part` file when present.
-pub fn fetch(
+#[derive(Debug, Clone, Copy)]
+pub struct Progress {
+    pub done: u64,
+    pub total: Option<u64>,
+    pub speed: f64,
+    pub eta: f64,
+    pub elapsed: f64,
+    pub final_sample: bool,
+}
+
+/// Download repo/path into dest_dir/repo/path, resuming a `.part` file when
+/// present. `on_progress` runs on the downloading thread; the web UI forwards it
+/// to the event loop, while the CLI prints it.
+pub fn fetch_with<F>(
     repo: &str,
     rev: &str,
     path: &str,
     dest_dir: &Path,
     expected_sha: Option<&str>,
     verify: bool,
-) -> Result<Outcome, String> {
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<Outcome, String>
+where
+    F: FnMut(Progress),
+{
     let dest = dest_dir.join(repo).join(path);
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
@@ -92,6 +110,10 @@ pub fn fetch(
     let mut last_done = done;
 
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            out.flush().ok();
+            return Err("download cancelled".into());
+        }
         let n = reader.read(&mut buf).map_err(|e| format!("read: {e}"))?;
         if n == 0 {
             break;
@@ -107,12 +129,26 @@ pub fn fetch(
                 Some(t) if speed > 1.0 && t > done => (t - done) as f64 / speed,
                 _ => f64::NAN,
             };
-            util::progress(done, total, speed, eta);
+            on_progress(Progress {
+                done,
+                total,
+                speed,
+                eta,
+                elapsed: t0.elapsed().as_secs_f64(),
+                final_sample: false,
+            });
         }
     }
     out.flush().ok();
     drop(out);
-    util::progress_done(done, total, t0.elapsed().as_secs_f64());
+    on_progress(Progress {
+        done,
+        total,
+        speed: 0.0,
+        eta: 0.0,
+        elapsed: t0.elapsed().as_secs_f64(),
+        final_sample: true,
+    });
 
     if let Some(t) = total {
         if done != t {
@@ -142,6 +178,34 @@ pub fn fetch(
         resumed_from,
         verified,
     })
+}
+
+/// CLI download path: same resumable transfer, with the terminal progress line.
+pub fn fetch(
+    repo: &str,
+    rev: &str,
+    path: &str,
+    dest_dir: &Path,
+    expected_sha: Option<&str>,
+    verify: bool,
+) -> Result<Outcome, String> {
+    let cancel = AtomicBool::new(false);
+    fetch_with(
+        repo,
+        rev,
+        path,
+        dest_dir,
+        expected_sha,
+        verify,
+        &cancel,
+        |p| {
+            if p.final_sample {
+                util::progress_done(p.done, p.total, p.elapsed);
+            } else {
+                util::progress(p.done, p.total, p.speed, p.eta);
+            }
+        },
+    )
 }
 
 pub fn sha256_file(path: &Path) -> Result<String, String> {

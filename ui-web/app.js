@@ -39,6 +39,13 @@
   const state = {
     entries: [],
     models: [],
+    hfHits: [],
+    hfQuery: "",
+    hfRepo: "",
+    hfInfo: null,
+    hfFiles: [],
+    hfDownloading: false,
+    hfProgress: null,
     projects: [],    project: "",
     projectName: "",
     chats: [],
@@ -116,6 +123,7 @@
       refreshTeam();
       if (!state.teamChat) teamGoal?.focus();
     }
+    if (page === "models") refreshHfStatus();
   }
 
   for (const tab of tabs) tab.addEventListener("click", () => activate(tab.dataset.page));
@@ -2731,6 +2739,29 @@
   function setProjects(projects, current) {
     state.projects = projects || [];
     state.project = current || "";
+    const active = state.projects.find((project) => project.id === state.project);
+    const name = $("#project-current-name");
+    const path = $("#project-current-path");
+    const badge = $("#project-current-badge");
+    if (name) name.textContent = active ? active.name : "no project";
+    if (path) {
+      path.textContent = active ? active.path : "open a folder to start";
+      path.title = active ? active.path : "";
+    }
+    if (badge) {
+      badge.textContent = active ? (active.default ? "default" : active.pinned ? "pinned" : "") : "";
+    }
+    const newChatButton = $("#project-new-chat");
+    if (newChatButton) newChatButton.disabled = !active;
+    const defaultButton = $("#project-default");
+    if (defaultButton) defaultButton.disabled = !active || active.default;
+    const pinButton = $("#project-pin");
+    if (pinButton) {
+      pinButton.disabled = !active;
+      pinButton.textContent = active && active.pinned ? "unpin" : "pin";
+    }
+    const removeButton = $("#project-remove");
+    if (removeButton) removeButton.disabled = !active || active.default;
     const box = $("#projects");
     box.replaceChildren();
     if (!state.projects.length) {
@@ -2744,8 +2775,9 @@
       const button = document.createElement("button");
       button.className = "ghost";
       if (project.id === state.project) button.classList.add("is-active");
-      button.textContent = project.name;
-      button.title = project.path;
+      const marker = project.default ? "  *" : project.pinned ? "  ^" : "";
+      button.textContent = project.name + marker;
+      button.title = project.path + (project.default ? "\ndefault project" : project.pinned ? "\npinned" : "");
       button.addEventListener("click", () => openProject(project.id));
       box.append(button);
     }
@@ -2892,6 +2924,358 @@
       b.addEventListener("click", () => pickModel(m.path));
       box.append(b);
     }
+  }
+
+  function fmtBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(2)} GiB`;
+    if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(1)} MiB`;
+    if (n >= 1024) return `${(n / 1024).toFixed(0)} KiB`;
+    return `${n} B`;
+  }
+
+  function hfText(value) {
+    if (value === null || value === undefined) return "";
+    if (Array.isArray(value)) return value.map(hfText).filter(Boolean).join(", ");
+    if (typeof value === "object") return JSON.stringify(value);
+    return String(value);
+  }
+
+  function hfDate(value) {
+    if (!value) return "";
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleDateString();
+  }
+
+  function hfStatus(text, error = false) {
+    const el = $("#hf-status");
+    if (!el) return;
+    el.textContent = text || "";
+    el.style.color = error ? "var(--red)" : "";
+  }
+
+  function renderHfHits() {
+    const box = $("#hf-results");
+    if (!box) return;
+    box.replaceChildren();
+    box.hidden = !state.hfHits.length;
+    for (const hit of state.hfHits) {
+      const button = document.createElement("button");
+      button.className = "hf-hit";
+      if (hit.id === state.hfRepo) button.classList.add("is-active");
+      const id = document.createElement("span");
+      id.className = "hf-hit-id";
+      id.textContent = hit.id;
+      const meta = document.createElement("span");
+      meta.className = "hf-hit-meta";
+      meta.textContent = [
+        `${Number(hit.downloads || 0).toLocaleString()} downloads`,
+        `${Number(hit.likes || 0).toLocaleString()} likes`,
+        hfDate(hit.last_modified),
+      ]
+        .filter(Boolean)
+        .join("  ·  ");
+      button.append(id, meta);
+      button.addEventListener("click", () => selectHfRepo(hit));
+      box.append(button);
+    }
+  }
+
+  function renderHfCard() {
+    const box = $("#hf-card");
+    if (!box) return;
+    const info = state.hfInfo;
+    if (!info) {
+      box.hidden = true;
+      box.replaceChildren();
+      return;
+    }
+    box.hidden = false;
+    box.replaceChildren();
+
+    let image = null;
+    if (info.avatar_url) {
+      image = document.createElement("img");
+      image.className = "hf-avatar";
+      image.alt = `${info.author || info.id} emblem`;
+      image.src = info.avatar_url;
+      image.referrerPolicy = "no-referrer";
+      image.addEventListener("error", () => {
+        image.replaceWith(hfMonogram(info.author || info.id));
+      });
+    } else {
+      image = hfMonogram(info.author || info.id);
+    }
+
+    const main = document.createElement("div");
+    main.className = "hf-card-main";
+    const title = document.createElement("div");
+    title.className = "hf-card-title";
+    title.textContent = (info.id || "").split("/").pop() || info.id || "model";
+    const id = document.createElement("div");
+    id.className = "hf-card-id";
+    id.textContent = info.id || "";
+    const stats = document.createElement("div");
+    stats.className = "hf-card-stats";
+    stats.textContent = [
+      `${Number(info.downloads || 0).toLocaleString()} downloads`,
+      `${Number(info.likes || 0).toLocaleString()} likes`,
+      info.pipeline_tag,
+      info.library_name,
+      hfDate(info.last_modified) ? `updated ${hfDate(info.last_modified)}` : "",
+    ]
+      .filter(Boolean)
+      .join("  ·  ");
+
+    const card = info.card && typeof info.card === "object" ? info.card : {};
+    const badges = [];
+    for (const [label, value] of [
+      ["license", card.license],
+      ["base", card.base_model],
+      ["languages", card.language],
+      ["quantized by", card.quantized_by],
+    ]) {
+      const text = hfText(value);
+      if (text) badges.push(`${label}: ${text}`);
+    }
+    for (const tag of (info.tags || []).filter((tag) => !tag.startsWith("base_model:")).slice(0, 8)) {
+      badges.push(tag);
+    }
+    const badgeBox = document.createElement("div");
+    badgeBox.className = "hf-card-badges";
+    for (const badge of badges) {
+      const span = document.createElement("span");
+      span.className = "hf-badge";
+      span.textContent = badge;
+      badgeBox.append(span);
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "hf-card-meta";
+    const bits = [];
+    if (hfText(card.model_name)) bits.push(`name: ${hfText(card.model_name)}`);
+    if (hfText(card.model_type)) bits.push(`type: ${hfText(card.model_type)}`);
+    if (hfText(card.datasets)) bits.push(`datasets: ${hfText(card.datasets)}`);
+    if (hfText(card.metrics)) bits.push(`metrics: ${hfText(card.metrics)}`);
+    meta.textContent = bits.join("  ·  ");
+
+    main.append(title, id, stats, badgeBox, meta);
+    box.append(image, main);
+  }
+
+  function hfMonogram(name) {
+    const box = document.createElement("div");
+    box.className = "hf-monogram";
+    box.textContent = (String(name || "?").trim()[0] || "?").toUpperCase();
+    return box;
+  }
+
+  function splitGroups(files) {
+    const groups = new Map();
+    for (const file of files) {
+      const match = file.path.match(/^(.*)-(\d{4,5})-of-(\d{4,5})\.gguf$/i);
+      if (!match) continue;
+      const key = match[1];
+      if (!groups.has(key)) groups.set(key, { key, count: Number(match[3]), files: [] });
+      groups.get(key).files.push(file);
+    }
+    return [...groups.values()].filter((group) => group.count > 1);
+  }
+
+  function renderHfFiles() {
+    const box = $("#hf-files");
+    if (!box) return;
+    box.replaceChildren();
+    if (!state.hfRepo || !state.hfFiles.length) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    const groups = splitGroups(state.hfFiles);
+    const grouped = new Set(groups.flatMap((group) => group.files.map((file) => file.path)));
+    const rows = [];
+    for (const group of groups) {
+      rows.push({
+        label: `${group.key}.gguf`,
+        meta: `${group.count} shards · ${fmtBytes(group.files.reduce((sum, file) => sum + Number(file.size || 0), 0))}`,
+        files: group.files,
+      });
+    }
+    for (const file of state.hfFiles) {
+      if (grouped.has(file.path)) continue;
+      rows.push({ label: file.path, meta: fmtBytes(file.size), files: [file] });
+    }
+    for (const row of rows) {
+      const line = document.createElement("div");
+      line.className = "hf-file";
+      const path = document.createElement("span");
+      path.className = "hf-file-path";
+      path.textContent = row.label;
+      path.title = row.label;
+      const size = document.createElement("span");
+      size.className = "hf-file-size";
+      size.textContent = row.meta;
+      const button = document.createElement("button");
+      button.className = "ghost";
+      button.textContent = row.files.length > 1 ? "download set" : "download";
+      button.disabled = state.hfDownloading;
+      button.addEventListener("click", () => startHfDownload(row.files));
+      line.append(path, size, button);
+      box.append(line);
+    }
+  }
+
+  function selectHfRepo(hit) {
+    state.hfRepo = hit.id;
+    state.hfInfo = null;
+    state.hfFiles = [];
+    renderHfHits();
+    renderHfCard();
+    renderHfFiles();
+    hfStatus(`loading ${hit.id} model card...`);
+    ipc("hf_info", { repo: hit.id }).catch((e) => hfStatus(e.message, true));
+    ipc("hf_files", { repo: hit.id, rev: "main" }).catch((e) => hfStatus(e.message, true));
+  }
+
+  function searchHf() {
+    const query = $("#hf-query")?.value.trim() || "";
+    if (!query) {
+      $("#hf-query")?.focus();
+      return;
+    }
+    state.hfRepo = "";
+    state.hfQuery = query;
+    state.hfInfo = null;
+    state.hfFiles = [];
+    state.hfHits = [];
+    renderHfHits();
+    renderHfCard();
+    renderHfFiles();
+    hfStatus(`searching for “${query}”...`);
+    ipc("hf_search", { query, limit: 30 }).catch((e) => hfStatus(e.message, true));
+  }
+
+  function startHfDownload(files) {
+    if (!state.hfRepo || state.hfDownloading || !files.length) return;
+    state.hfDownloading = true;
+    state.hfProgress = null;
+    renderHfFiles();
+    const box = $("#hf-download");
+    if (box) box.hidden = false;
+    const label = $("#hf-download-label");
+    if (label) label.textContent = `starting ${files.length === 1 ? files[0].path : `${files.length} shards`}`;
+    const bar = $("#hf-progress-bar");
+    if (bar) bar.style.width = "0%";
+    const cancel = $("#hf-cancel");
+    if (cancel) cancel.disabled = false;
+    ipc("hf_download", {
+      repo: state.hfRepo,
+      rev: "main",
+      files: files.map((file) => ({
+        path: file.path,
+        size: Number(file.size || 0),
+        sha: (file.lfs && file.lfs.oid) || file.sha || "",
+      })),
+    }).catch((error) => {
+      state.hfDownloading = false;
+      hfStatus(error.message, true);
+      renderHfFiles();
+    });
+  }
+
+  function onHf(data) {
+    if (!data || !data.type) return;
+    if (data.type === "search") {
+      if (data.query && data.query !== state.hfQuery) return;
+      state.hfHits = Array.isArray(data.hits) ? data.hits : [];
+      renderHfHits();
+      hfStatus(
+        state.hfHits.length
+          ? `${state.hfHits.length} GGUF repo${state.hfHits.length === 1 ? "" : "s"} for “${data.query}”`
+          : `no GGUF repos matched “${data.query}”`
+      );
+      return;
+    }
+    if (data.type === "info") {
+      if (data.repo !== state.hfRepo) return;
+      state.hfInfo = data.info;
+      renderHfCard();
+      hfStatus(
+        state.hfFiles.length
+          ? `${state.hfFiles.length} GGUF file${state.hfFiles.length === 1 ? "" : "s"} in ${data.repo}`
+          : `model card loaded for ${data.repo}`
+      );
+      return;
+    }
+    if (data.type === "files") {
+      if (data.repo !== state.hfRepo) return;
+      state.hfFiles = Array.isArray(data.files) ? data.files : [];
+      renderHfFiles();
+      hfStatus(
+        state.hfFiles.length
+          ? `${state.hfFiles.length} GGUF file${state.hfFiles.length === 1 ? "" : "s"} in ${data.repo}`
+          : `no GGUF files in ${data.repo}`
+      );
+      return;
+    }
+    if (data.type === "download") {
+      state.hfDownloading = true;
+      const overall = Number(data.overall_total || 0);
+      const done = Number(data.overall_done || 0);
+      const pct = overall > 0 ? Math.min(100, (done / overall) * 100) : 0;
+      const bar = $("#hf-progress-bar");
+      if (bar) bar.style.width = `${pct.toFixed(1)}%`;
+      const label = $("#hf-download-label");
+      if (label) {
+        const parts = [
+          data.phase === "start" ? "starting" : `${pct.toFixed(1)}%`,
+          data.count > 1 ? `${data.path} (${data.index}/${data.count})` : data.path,
+          overall > 0 ? `${fmtBytes(done)} / ${fmtBytes(overall)}` : "",
+          data.speed > 0 ? `${fmtBytes(data.speed)}/s` : "",
+        ].filter(Boolean);
+        label.textContent = parts.join("  ·  ");
+      }
+      renderHfFiles();
+      return;
+    }
+    if (data.type === "downloaded") {
+      state.hfDownloading = false;
+      state.hfProgress = null;
+      renderHfFiles();
+      const box = $("#hf-download");
+      if (box) box.hidden = true;
+      const count = Array.isArray(data.files) ? data.files.length : 0;
+      hfStatus(`downloaded ${count} file${count === 1 ? "" : "s"} (${fmtBytes(data.bytes)})`);
+      const first = Array.isArray(data.files) ? data.files[0]?.path : "";
+      ipc("refresh_models")
+        .then((result) => {
+          setModels(result.models);
+          const hit = (result.models || []).find((model) => model.path === first);
+          if (hit) selectModel(hit.path, false).catch(showError);
+          else if (first) selectModel(first, false).catch(showError);
+        })
+        .catch(showError);
+      return;
+    }
+    if (data.type === "error") {
+      state.hfDownloading = false;
+      renderHfFiles();
+      hfStatus(data.error, true);
+      const box = $("#hf-download");
+      if (box && data.scope === "download") {
+        const label = $("#hf-download-label");
+        if (label) label.textContent = data.error;
+      }
+    }
+  }
+
+  function refreshHfStatus() {
+    ipc("hf_status")
+      .then((data) => {
+        state.hfDownloading = !!data.busy;
+        renderHfFiles();
+      })
+      .catch(() => {});
   }
 
   function setModel(path, name) {
@@ -3580,21 +3964,54 @@
     sendPrompt(text);
   });
 
+  function finishNewChat(d) {
+    applyProject(d);
+    draft.value = "";
+    setPending(null);
+    setGenerating(false);
+    activate("chat");
+  }
+
   function newChat() {
-    ipc("new_chat")
-      .then((d) => {
-        state.chatId = d.chat_id || "";
-        draft.value = "";
-        setPending(null);
-        setGenerating(false);
-        renderTranscript(d.entries);
-        setSession(d.session);
-        setMeter(d.meter);
-        setLastCompaction(null);
-        setChats(state.chats);
-        onServer(d.server);
-        activate("chat");
-      })
+    ipc("new_chat").then(finishNewChat).catch(showError);
+  }
+
+  function newChatInProject() {
+    if (!state.project) {
+      newChat();
+      return;
+    }
+    ipc("new_chat_in_project", { id: state.project })
+      .then(finishNewChat)
+      .catch(showError);
+  }
+
+  function setDefaultProject() {
+    if (!state.project) return;
+    ipc("set_default_project", { id: state.project })
+      .then(applyProject)
+      .catch(showError);
+  }
+
+  function togglePinProject() {
+    if (!state.project) return;
+    ipc("toggle_pin_project", { id: state.project })
+      .then(applyProject)
+      .catch(showError);
+  }
+
+  function removeProject() {
+    const project = state.projects.find((item) => item.id === state.project);
+    if (!project || project.default) return;
+    if (
+      !confirm(
+        `Remove "${project.name}" from the project list?\n\nThe folder and its chats are kept on disk.`
+      )
+    ) {
+      return;
+    }
+    ipc("remove_project", { id: project.id })
+      .then(applyProject)
       .catch(showError);
   }
 
@@ -3609,6 +4026,10 @@
       .then((d) => setStatus(d.status, d.detail || ""))
       .catch(showError);
   });
+  $("#project-new-chat")?.addEventListener("click", newChatInProject);
+  $("#project-default")?.addEventListener("click", setDefaultProject);
+  $("#project-pin")?.addEventListener("click", togglePinProject);
+  $("#project-remove")?.addEventListener("click", removeProject);
   $("#open-project").addEventListener("click", pickProject);
   $("#settings-open-project").addEventListener("click", pickProject);
 
@@ -3675,6 +4096,21 @@
       .catch(showError);
   });
 
+  $("#hf-search-button")?.addEventListener("click", searchHf);
+  $("#hf-query")?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      searchHf();
+    }
+  });
+  $("#hf-cancel")?.addEventListener("click", () => {
+    if (!state.hfDownloading) return;
+    hfStatus("cancelling download; the partial file is kept for resume...");
+    const button = $("#hf-cancel");
+    if (button) button.disabled = true;
+    ipc("hf_cancel").catch((error) => hfStatus(error.message, true));
+  });
+
   for (const id of ["start-server", "stop-server", "external"]) {
     $(`#${id}`).addEventListener("click", () => {
       const cmd = id === "start-server" ? "start_server" : id === "stop-server" ? "stop_server" : "launch_external";
@@ -3736,14 +4172,16 @@
       .catch(showError);
   }
 
+  function selectModel(path, switchPage = true) {
+    return ipc("pick_model", { path }).then((d) => {
+      setModel(d.sel_model, d.model_name);
+      onServer(d.server);
+      if (switchPage) activate("chat");
+    });
+  }
+
   function pickModel(path) {
-    ipc("pick_model", { path })
-      .then((d) => {
-        setModel(d.sel_model, d.model_name);
-        onServer(d.server);
-        activate("chat");
-      })
-      .catch(showError);
+    selectModel(path).catch(showError);
   }
 
   // --------------------------------------------------------------- paste / drop
@@ -4510,6 +4948,7 @@
       }
     },
     voice: onVoice,
+    hf: onHf,
     approval: onApproval,
     approval_closed: onApprovalClosed,
     compaction: onCompaction,
@@ -4544,6 +4983,7 @@
     const projectPath = $("#project-path");
     if (projectPath) projectPath.value = state.workspace;
     setModels(d.models);
+    refreshHfStatus();
     setSession(d.session);
     setMeter(d.meter);
     setLastCompaction(d.last_compaction);

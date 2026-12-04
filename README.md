@@ -168,7 +168,11 @@ and a streaming chat pane. Five tabs: **Chat**, **Team**, **Voice**, **Models** 
   13 GB of VRAM, so stop the text server first.
 - **Models** lists every GGUF under the models folder with size, architecture,
   expert count and bytes per expert (read from the file header), and picks the
-  one Start will launch.
+  one Start will launch. The same tab has a **Hugging Face** browser: search
+  GGUF repos, inspect the model card (author emblem, license, base model,
+  languages, tags, downloads/likes), choose a quant or a complete split set,
+  and download into the models folder with progress and cancel. A completed
+  download is refreshed and selected automatically.
 - **Settings** holds context, expert cache, port, pack path, hot-expert list and
   the vision projector as editable fields; they are used on the next Start and
   do not restart a running server.
@@ -193,13 +197,21 @@ and a streaming chat pane. Five tabs: **Chat**, **Team**, **Voice**, **Models** 
 
 ### Projects
 
-A project is a folder. **+ Open folder** adds it to the sidebar and makes it the
-current project; the project path becomes the coding workspace. Chats are
-stored per project under
+A project is a folder. On first run Portside creates `Documents\Portside` and
+uses it as the **default project**: the global **+ New chat** starts there, and
+the active project's **+ chat** starts a chat in that project. The project
+header shows the folder and has **default**, **pin** and **remove** actions.
+Removing a project only forgets its registry entry; the folder and its chats
+stay on disk. Registry entries under the user temp folder (eval and one-off
+test folders) are forgotten automatically at startup.
+
+**+ Open folder** adds a folder and makes it current; the project path becomes
+the coding workspace. Chats are stored per project under
 `%LOCALAPPDATA%\llm-client\projects\<id>\chats`, so switching projects switches
-the chat list, the `@file` picker, the context, and the undo snapshots. The
-old flat chat directory is migrated into the first project without deleting the
-originals.
+the chat list, the `@file` picker, the context, and the undo snapshots. A
+project is identified by its canonical path, so legacy entries with hand-written
+ids still resolve to the same folder. The old flat chat directory is migrated
+into the first project without deleting the originals.
 
 Project-level config lives in `.portside.json`: the verification gate, shell and
 write policy, ordered Claude-style permission rules, project instructions, LSP

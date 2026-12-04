@@ -1254,6 +1254,10 @@ pub struct App {
     pub gate_error: Option<String>,
     pub permissions: Permissions,
     pub browser: BrowserState,
+    /// One Hugging Face transfer at a time; the Models tab reads this to keep
+    /// the download button honest across window reloads.
+    pub hf_busy: Arc<AtomicBool>,
+    pub hf_cancel: Arc<AtomicBool>,
     /// Last compaction audit for the open chat, loaded from disk.
     pub last_compaction: Option<store::CompactionRecord>,
     pub compaction_started: Option<Instant>,
@@ -1684,6 +1688,112 @@ fn scan_models() -> Vec<Model> {
         });
     }
     rows
+}
+
+/// Download one GGUF or a split set on a worker thread. The UI only sends the
+/// files it already listed, so this never makes another Hub request on the UI
+/// thread and a missing/renamed file fails fast.
+#[allow(clippy::too_many_arguments)]
+fn spawn_hf_download(
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+    busy: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    repo: String,
+    rev: String,
+    files: Vec<(String, u64, Option<String>)>,
+    total: u64,
+    dest: PathBuf,
+) {
+    std::thread::spawn(move || {
+        let count = files.len();
+        let mut overall = 0u64;
+        let mut saved: Vec<Value> = Vec::new();
+        for (index, (path, size, sha)) in files.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = proxy.send_event(UserEvent::Hf(json!({
+                    "type": "error",
+                    "scope": "download",
+                    "repo": &repo,
+                    "error": "download cancelled",
+                })));
+                busy.store(false, Ordering::SeqCst);
+                return;
+            }
+            let local = dest.join(&repo).join(path);
+            if *size > 0
+                && local
+                    .metadata()
+                    .map(|m| m.len() == *size)
+                    .unwrap_or(false)
+            {
+                overall = overall.saturating_add(*size);
+                saved.push(json!({ "path": local.display().to_string(), "bytes": size }));
+                continue;
+            }
+            let _ = proxy.send_event(UserEvent::Hf(json!({
+                "type": "download",
+                "phase": "start",
+                "repo": &repo,
+                "path": path,
+                "index": index + 1,
+                "count": count,
+                "overall_done": overall,
+                "overall_total": total,
+            })));
+            let result = crate::dl::fetch_with(
+                &repo,
+                &rev,
+                path,
+                &dest,
+                sha.as_deref(),
+                sha.is_some(),
+                &cancel,
+                |p| {
+                    let _ = proxy.send_event(UserEvent::Hf(json!({
+                        "type": "download",
+                        "phase": if p.final_sample { "file_done" } else { "progress" },
+                        "repo": &repo,
+                        "path": path,
+                        "index": index + 1,
+                        "count": count,
+                        "done": p.done,
+                        "total": p.total,
+                        "overall_done": overall.saturating_add(p.done),
+                        "overall_total": total,
+                        "speed": p.speed,
+                        "eta": p.eta,
+                    })));
+                },
+            );
+            match result {
+                Ok(outcome) => {
+                    overall = overall.saturating_add(outcome.bytes);
+                    saved.push(json!({
+                        "path": outcome.path.display().to_string(),
+                        "bytes": outcome.bytes,
+                    }));
+                }
+                Err(e) => {
+                    let _ = proxy.send_event(UserEvent::Hf(json!({
+                        "type": "error",
+                        "scope": "download",
+                        "repo": &repo,
+                        "path": path,
+                        "error": e,
+                    })));
+                    busy.store(false, Ordering::SeqCst);
+                    return;
+                }
+            }
+        }
+        let _ = proxy.send_event(UserEvent::Hf(json!({
+            "type": "downloaded",
+            "repo": &repo,
+            "files": saved,
+            "bytes": overall,
+        })));
+        busy.store(false, Ordering::SeqCst);
+    });
 }
 
 fn entries_from(msgs: &[Msg]) -> Vec<Entry> {
@@ -13049,11 +13159,16 @@ impl App {
         };
         let mut settings = settings;
         let mut projects = projects::load();
+        projects::forget_ephemeral(&mut projects);
+        if let Err(e) = projects::bootstrap_default(&mut projects) {
+            eprintln!("default project: {e}");
+        }
         if projects.is_empty() && !settings.workspace.trim().is_empty() {
             let _ = projects::ensure(&mut projects, &settings.workspace);
         }
         let current = projects::find(&projects, &settings.current_project)
             .cloned()
+            .or_else(|| projects::default_project(&projects).cloned())
             .or_else(|| projects.first().cloned());
         let (project_id, project_name) = if let Some(project) = current {
             settings.workspace = project.path.clone();
@@ -13062,6 +13177,9 @@ impl App {
         } else {
             (String::new(), String::new())
         };
+        // Persist the fallback when a temp/removed current project was
+        // forgotten, so the next launch opens the same default project.
+        let _ = settings::save(&settings);
         let mut sessions = store::list(&project_id);
         if !project_id.is_empty() {
             // One-time migration of the old flat chat directory into the first
@@ -13136,6 +13254,8 @@ impl App {
             gate_error,
             permissions,
             browser: BrowserState::default(),
+            hf_busy: Arc::new(AtomicBool::new(false)),
+            hf_cancel: Arc::new(AtomicBool::new(false)),
             last_compaction: None,
             compaction_started: None,
             turns: Vec::new(),
@@ -13849,6 +13969,26 @@ impl App {
         })
     }
 
+    /// The full project/chat state the web UI applies after a project action.
+    fn project_snapshot(&self) -> Value {
+        json!({
+            "projects": self.projects.clone(),
+            "project": self.project.clone(),
+            "project_name": self.project_name.clone(),
+            "workspace": self.settings.workspace.clone(),
+            "gate": self.gate.clone(),
+            "gate_error": self.gate_error.clone(),
+            "permissions": self.permissions.clone(),
+            "last_compaction": self.last_compaction.clone(),
+            "chats": self.chats.clone(),
+            "chat_id": self.chat_id.clone(),
+            "entries": self.transcript(),
+            "session": self.session(),
+            "meter": self.meter(),
+            "server": self.server(),
+        })
+    }
+
     pub fn switch_project(&mut self, path: &str) -> Result<Reply, String> {
         let project = projects::ensure(&mut self.projects, path)?;
         self.cancel.store(true, Ordering::Relaxed);
@@ -13907,22 +14047,7 @@ impl App {
             })
             .collect();
         Ok(Reply {
-            data: json!({
-                "projects": self.projects.clone(),
-                "project": self.project.clone(),
-                "project_name": self.project_name.clone(),
-                "workspace": self.settings.workspace.clone(),
-                "gate": self.gate.clone(),
-                "gate_error": self.gate_error.clone(),
-                "permissions": self.permissions.clone(),
-                "last_compaction": self.last_compaction.clone(),
-                "chats": self.chats.clone(),
-                "chat_id": self.chat_id.clone(),
-                "entries": self.transcript(),
-                "session": self.session(),
-                "meter": self.meter(),
-                "server": self.server(),
-            }),
+            data: self.project_snapshot(),
             events: Vec::new(),
         })
     }
@@ -16155,17 +16280,33 @@ impl App {
             "new_chat" => {
                 self.cancel.store(true, Ordering::Relaxed);
                 subagents::cancel_session(&self.project, &self.chat_id);
+                if let Some(default) = projects::default_project(&self.projects).cloned() {
+                    if default.id != self.project {
+                        return self.switch_project(&default.path);
+                    }
+                }
                 self.clear_chat();
                 Ok(Reply {
-                    data: json!({
-                        "entries": self.transcript(),
-                        "session": self.session(),
-                        "meter": self.meter(),
-                        "chat_id": self.chat_id,
-                        "server": self.server(),
-                    }),
+                    data: self.project_snapshot(),
                     events: Vec::new(),
                 })
+            }
+
+            "new_chat_in_project" => {
+                let path = args
+                    .get("path")
+                    .and_then(|x| x.as_str())
+                    .map(String::from)
+                    .or_else(|| {
+                        args.get("id")
+                            .and_then(|x| x.as_str())
+                            .and_then(|id| projects::find(&self.projects, id))
+                            .map(|p| p.path.clone())
+                    })
+                    .ok_or("new_chat_in_project needs a project id or path")?;
+                self.cancel.store(true, Ordering::Relaxed);
+                subagents::cancel_session(&self.project, &self.chat_id);
+                self.switch_project(&path)
             }
 
             "open_chat_window" => {
@@ -16279,6 +16420,213 @@ impl App {
                 self.models = scan_models();
                 Ok(Reply {
                     data: json!({ "models": self.models }),
+                    events: Vec::new(),
+                })
+            }
+
+            "hf_search" => {
+                let query = args
+                    .get("query")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let limit = args
+                    .get("limit")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(30)
+                    .clamp(1, 50) as usize;
+                let proxy = proxy.clone();
+                std::thread::spawn(move || {
+                    let data = match crate::hf::search(&query, limit) {
+                        Ok(hits) => json!({
+                            "type": "search",
+                            "query": query,
+                            "hits": hits,
+                        }),
+                        Err(e) => json!({
+                            "type": "error",
+                            "scope": "search",
+                            "query": query,
+                            "error": e,
+                        }),
+                    };
+                    let _ = proxy.send_event(UserEvent::Hf(data));
+                });
+                Ok(Reply {
+                    data: json!({ "searching": true }),
+                    events: Vec::new(),
+                })
+            }
+
+            "hf_info" => {
+                let repo = args
+                    .get("repo")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .ok_or("hf_info needs a repo")?
+                    .to_string();
+                let proxy = proxy.clone();
+                std::thread::spawn(move || {
+                    let data = match crate::hf::model_info(&repo) {
+                        Ok(info) => json!({
+                            "type": "info",
+                            "repo": repo,
+                            "info": info,
+                        }),
+                        Err(e) => json!({
+                            "type": "error",
+                            "scope": "info",
+                            "repo": repo,
+                            "error": e,
+                        }),
+                    };
+                    let _ = proxy.send_event(UserEvent::Hf(data));
+                });
+                Ok(Reply {
+                    data: json!({ "loading": true }),
+                    events: Vec::new(),
+                })
+            }
+
+            "hf_files" => {
+                let repo = args
+                    .get("repo")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .ok_or("hf_files needs a repo")?
+                    .to_string();
+                let rev = args
+                    .get("rev")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("main")
+                    .to_string();
+                let proxy = proxy.clone();
+                std::thread::spawn(move || {
+                    let data = match crate::hf::files(&repo, &rev) {
+                        Ok(files) => {
+                            let mut files: Vec<crate::hf::RepoFile> = files
+                                .into_iter()
+                                .filter(|f| {
+                                    f.kind == "file"
+                                        && f.path.to_ascii_lowercase().ends_with(".gguf")
+                                })
+                                .collect();
+                            files.sort_by(|a, b| a.path.cmp(&b.path));
+                            files.truncate(200);
+                            json!({
+                                "type": "files",
+                                "repo": repo,
+                                "rev": rev,
+                                "files": files,
+                            })
+                        }
+                        Err(e) => json!({
+                            "type": "error",
+                            "scope": "files",
+                            "repo": repo,
+                            "error": e,
+                        }),
+                    };
+                    let _ = proxy.send_event(UserEvent::Hf(data));
+                });
+                Ok(Reply {
+                    data: json!({ "loading": true }),
+                    events: Vec::new(),
+                })
+            }
+
+            "hf_status" => Ok(Reply {
+                data: json!({ "busy": self.hf_busy.load(Ordering::Relaxed) }),
+                events: Vec::new(),
+            }),
+
+            "hf_cancel" => {
+                self.hf_cancel.store(true, Ordering::Relaxed);
+                Ok(Reply {
+                    data: json!({ "cancelling": true }),
+                    events: Vec::new(),
+                })
+            }
+
+            "hf_download" => {
+                let repo = args
+                    .get("repo")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .ok_or("hf_download needs a repo")?
+                    .to_string();
+                let rev = args
+                    .get("rev")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("main")
+                    .to_string();
+                let files: Vec<(String, u64, Option<String>)> = args
+                    .get("files")
+                    .and_then(|x| x.as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| {
+                                let path = item
+                                    .get("path")
+                                    .and_then(|x| x.as_str())
+                                    .map(str::trim)
+                                    .filter(|x| !x.is_empty())?
+                                    .to_string();
+                                let size = item
+                                    .get("size")
+                                    .and_then(|x| x.as_u64())
+                                    .unwrap_or(0);
+                                let sha = item
+                                    .get("sha")
+                                    .and_then(|x| x.as_str())
+                                    .map(str::trim)
+                                    .filter(|x| !x.is_empty())
+                                    .map(str::to_string);
+                                Some((path, size, sha))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if files.is_empty() {
+                    return Err("hf_download needs at least one file".into());
+                }
+                if self.hf_busy.swap(true, Ordering::SeqCst) {
+                    return Err("a model download is already running".into());
+                }
+                let total: u64 = files.iter().map(|(_, size, _)| *size).sum();
+                let dest = models_root();
+                if total > 0 {
+                    if let Some(free) = crate::dl::free_space(&dest) {
+                        let need = total.saturating_add(512 * 1024 * 1024);
+                        if need > free {
+                            self.hf_busy.store(false, Ordering::SeqCst);
+                            return Err(format!(
+                                "not enough disk space under {}: need {}, free {}",
+                                dest.display(),
+                                crate::util::human_bytes(need),
+                                crate::util::human_bytes(free)
+                            ));
+                        }
+                    }
+                }
+                self.hf_cancel.store(false, Ordering::Relaxed);
+                spawn_hf_download(
+                    proxy.clone(),
+                    self.hf_busy.clone(),
+                    self.hf_cancel.clone(),
+                    repo,
+                    rev,
+                    files,
+                    total,
+                    dest,
+                );
+                Ok(Reply {
+                    data: json!({ "started": true, "total": total }),
                     events: Vec::new(),
                 })
             }
@@ -16397,6 +16745,49 @@ impl App {
                     })
                     .ok_or("open_project needs a project id or path")?;
                 self.switch_project(&path)
+            }
+
+            "set_default_project" => {
+                let id = args
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .ok_or("set_default_project needs a project id")?;
+                projects::set_default(&mut self.projects, id)?;
+                Ok(Reply {
+                    data: self.project_snapshot(),
+                    events: Vec::new(),
+                })
+            }
+
+            "toggle_pin_project" => {
+                let id = args
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .ok_or("toggle_pin_project needs a project id")?;
+                projects::toggle_pin(&mut self.projects, id)?;
+                Ok(Reply {
+                    data: self.project_snapshot(),
+                    events: Vec::new(),
+                })
+            }
+
+            "remove_project" => {
+                let id = args
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .ok_or("remove_project needs a project id")?;
+                let was_current = self.project == id;
+                projects::remove(&mut self.projects, id)?;
+                if was_current {
+                    let default = projects::default_project(&self.projects)
+                        .cloned()
+                        .ok_or("no default project")?;
+                    return self.switch_project(&default.path);
+                }
+                Ok(Reply {
+                    data: self.project_snapshot(),
+                    events: Vec::new(),
+                })
             }
 
             "set_plan" => {

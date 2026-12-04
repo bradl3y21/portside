@@ -265,6 +265,7 @@ pub enum UserEvent {
         info: Option<crate::server::HealthInfo>,
     },
     Voice(serde_json::Value),
+    Hf(serde_json::Value),
     Tool {
         idx: usize,
         id: String,
@@ -990,6 +991,10 @@ pub fn run(
 
             Event::UserEvent(UserEvent::Voice(data)) => {
                 eval(&webview, event_js("voice", &data));
+            }
+
+            Event::UserEvent(UserEvent::Hf(data)) => {
+                eval(&webview, event_js("hf", &data));
             }
 
             Event::UserEvent(UserEvent::Undo(edit)) => {

@@ -5,8 +5,8 @@
 snapshot is `C:\Users\magnu\Documents\Default Project\portside-public`. It does
 not cover The Quiet Reach, Blender, or any game asset work.
 
-Updated 2026-12-04 after the v0.8.1 server-stability fix: the 102k Tiel server
-now passes the full ten-fixture suite with hidden tests.
+Updated 2026-12-04 after the project-default/sidebar polish and the Hugging
+Face model browser.
 
 Portside is a local Windows client for local models: one small Rust binary and
 the WebView2 runtime Windows already has. It is a coding console with reviewable
@@ -15,14 +15,34 @@ tools, not an IDE.
 ## Current release
 
 - Public repo: `https://github.com/bradl3y21/portside`
-- Latest release: **v0.8.1** â€”
-  `https://github.com/bradl3y21/portside/releases/tag/v0.8.1`
+- Latest release: **v0.9.0** â€”
+  `https://github.com/bradl3y21/portside/releases/tag/v0.9.0`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `d0eac12`; public commit: `2d3a368`.
-- `cargo test`: **289 passed, 5 ignored, 0 failed**.
+- Source commit: `PENDING`; public commit: `PENDING`.
+- `cargo test`: **296 passed, 5 ignored, 0 failed**.
 - Context engine: **v2, 23 Python tests passed**.
-- Binary: **14,548,480 bytes (13.87 MiB)** of a **30 MB** budget.
-- Installer: **5,225,139 bytes**.
+- Binary: **14,696,448 bytes (14.02 MiB)** of a **30 MB** budget.
+- Installer: **5,252,523 bytes**.
+
+## What changed in v0.9.0
+
+- **Portside now has its own default project.** On first run it creates
+  `Documents\Portside`, separate from OpenCode's working tree. The global
+  **+ New chat** starts there; a project's **+ chat** starts in that project.
+  The project header has **default**, **pin** and **remove** actions, and the
+  current project is persisted when a temp/missing project falls back.
+- **Project registry cleanup.** Registry entries under the user temp folder
+  (eval and one-off test folders) are forgotten at startup without deleting
+  folders or chats. Duplicate paths are collapsed, legacy hand-written ids are
+  resolved by canonical path, and the old `the-return` duplicate no longer
+  appears twice.
+- **Hugging Face model browser** on the Models tab: search GGUF repos, inspect
+  a model card (author emblem/avatar, license, base model, languages, tags,
+  downloads/likes), choose a quant or a complete split shard set, and download
+  into the models folder. Transfers are resumable (`.part`), show progress and
+  ETA, can be cancelled, and refresh/select the new model when finished.
+- Documentation is updated in `README.md`; the project sidebar keeps its
+  terminal-style layout.
 
 ## What changed in v0.8.1
 
@@ -310,9 +330,9 @@ opens the Browser / Files / Network split pane.
 
 ## Size and tests
 
-- Binary: **14,548,480 bytes (13.87 MiB)** of a **30 MB** budget.
-- Installer: **5,225,139 bytes**.
-- `cargo test`: **289 passed, 5 ignored, 0 failed** (2026-12-04).
+- Binary: **14,696,448 bytes (14.02 MiB)** of a **30 MB** budget.
+- Installer: **5,252,523 bytes**.
+- `cargo test`: **296 passed, 5 ignored, 0 failed** (2026-12-04).
 - Context engine: **v2, 23 Python tests passed**.
 
 ## Private publishing
@@ -358,7 +378,7 @@ bundle a model. Setup and troubleshooting: `docs/INSTALL.md`.
 
 The engine release is `engine-v0.1.0` in `llama-moe-tier`: the CUDA asset
 bundles the CUDA 13.5 runtime and was verified on an RTX 5080; the CPU asset is
-the fallback. The client installer release is `v0.8.1`. The public snapshot was
+the fallback. The client installer release is `v0.9.0`. The public snapshot was
 verified with a fresh clone plus `cargo check`, and the no-gh/no-git install
 path was verified with HTTP zip downloads.
 
@@ -445,10 +465,17 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
 
 - Projects are folders; `.portside.json` gives `gate`, `check`, `permissions`
   (`shell`, `writes`, `mcp`, `mcp_servers`), `instructions` and quality
-  commands.
+  commands. Portside creates `Documents\Portside` as the default project;
+  global **+ New chat** starts there, project rows have their own **+ chat**,
+  and the header sets default/pin/removes a registry entry. Temp/eval project
+  entries are forgotten at startup without deleting folders or chats.
 - Project context: `AGENTS.md`, `.portside/rules/*.md` and skills from
   `.portside`/`.claude`/`.agents`; skill bodies load on demand through
   `skill(name)`. See `docs/HARNESS.md`.
+- Models: the Models tab scans local GGUFs and has a Hugging Face browser with
+  GGUF search, a model card and author emblem, split-set grouping, and
+  resumable downloads with progress/cancel into the models folder. The CLI
+  still exposes `search`, `files`, `get` and `get-set`.
 - Tools: `read`, `write`, `edit`, `shell`, `grep` (regex/case-sensitive),
   `glob`, `repo_map` (query-ranked), `web_search`, `web_fetch`, `research`,
   `run_gate`, `quality_report`, `skill`, `task(agent=explore|review|general)`,
@@ -586,6 +613,9 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
     suite at 102400 context but leaves only ~670-800 MiB free on an RTX 5080.
     Closing other GPU apps or using a smaller context keeps more headroom. The
     app defaults to 32k; the 102k figure is for the eval and power users.
+12. **Hugging Face downloads are anonymous.** Public GGUF repos work, including
+    split shard sets and resume; gated/private repos need a Hub token and are
+    not wired yet. The Models card shows Hub metadata, not the README body.
 
 ## Next, in order
 
@@ -611,6 +641,8 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
 11. **iOS via remote Mac/CI**; local iOS on Windows is not possible.
 12. **REA provider setup and evidence UI**; the preset exposes 14 core tools and
     a target path, but deep native analysis still needs Hopper/Ghidra/IDA.
+13. **Hugging Face auth and richer cards**: a Hub token for gated/private repos,
+    README rendering, and model-card images from the repo itself.
 
 ## Rules
 
