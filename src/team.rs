@@ -18,6 +18,12 @@ pub const TEAM_VERSION: u32 = 1;
 /// A hard ceiling even if a hand-edited budget asks for more. A task graph
 /// larger than this is almost certainly a planner loop, not a project.
 pub const MAX_TASKS: usize = 500;
+/// Maximum tasks accepted from one planner report. The prompt asks for 4-24;
+/// the extra room tolerates a model that overshoots slightly.
+pub const MAX_PLAN_TASKS: usize = 32;
+/// Maximum tasks a replanner may add in one extension. The prompt asks for
+/// 1-12; the extra room tolerates an added review task or a small overshoot.
+pub const MAX_REPLAN_TASKS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -248,19 +254,35 @@ fn normalized_paths(files: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// True when two writers touch the same path, including a directory entry and
-/// a file below it. Used by both the scheduler and the runner guard so they
-/// cannot disagree about whether a batch is safe.
-pub fn file_sets_overlap(a: &[String], b: &[String]) -> bool {
-    let a = normalized_paths(a);
-    let b = normalized_paths(b);
-    a.iter().any(|left| {
-        b.iter().any(|right| {
-            left == right
+/// The first path in `a` that touches a path in `b`, including a directory
+/// entry and a file below it. Returns the original spelling from `a` for a
+/// useful error message. Used by the planner validation, scheduler and runner
+/// guard so they cannot disagree about ownership.
+pub fn overlapping_owned_file(a: &[String], b: &[String]) -> Option<String> {
+    let left: Vec<(usize, String)> = a
+        .iter()
+        .enumerate()
+        .map(|(index, file)| (index, normalize_owned_file(file)))
+        .filter(|(_, file)| !file.is_empty())
+        .collect();
+    let right: Vec<String> = normalized_paths(b);
+    for (index, left) in &left {
+        for right in &right {
+            if left == right
                 || left.starts_with(&format!("{right}/"))
                 || right.starts_with(&format!("{left}/"))
-        })
-    })
+            {
+                return Some(a[*index].clone());
+            }
+        }
+    }
+    None
+}
+
+/// True when two writers touch the same path, including a directory entry and
+/// a file below it.
+pub fn file_sets_overlap(a: &[String], b: &[String]) -> bool {
+    overlapping_owned_file(a, b).is_some()
 }
 
 /// Test files are the acceptance contract. A team writer may not own or edit
@@ -1089,6 +1111,40 @@ impl TeamRun {
         self.apply_plan_inner(tasks, true)
     }
 
+    /// Reject overlapping writer ownership inside one planner report and
+    /// against earlier planner batches. Host `fix-*` writers are exempt: they
+    /// intentionally touch whatever a failed task or review named.
+    fn validate_planner_ownership(
+        existing: &[TeamTask],
+        added: &[TeamTask],
+    ) -> Result<(), String> {
+        let writers: Vec<&TeamTask> = added.iter().filter(|task| task.is_writer()).collect();
+        for (index, writer) in writers.iter().enumerate() {
+            for other in &writers[index + 1..] {
+                if let Some(file) = overlapping_owned_file(&writer.files, &other.files) {
+                    return Err(format!(
+                        "planner writers {} and {} both own {file}",
+                        writer.id, other.id
+                    ));
+                }
+            }
+        }
+        for writer in &writers {
+            for prior in existing
+                .iter()
+                .filter(|task| task.is_writer() && !task.id.starts_with("fix-"))
+            {
+                if let Some(file) = overlapping_owned_file(&writer.files, &prior.files) {
+                    return Err(format!(
+                        "replanned writer {} owns {file}, already owned by {}",
+                        writer.id, prior.id
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn apply_plan_inner(
         &mut self,
         tasks: Vec<TeamTask>,
@@ -1096,6 +1152,12 @@ impl TeamRun {
     ) -> Result<(), String> {
         if tasks.is_empty() {
             return Err("the planner returned no tasks".into());
+        }
+        if force_review && tasks.len() > MAX_REPLAN_TASKS {
+            return Err(format!(
+                "the replanner returned {} tasks; the limit is {MAX_REPLAN_TASKS}",
+                tasks.len()
+            ));
         }
         let mut candidate = self.clone();
         let mut ids: HashSet<String> = candidate.tasks.iter().map(|task| task.id.clone()).collect();
@@ -1106,6 +1168,7 @@ impl TeamRun {
             }
             added.push(task.id.clone());
         }
+        Self::validate_planner_ownership(&candidate.tasks, &tasks)?;
         for task in tasks {
             candidate.add_task(task)?;
         }
@@ -1418,7 +1481,7 @@ pub fn replan_prompt(goal: &str, review: &str, existing: &[String]) -> String {
          else:\n{{\"tasks\":[]}} when the goal is fully met, or\n\
          {{\"tasks\":[{{\"id\":\"r1\",\"title\":\"short title\",\"phase\":\"research|implement|review|verify|fix\",\"agent\":\"explore|general|review\",\"depends_on\":[\"t1\"],\"files\":[\"path\"]}}]}}\n\n\
          Rules:\n\
-         - Return 1 to 6 additional tasks, or an empty tasks array to finish.\n\
+         - Return 1 to 12 additional tasks (including any review), or an empty tasks array to finish.\n\
          - Use new ids r1..rN that do not collide with the existing ids.\n\
          - Do not repeat completed work. Depend only on completed ids or earlier new ids.\n\
          - Writers must name the files they own; do not overlap another writer.\n\
@@ -1436,7 +1499,7 @@ pub fn planner_prompt(goal: &str) -> String {
          notes supplied in this request; you have no tools. Return ONE compact JSON object and \
          nothing else.\n\nGoal: {goal}\n\nJSON shape:\n\
          {{\"tasks\":[{{\"id\":\"t1\",\"title\":\"short title\",\"phase\":\"research|implement|review|verify|fix\",\"agent\":\"explore|general|review\",\"depends_on\":[\"t0\"],\"files\":[\"path\"]}}]}}\n\nRules:\n\
-         - Return 4 to 12 tasks. Use unique ids t1..tN; never use \"plan\" as a task id.\n\
+         - Return 4 to 24 tasks. Use unique ids t1..tN; never use \"plan\" as a task id.\n\
          - depends_on may only name ids in this plan, and must not form a cycle.\n\
          - Use explore for read-only research, general for writes, review for the final verdict.\n\
          - Use rea only for read-only reverse-engineering tasks; it exposes the mcp__rea__ tools.\n\
@@ -1506,7 +1569,7 @@ pub fn parse_plan(report: &str, goal: &str) -> Vec<TeamTask> {
     }
     let mut out = Vec::new();
     let mut ids = HashSet::new();
-    for item in list.iter().take(MAX_TASKS.min(24)) {
+    for item in list.iter().take(MAX_TASKS.min(MAX_PLAN_TASKS)) {
         let Some(id) = item.get("id").and_then(|id| id.as_str()).map(str::trim) else {
             continue;
         };
@@ -2798,6 +2861,82 @@ mod tests {
         assert!(run.validate().is_ok());
         assert!(run.tasks.iter().any(|task| task.phase == Phase::Review));
         assert!(run.next_batch(4).iter().any(|id| id == "t1"));
+    }
+
+    #[test]
+    fn planner_accepts_a_larger_graph_and_says_so() {
+        let items: Vec<String> = (1..=40)
+            .map(|i| format!(r#"{{"id":"t{i}","title":"task {i}","phase":"research"}}"#))
+            .collect();
+        let plan = format!(r#"{{"tasks":[{}]}}"#, items.join(","));
+        let tasks = parse_plan(&plan, "goal");
+        assert_eq!(tasks.len(), MAX_PLAN_TASKS);
+        assert_eq!(tasks.last().unwrap().id, "t32");
+        assert!(planner_prompt("goal").contains("4 to 24"));
+        assert!(replan_prompt("goal", "", &[]).contains("1 to 12"));
+    }
+
+    #[test]
+    fn replan_ownership_rejects_an_earlier_writer_file() {
+        let mut run = sample("build an app", "project");
+        run.apply_plan(vec![writer_task("t1", &["app.js"])])
+            .unwrap();
+        let error = run
+            .apply_extension(vec![writer_task("r1", &["./APP.js"])])
+            .unwrap_err();
+        assert!(error.contains("already owned by t1"), "{error}");
+        assert!(run.task("r1").is_none());
+    }
+
+    #[test]
+    fn replan_ownership_spans_multiple_replan_batches() {
+        let mut run = sample("build an app", "project");
+        run.apply_plan(vec![writer_task("t1", &["core.js"])])
+            .unwrap();
+        run.apply_extension(vec![writer_task("r1", &["ext.js"])])
+            .unwrap();
+        let error = run
+            .apply_extension(vec![writer_task("r2", &["ext.js"])])
+            .unwrap_err();
+        assert!(error.contains("already owned by r1"), "{error}");
+    }
+
+    #[test]
+    fn replan_ownership_rejects_overlap_inside_one_batch() {
+        let mut run = sample("build an app", "project");
+        let error = run
+            .apply_extension(vec![
+                writer_task("r1", &["src/app.js"]),
+                writer_task("r2", &["src/app.js"]),
+            ])
+            .unwrap_err();
+        assert!(error.contains("both own src/app.js"), "{error}");
+    }
+
+    #[test]
+    fn host_fix_writers_are_exempt_from_replan_ownership() {
+        let mut run = sample("fix it", "project");
+        run.add_fix_task("fix", "fix", &[], &["app.js".into()], &[])
+            .unwrap();
+        run.apply_extension(vec![writer_task("r1", &["app.js"])])
+            .unwrap();
+        assert!(run.task("r1").is_some());
+    }
+
+    #[test]
+    fn replan_rejects_more_than_the_extension_limit() {
+        let mut run = sample("goal", "project");
+        let tasks: Vec<TeamTask> = (1..=MAX_REPLAN_TASKS + 1)
+            .map(|i| {
+                let file = format!("f{i}.txt");
+                writer_task(&format!("r{i}"), &[file.as_str()])
+            })
+            .collect();
+        let error = run.apply_extension(tasks).unwrap_err();
+        assert!(
+            error.contains(&format!("limit is {MAX_REPLAN_TASKS}")),
+            "{error}"
+        );
     }
 
     #[test]

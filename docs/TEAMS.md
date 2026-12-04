@@ -71,11 +71,16 @@ returns, the lead still inspects the result, runs the gate and asks for its own
 independent review.
 
 The `project` preset starts with one read-only planner task. The planner returns
-a compact JSON task graph (4-12 tasks, dependencies, owned files). The host
-validates it, synthesizes prompts/acceptance checks and ensures a final review
-exists; if the JSON is invalid or the planner fails, the host falls back to the
-`web` preset graph. This is the multi-day path: the graph can describe a roadmap
-larger than one sitting, and milestone replanning can extend it.
+a compact JSON task graph (4-24 tasks, up to 32 accepted, with dependencies and
+owned files). The host validates ids, dependencies, cycles, the task ceiling and
+writer ownership, synthesizes prompts/acceptance checks and ensures a final
+review exists; if the JSON is invalid or the planner fails, the host falls back
+to the `web` preset graph. This is the multi-day path: the graph can describe a
+roadmap larger than one sitting, and milestone replanning can add 1-12 tasks at
+a time. Replanned writers are checked against every earlier planner batch, not
+just the current one; normalized paths make `./a.js`, `src\a.js` and `A.js`
+count as the same ownership. Host-generated `fix-*` writers are exempt because
+they intentionally touch files named by a failure or review.
 
 ## Durable team runs (v1)
 

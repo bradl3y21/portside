@@ -5,8 +5,8 @@
 snapshot is `C:\Users\magnu\Documents\Default Project\portside-public`. It does
 not cover The Quiet Reach, Blender, or any game asset work.
 
-Updated 2026-12-04 after porting the context engine into Rust and wiring it into
-chat compaction and team board rendering.
+Updated 2026-12-04 after adding cross-batch planner ownership validation and a
+larger planner graph.
 
 Portside is a local Windows client for local models: one small Rust binary and
 the WebView2 runtime Windows already has. It is a coding console with reviewable
@@ -15,15 +15,31 @@ tools, not an IDE.
 ## Current release
 
 - Public repo: `https://github.com/bradl3y21/portside`
-- Latest release: **v0.14.0** â€”
-  `https://github.com/bradl3y21/portside/releases/tag/v0.14.0`
+- Latest release: **v0.15.0** â€”
+  `https://github.com/bradl3y21/portside/releases/tag/v0.15.0`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `0e72cfa`; public commit: `9a54cc0`.
-- `cargo test`: **320 passed, 5 ignored, 0 failed**.
+- Source commit: `PENDING`; public commit: `PENDING`.
+- `cargo test`: **327 passed, 5 ignored, 0 failed**.
 - Context engine: **v2, 23 Python tests passed**; Rust port in `src/context.rs`
   with 10 module tests.
-- Binary: **14,877,184 bytes (14.19 MiB)** of a **30 MB** budget.
-- Installer: **5,292,422 bytes**.
+- Binary: **14,879,744 bytes (14.19 MiB)** of a **30 MB** budget.
+- Installer: **5,292,771 bytes**.
+
+## What changed in v0.15.0
+
+- **Cross-batch planner ownership.** A planner report and every replan batch
+  now check writer file ownership before the tasks are admitted. New writers
+  may not overlap each other or any earlier planner writer; normalized paths
+  (`./a.js`, `src\a.js`, `A.js`) count as the same file. Host `fix-*` writers
+  are exempt because they intentionally touch files named by a failure/review.
+- A rejected replan records the concrete task/file conflict in `last_error`
+  and ends replanning rather than admitting duplicate ownership.
+- **Larger planner graph.** The planner prompt asks for 4-24 tasks (32 accepted),
+  up from 4-12 (24 accepted). A replan adds 1-12 tasks with a 16-task hard
+  admission limit.
+- New tests cover overlap inside one batch, overlap against the first plan,
+  overlap across multiple replan batches, host-fix exemption, the extension
+  ceiling, the larger parse cap, and the runner's rejected-replan path.
 
 ## What changed in v0.14.0
 
@@ -446,9 +462,9 @@ opens the Browser / Files / Network split pane.
 
 ## Size and tests
 
-- Binary: **14,877,184 bytes (14.19 MiB)** of a **30 MB** budget.
-- Installer: **5,292,422 bytes**.
-- `cargo test`: **320 passed, 5 ignored, 0 failed** (2026-12-04).
+- Binary: **14,879,744 bytes (14.19 MiB)** of a **30 MB** budget.
+- Installer: **5,292,771 bytes**.
+- `cargo test`: **327 passed, 5 ignored, 0 failed** (2026-12-04).
 - Context engine: **v2, 23 Python tests passed**; Rust port: **10 tests**.
 
 ## Private publishing
@@ -494,7 +510,7 @@ bundle a model. Setup and troubleshooting: `docs/INSTALL.md`.
 
 The engine release is `engine-v0.1.0` in `llama-moe-tier`: the CUDA asset
 bundles the CUDA 13.5 runtime and was verified on an RTX 5080; the CPU asset is
-the fallback. The client installer release is `v0.14.0`. The public snapshot was
+the fallback. The client installer release is `v0.15.0`. The public snapshot was
 verified with a fresh clone plus `cargo check`, and the no-gh/no-git install
 path was verified with HTTP zip downloads.
 
@@ -726,9 +742,11 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
    launch and auto-resumes when the Team tab polls and the server is healthy,
    but a Windows reboot or a long sleep needs the app relaunched. There is no
    login-task auto-start yet.
-6. **Replanning is bounded.** Only `project` runs replan, the planner returns
-   4-12 tasks, `max_replans` defaults to 3, and invalid/truncated JSON ends
-   replanning. File ownership across replan batches is not re-checked.
+6. **Replanning is bounded.** Only `project` runs replan. The planner returns
+   4-24 tasks (32 accepted); a replan adds 1-12; `max_replans` defaults to 3.
+   Invalid/truncated JSON or an ownership conflict ends replanning. Writer
+   ownership is checked inside each batch and against every earlier planner
+   batch.
 7. **Worktree mode is opt-in and consequential.** It needs a clean tree with a
    HEAD commit and writes one `team:` commit per writer to the current branch.
    A conflict blocks the run and keeps the worktree; the Team tab can take
@@ -758,22 +776,20 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
 
 ## Next, in order
 
-1. **Planner ownership validation across replan batches**, and a larger graph
-   than one compact planner pass.
-2. **Physical Android device pass**; the fake-adb loop passes, but real
+1. **Physical Android device pass**; the fake-adb loop passes, but real
    rendering, logcat and performance still need hardware.
-3. **LSP rename/code actions/formatters**; diagnostics and navigation exist.
-4. **Grow the eval matrix** to 20â€“50 tasks and record real-model baselines.
-5. **Deeper semantic map**: LSP symbol ranking is in; tree-sitter/PageRank and
+2. **LSP rename/code actions/formatters**; diagnostics and navigation exist.
+3. **Grow the eval matrix** to 20â€“50 tasks and record real-model baselines.
+4. **Deeper semantic map**: LSP symbol ranking is in; tree-sitter/PageRank and
    symbol-aware search across files are next.
-6. **Per-child live token counts** in the Agents panel.
-7. **Mission queue**: unfinished missions resume on boot/chat open; a queue
+5. **Per-child live token counts** in the Agents panel.
+6. **Mission queue**: unfinished missions resume on boot/chat open; a queue
    that runs multiple missions while the parent chat stays idle is next.
-8. **iOS via remote Mac/CI**; local iOS on Windows is not possible.
-9. **REA provider setup and evidence UI**; the preset exposes 14 core tools and
+7. **iOS via remote Mac/CI**; local iOS on Windows is not possible.
+8. **REA provider setup and evidence UI**; the preset exposes 14 core tools and
    a target path, but deep native analysis still needs Hopper/Ghidra/IDA.
-10. **Hugging Face auth and richer cards**: a Hub token for gated/private repos,
-    README rendering, and model-card images from the repo itself.
+9. **Hugging Face auth and richer cards**: a Hub token for gated/private repos,
+   README rendering, and model-card images from the repo itself.
 
 ## Rules
 

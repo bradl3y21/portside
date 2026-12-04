@@ -192,9 +192,11 @@ fallback plan from the preset:
 | `app` | architect -> implementer -> backend -> tester -> gate -> reviewer |
 | `review` | architect -> reviewer |
 
-A planner agent may refine the plan into a larger task graph. The host validates
-it (unique ids, known dependencies, no cycles, bounded task count) and falls
-back to the preset plan if parsing fails.
+A planner agent may refine the plan into a larger task graph: 4-24 tasks (up to
+32 accepted), and replans add 1-12 tasks at a time. The host validates unique
+ids, known dependencies, no cycles, the task ceiling and writer ownership
+(including overlap with earlier planner batches; normalized paths count as the
+same file). It falls back to the preset plan if parsing fails.
 
 After the planned tasks are done, a **supervisor** reviews the whole run against
 the goal and acceptance criteria:
@@ -305,8 +307,6 @@ and renders durable state; it does not depend on a model turn being open.
 
 - **Remaining budget**: the task row shows the configured window; add elapsed
   time and consumed tokens so the remaining budget is visible live.
-- **Planner refinement**: ownership checks across replans and a larger graph
-  beyond one planner pass.
 - **Model-assisted conflict resolution**: the card can prefill a resolution
   prompt and write markers; a future pass can let the run request it directly
   and verify the result before the commit.

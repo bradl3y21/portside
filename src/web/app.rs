@@ -20150,6 +20150,25 @@ mod context_tests {
     }
 
     #[test]
+    fn a_replan_that_reuses_a_planner_file_is_rejected() {
+        let plan = r#"{"tasks":[
+          {"id":"t1","title":"build","phase":"implement","agent":"general","prompt":"build","files":["app.js"]},
+          {"id":"t2","title":"review","phase":"review","agent":"review","prompt":"review","depends_on":["t1"]}
+        ]}"#;
+        let mut run = team::TeamRun::new("p-team", "c-team", "goal", "project", "C:\\work");
+        run.mark_running("plan");
+        run.finish_task("plan", plan, vec![]);
+        assert!(team_expand_plan(&mut run, plan));
+        let replan = r#"{"tasks":[
+          {"id":"r1","title":"more","phase":"implement","agent":"general","prompt":"more","files":["./app.js"]}
+        ]}"#;
+        assert!(!team_expand_replan(&mut run, replan));
+        assert!(run.replan_done);
+        assert!(run.last_error.contains("already owned by t1"), "{}", run.last_error);
+        assert!(run.task("r1").is_none());
+    }
+
+    #[test]
     fn a_project_plan_expands_or_falls_back() {
         let plan = r#"{"tasks":[
           {"id":"t1","title":"build","phase":"implement","agent":"general","prompt":"build","files":["index.html"]},
