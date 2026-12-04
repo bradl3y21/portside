@@ -17,7 +17,7 @@ tools, not an IDE.
 - Latest release: **v0.12.0** â€”
   `https://github.com/bradl3y21/portside/releases/tag/v0.12.0`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `PENDING`; public commit: `PENDING`.
+- Source commit: `4a2d8a5`; public commit: `3cf59bc`.
 - `cargo test`: **305 passed, 5 ignored, 0 failed**.
 - Context engine: **v2, 23 Python tests passed**.
 - Binary: **14,760,448 bytes (14.08 MiB)** of a **30 MB** budget.
@@ -456,6 +456,8 @@ path was verified with HTTP zip downloads.
 
 Public commits (clean snapshot):
 
+- `3cf59bc` merge workspaces and nest the workspace list;
+- `bc82f45` docs: record the v0.11.0 public commit;
 - `8310c5b` move team runs and add project workspaces;
 - `9b2ee5a` docs: record the v0.10.0 public commit;
 - `734944b` move chats and their sidecars between projects;
