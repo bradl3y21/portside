@@ -19,7 +19,7 @@ tools, not an IDE.
 - Latest release: **v0.17.0** â€”
   `https://github.com/bradl3y21/portside/releases/tag/v0.17.0`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `076882f`; public commit: `PENDING`.
+- Source commit: `076882f`; public commit: `49e8d1e`.
 - `cargo test`: **341 passed, 5 ignored, 0 failed**.
 - Context engine: **v2, 23 Python tests passed**; Rust port in `src/context.rs`
   with 10 module tests.
