@@ -786,7 +786,7 @@ impl TeamRun {
             .filter(|task| matches!(task.status, TaskStatus::Done | TaskStatus::Skipped))
             .count();
         let mut out = format!(
-            "TEAM {}\nGoal: {}\nTasks: {done}/{total} done · replans {} · cycles {}\nWorkspace: {}\nDuration: {}s\n",
+            "TEAM {}\nGoal: {}\nTasks: {done}/{total} done | replans {} | cycles {}\nWorkspace: {}\nDuration: {}s\n",
             run_status_name(self.status).to_uppercase(),
             if self.goal.trim().is_empty() {
                 "(none)"
@@ -2063,6 +2063,107 @@ pub fn active(project: &str) -> Vec<TeamRun> {
         .collect()
 }
 
+/// Move the finished team runs attached to a chat into another project.
+/// Runs that are still active, or that still own a kept writer worktree, block
+/// the chat move: both are tied to the old checkout.
+pub fn move_chat_runs(
+    from_project: &str,
+    to_project: &str,
+    chat: &str,
+    workspace: &str,
+) -> Result<usize, String> {
+    move_chat_runs_at(
+        &dir(from_project),
+        &dir(to_project),
+        to_project,
+        chat,
+        workspace,
+    )
+}
+
+/// Validate the team-run side of a chat move without changing anything. The
+/// app calls this before moving the transcript so a blocked team run cannot
+/// leave a half-moved chat.
+pub fn check_chat_runs(from_project: &str, to_project: &str, chat: &str) -> Result<usize, String> {
+    check_chat_runs_at(&dir(from_project), &dir(to_project), chat).map(|runs| runs.len())
+}
+
+fn check_chat_runs_at(
+    source: &Path,
+    destination: &Path,
+    chat: &str,
+) -> Result<Vec<TeamRun>, String> {
+    let runs: Vec<TeamRun> = list_at(source)
+        .into_iter()
+        .filter(|run| run.chat == chat)
+        .collect();
+    for run in &runs {
+        if run.status != RunStatus::Done {
+            return Err(
+                "the team run must be finished before moving this chat; stop or discard it first"
+                    .into(),
+            );
+        }
+        for task in &run.tasks {
+            for entry in &task.evidence {
+                if let Some(path) = entry.strip_prefix("writer worktree: ") {
+                    if !path.trim().is_empty() && Path::new(path.trim()).exists() {
+                        return Err(
+                            "the team run still has a kept writer worktree; resolve or discard it \
+                             before moving the chat"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
+        if destination.join(format!("{}.json", run.id)).exists() {
+            return Err(format!(
+                "the destination project already has team run {}",
+                run.id
+            ));
+        }
+    }
+    Ok(runs)
+}
+
+fn move_chat_runs_at(
+    source: &Path,
+    destination: &Path,
+    to_project: &str,
+    chat: &str,
+    workspace: &str,
+) -> Result<usize, String> {
+    let runs = check_chat_runs_at(source, destination, chat)?;
+    if runs.is_empty() {
+        return Ok(0);
+    }
+
+    let count = runs.len();
+    let ids: Vec<String> = runs.iter().map(|run| run.id.clone()).collect();
+    for mut run in runs {
+        run.project = to_project.to_string();
+        run.workspace = workspace.to_string();
+        // The old repository's base commit is meaningless in the new project.
+        run.base_commit.clear();
+        run.final_summary = run.completion_summary("");
+        save_at(destination, &run)?;
+    }
+    // The run is safely in the destination; clean up the old files.
+    for id in &ids {
+        let _ = fs::remove_file(source.join(format!("{id}.json")));
+        let _ = fs::remove_file(source.join(format!("{id}.json.bak")));
+        for ledger in ["feature_list.json", "progress.json"] {
+            let _ = fs::remove_file(
+                source
+                    .join("ledgers")
+                    .join(format!("{id}.{ledger}")),
+            );
+        }
+    }
+    Ok(count)
+}
+
 /// Mark every run left active by a closed process as paused and interrupted.
 /// Returns the runs the caller may auto-resume.
 #[allow(dead_code)]
@@ -2296,6 +2397,73 @@ mod tests {
         let mut run = TeamRun::new("p-team", "chat-team", goal, preset, "C:\\work");
         run.id = format!("team-test-{preset}");
         run
+    }
+
+    #[test]
+    fn a_finished_team_run_moves_with_its_chat() {
+        let base = temp("team-move");
+        let from = dir_at(&base, "from");
+        let to = dir_at(&base, "to");
+        let mut run = sample("move this team", "web");
+        run.id = "team-move".into();
+        run.chat = "chat-move".into();
+        run.status = RunStatus::Done;
+        run.base_commit = "old-base".into();
+        run.workspace = "C:\\old".into();
+        save_at(&from, &run).unwrap();
+        let ledger = from
+            .join("ledgers")
+            .join(format!("{}.feature_list.json", run.id));
+        assert!(ledger.exists());
+
+        let count = move_chat_runs_at(&from, &to, "to", "chat-move", "C:\\new").unwrap();
+        assert_eq!(count, 1);
+        let moved = load_at(&to, "team-move").unwrap();
+        assert_eq!(moved.project, "to");
+        assert_eq!(moved.workspace, "C:\\new");
+        assert!(moved.base_commit.is_empty());
+        assert!(moved.final_summary.contains("C:\\new"));
+        assert!(!from.join("team-move.json").exists());
+        assert!(to
+            .join("ledgers")
+            .join("team-move.feature_list.json")
+            .exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_active_team_run_blocks_a_chat_move() {
+        let base = temp("team-move-active");
+        let from = dir_at(&base, "from");
+        let to = dir_at(&base, "to");
+        let mut run = sample("move this team", "web");
+        run.id = "team-active".into();
+        run.chat = "chat-move".into();
+        run.status = RunStatus::Running;
+        save_at(&from, &run).unwrap();
+        assert!(check_chat_runs_at(&from, &to, "chat-move").is_err());
+        assert!(move_chat_runs_at(&from, &to, "to", "chat-move", "C:\\new").is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_kept_writer_worktree_blocks_a_chat_move() {
+        let base = temp("team-move-worktree");
+        let from = dir_at(&base, "from");
+        let to = dir_at(&base, "to");
+        let wt = base.join("wt");
+        fs::create_dir_all(&wt).unwrap();
+        let mut run = sample("move this team", "web");
+        run.id = "team-worktree".into();
+        run.chat = "chat-move".into();
+        run.status = RunStatus::Done;
+        run.task_mut("implement")
+            .unwrap()
+            .evidence
+            .push(format!("writer worktree: {}", wt.display()));
+        save_at(&from, &run).unwrap();
+        assert!(check_chat_runs_at(&from, &to, "chat-move").is_err());
+        let _ = fs::remove_dir_all(&base);
     }
 
     fn writer_task(id: &str, files: &[&str]) -> TeamTask {

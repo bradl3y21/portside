@@ -216,8 +216,16 @@ into the first project without deleting the originals.
 Each normal chat row has a small move action. It moves the transcript and every
 sidecar (todos, mission, turns, compaction, checkpoints, redo and subagent
 records) to another project. Moving the open chat switches to that project and
-reopens it; moving a closed chat leaves the current project in place. Team chats
-are tied to their run and are not movable yet.
+reopens it; moving a closed chat leaves the current project in place. A finished
+team chat moves its run and ledger too; active runs or kept writer worktrees
+block the move.
+
+A Git project can create a **workspace**: a new worktree under
+`Documents\Portside\workspaces` with its own `portside/<name>` branch, project
+entry and chats. Workspaces show a `↳` marker and a **WORKSPACE** badge with the
+branch. Deleting a workspace removes its worktree; uncommitted changes block the
+delete instead of being discarded. A workspace cannot create another
+workspace.
 
 Project-level config lives in `.portside.json`: the verification gate, shell and
 write policy, ordered Claude-style permission rules, project instructions, LSP

@@ -5,8 +5,8 @@
 snapshot is `C:\Users\magnu\Documents\Default Project\portside-public`. It does
 not cover The Quiet Reach, Blender, or any game asset work.
 
-Updated 2026-12-04 after the chat move/warp pass: a chat and all of its
-sidecars can move between projects.
+Updated 2026-12-04 after team-chat migration and the first project workspace
+(worktree) UI.
 
 Portside is a local Windows client for local models: one small Rust binary and
 the WebView2 runtime Windows already has. It is a coding console with reviewable
@@ -15,14 +15,33 @@ tools, not an IDE.
 ## Current release
 
 - Public repo: `https://github.com/bradl3y21/portside`
-- Latest release: **v0.10.0** â€”
-  `https://github.com/bradl3y21/portside/releases/tag/v0.10.0`
+- Latest release: **v0.11.0** â€”
+  `https://github.com/bradl3y21/portside/releases/tag/v0.11.0`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `07823de`; public commit: `734944b`.
-- `cargo test`: **298 passed, 5 ignored, 0 failed**.
+- Source commit: `PENDING`; public commit: `PENDING`.
+- `cargo test`: **301 passed, 5 ignored, 0 failed**.
 - Context engine: **v2, 23 Python tests passed**.
-- Binary: **14,720,000 bytes (14.04 MiB)** of a **30 MB** budget.
-- Installer: **5,258,197 bytes**.
+- Binary: **14,751,744 bytes (14.07 MiB)** of a **30 MB** budget.
+- Installer: **5,263,869 bytes**.
+
+## What changed in v0.11.0
+
+- **Team chat move.** A finished team chat now moves its team run and ledgers
+  with the transcript. The run project/workspace are rewritten, the old base
+  commit is cleared and the completion summary is regenerated for the new
+  workspace. Active runs, kept writer worktrees, and destination run-id
+  collisions block the move.
+- **Project workspaces.** A Git project has **+ workspace**, which creates a
+  worktree under `Documents\Portside\workspaces/<name>` on a
+  `portside/<name>` branch, registers it as a child project, and switches to
+  it. A workspace has its own chats and can create its own team runs.
+- Workspaces show a **WORKSPACE** badge and branch line; project rows show a
+  `↳` marker. The active workspace has a **delete** action that removes the
+  worktree; a dirty worktree blocks removal rather than being discarded.
+- Workspace creation is refused inside a workspace, and a workspace that is
+  the default project cannot be deleted until another default is chosen.
+- New tests cover moving a finished team run, blocking an active run, blocking
+  a kept writer worktree, and moving all chat sidecars.
 
 ## What changed in v0.10.0
 
@@ -33,9 +52,8 @@ tools, not an IDE.
   moving a closed chat leaves the current project in place.
 - A destination that already has the same chat id is refused, and an invalid or
   empty chat id is rejected.
-- Team chats are deliberately blocked: their run state and worktrees are tied
-  to the project, so a later pass must migrate the run instead of only the
-  transcript.
+- Team chats are deliberately blocked in v0.10.0: their run state and
+  worktrees are tied to the project. v0.11.0 adds the finished-run migration.
 - Covered by a sidecar round-trip test and a team-chat rejection test; the UI
   move flow was verified with two disposable projects for both open and closed
   chats.
@@ -368,9 +386,9 @@ opens the Browser / Files / Network split pane.
 
 ## Size and tests
 
-- Binary: **14,720,000 bytes (14.04 MiB)** of a **30 MB** budget.
-- Installer: **5,258,197 bytes**.
-- `cargo test`: **298 passed, 5 ignored, 0 failed** (2026-12-04).
+- Binary: **14,751,744 bytes (14.07 MiB)** of a **30 MB** budget.
+- Installer: **5,263,869 bytes**.
+- `cargo test`: **301 passed, 5 ignored, 0 failed** (2026-12-04).
 - Context engine: **v2, 23 Python tests passed**.
 
 ## Private publishing
@@ -416,7 +434,7 @@ bundle a model. Setup and troubleshooting: `docs/INSTALL.md`.
 
 The engine release is `engine-v0.1.0` in `llama-moe-tier`: the CUDA asset
 bundles the CUDA 13.5 runtime and was verified on an RTX 5080; the CPU asset is
-the fallback. The client installer release is `v0.10.0`. The public snapshot was
+the fallback. The client installer release is `v0.11.0`. The public snapshot was
 verified with a fresh clone plus `cargo check`, and the no-gh/no-git install
 path was verified with HTTP zip downloads.
 
@@ -513,8 +531,9 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
   global **+ New chat** starts there, project rows have their own **+ chat**,
   and the header sets default/pin/removes a registry entry. Temp/eval project
   entries are forgotten at startup without deleting folders or chats. A normal
-  chat can move to another project with its transcript and sidecars; team chats
-  stay tied to their run.
+  chat can move to another project with its transcript and sidecars; a finished
+  team chat moves its run and ledger too. Git projects can create a child
+  worktree **workspace** with its own branch and chats.
 - Project context: `AGENTS.md`, `.portside/rules/*.md` and skills from
   `.portside`/`.claude`/`.agents`; skill bodies load on demand through
   `skill(name)`. See `docs/HARNESS.md`.

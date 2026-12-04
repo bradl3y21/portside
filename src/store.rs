@@ -387,7 +387,12 @@ fn remove_path(path: &Path) {
 
 /// Move a normal chat and every sidecar to another project. Team chats are
 /// deliberately rejected: their run state and worktrees are project-bound.
-pub fn move_chat(from_project: &str, to_project: &str, chat_id: &str) -> Result<(), String> {
+pub fn move_chat(
+    from_project: &str,
+    to_project: &str,
+    chat_id: &str,
+    allow_team: bool,
+) -> Result<(), String> {
     if from_project.trim() == to_project.trim() {
         return Err("the chat is already in that project".into());
     }
@@ -398,8 +403,8 @@ pub fn move_chat(from_project: &str, to_project: &str, chat_id: &str) -> Result<
         return Err("invalid chat id".into());
     }
     let session = load(from_project, chat_id)?;
-    if session.team {
-        return Err("team chats cannot be moved yet; the run is tied to its project".into());
+    if session.team && !allow_team {
+        return Err("team chats need the team-run move path".into());
     }
     let source_chat = dir(from_project).join(format!("{chat_id}.json"));
     let target_chat = dir(to_project).join(format!("{chat_id}.json"));
@@ -533,7 +538,7 @@ mod tests {
         fs::create_dir_all(&subagents).unwrap();
         fs::write(subagents.join("child.json"), "child").unwrap();
 
-        move_chat(&from, &to, chat).unwrap();
+        move_chat(&from, &to, chat, false).unwrap();
 
         let loaded = load(&to, chat).unwrap();
         assert_eq!(loaded.project, to);
@@ -584,7 +589,7 @@ mod tests {
             team: true,
         };
         save(&session).unwrap();
-        assert!(move_chat(&from, &to, chat).is_err());
+        assert!(move_chat(&from, &to, chat, false).is_err());
         assert!(load(&from, chat).is_ok());
         let _ = fs::remove_dir_all(dir(&from).parent().unwrap());
         let _ = fs::remove_dir_all(dir(&to).parent().unwrap());

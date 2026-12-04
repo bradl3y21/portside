@@ -2756,10 +2756,25 @@
       path.title = active ? active.path : "";
     }
     if (badge) {
-      badge.textContent = active ? (active.default ? "default" : active.pinned ? "pinned" : "") : "";
+      badge.textContent = active
+        ? active.parent
+          ? "workspace"
+          : active.default
+            ? "default"
+            : active.pinned
+              ? "pinned"
+              : ""
+        : "";
+    }
+    const branch = $("#project-current-branch");
+    if (branch) {
+      branch.hidden = !active || !active.branch;
+      branch.textContent = active && active.branch ? `branch: ${active.branch}` : "";
     }
     const newChatButton = $("#project-new-chat");
     if (newChatButton) newChatButton.disabled = !active;
+    const newWorkspaceButton = $("#new-workspace");
+    if (newWorkspaceButton) newWorkspaceButton.disabled = !active || !!active.parent;
     const defaultButton = $("#project-default");
     if (defaultButton) {
       defaultButton.disabled = !active;
@@ -2775,6 +2790,10 @@
     if (removeButton) {
       removeButton.disabled = !active;
       removeButton.hidden = !active || active.default;
+      removeButton.title = active && active.parent
+        ? "Delete this workspace worktree"
+        : "Remove from the list; the folder is kept";
+      removeButton.textContent = active && active.parent ? "delete" : "remove";
     }
     const others = state.projects.filter((project) => project.id !== state.project);
     const title = $("#projects-title");
@@ -2786,9 +2805,17 @@
     for (const project of others) {
       const button = document.createElement("button");
       button.className = "ghost";
-      const marker = project.default ? "  *" : project.pinned ? "  ^" : "";
+      const marker = project.parent ? "  ↳" : project.default ? "  *" : project.pinned ? "  ^" : "";
       button.textContent = project.name + marker;
-      button.title = project.path + (project.default ? "\ndefault project" : project.pinned ? "\npinned" : "");
+      button.title =
+        project.path +
+        (project.parent
+          ? `\nworkspace · ${project.branch || "worktree"}`
+          : project.default
+            ? "\ndefault project"
+            : project.pinned
+              ? "\npinned"
+              : "");
       button.addEventListener("click", () => openProject(project.id));
       box.append(button);
     }
@@ -2898,9 +2925,8 @@
       });
 
       row.append(b);
-      if (!c.team) {
-        row.append(pop, split, move);
-      }
+      if (!c.team) row.append(pop, split);
+      row.append(move);
       box.append(row);
     }
   }
@@ -2950,7 +2976,42 @@
       .then((d) => {
         closeMoveChat();
         applyProject(d);
+        activate(state.teamChat ? "team" : "chat");
         setStatus("chat moved", "the transcript and sidecars moved with it");
+      })
+      .catch(showError);
+  }
+
+  function openWorkspaceModal() {
+    const active = state.projects.find((project) => project.id === state.project);
+    if (!active || active.parent) return;
+    const modal = $("#workspace-modal");
+    const name = $("#workspace-name");
+    const label = $("#workspace-label");
+    if (!modal || !name || !label) return;
+    label.textContent = `Create a Git worktree from ${active.name}. It gets its own branch, folder and chats.`;
+    name.value = "";
+    modal.hidden = false;
+    name.focus();
+  }
+
+  function closeWorkspaceModal() {
+    const modal = $("#workspace-modal");
+    if (modal) modal.hidden = true;
+  }
+
+  function createWorkspace() {
+    const name = $("#workspace-name")?.value.trim() || "";
+    if (!name) {
+      $("#workspace-name")?.focus();
+      return;
+    }
+    ipc("new_workspace", { name })
+      .then((d) => {
+        closeWorkspaceModal();
+        applyProject(d);
+        activate("chat");
+        setStatus("workspace created", "a new Git worktree is ready");
       })
       .catch(showError);
   }
@@ -4075,6 +4136,19 @@
   function removeProject() {
     const project = state.projects.find((item) => item.id === state.project);
     if (!project || project.default) return;
+    if (project.parent) {
+      if (
+        !confirm(
+          `Delete workspace "${project.name}"?\n\nThis removes its Git worktree. Uncommitted changes will block removal.`
+        )
+      ) {
+        return;
+      }
+      ipc("remove_workspace", { id: project.id })
+        .then(applyProject)
+        .catch(showError);
+      return;
+    }
     if (
       !confirm(
         `Remove "${project.name}" from the project list?\n\nThe folder and its chats are kept on disk.`
@@ -4184,6 +4258,15 @@
   });
 
   $("#move-cancel")?.addEventListener("click", closeMoveChat);
+  $("#new-workspace")?.addEventListener("click", openWorkspaceModal);
+  $("#workspace-cancel")?.addEventListener("click", closeWorkspaceModal);
+  $("#workspace-create")?.addEventListener("click", createWorkspace);
+  $("#workspace-name")?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      createWorkspace();
+    }
+  });
 
   for (const id of ["start-server", "stop-server", "external"]) {
     $(`#${id}`).addEventListener("click", () => {
@@ -5100,6 +5183,10 @@
 
   // F5 reloads from disk in debug builds, so a CSS/JS edit is F5, not a build.
   addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("#workspace-modal").hidden) {
+      closeWorkspaceModal();
+      return;
+    }
     if (e.key === "Escape" && !$("#move-chat").hidden) {
       closeMoveChat();
       return;

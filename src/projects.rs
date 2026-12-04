@@ -25,6 +25,12 @@ pub struct Project {
     /// Pinned projects sort above ordinary recents, below the default.
     #[serde(default)]
     pub pinned: bool,
+    /// Set on a Git worktree workspace: the project it was branched from.
+    #[serde(default)]
+    pub parent: String,
+    /// The branch of a workspace worktree, e.g. `portside/landing-page`.
+    #[serde(default)]
+    pub branch: String,
 }
 
 fn registry() -> PathBuf {
@@ -69,6 +75,12 @@ fn dedupe(list: &mut Vec<Project>) {
             let existing = &mut out[index];
             existing.default |= project.default;
             existing.pinned |= project.pinned;
+            if existing.parent.is_empty() {
+                existing.parent = project.parent;
+            }
+            if existing.branch.is_empty() {
+                existing.branch = project.branch;
+            }
             if project.opened > existing.opened {
                 existing.opened = project.opened;
             }
@@ -162,6 +174,8 @@ fn upsert(list: &mut Vec<Project>, raw: &str, make_default: bool) -> Result<Proj
         opened: crate::store::now(),
         default: make_default,
         pinned: false,
+        parent: String::new(),
+        branch: String::new(),
     };
     if make_default {
         for entry in list.iter_mut() {
@@ -195,6 +209,26 @@ fn upsert(list: &mut Vec<Project>, raw: &str, make_default: bool) -> Result<Proj
 /// Add a folder or refresh its name/time. The canonical path is the identity.
 pub fn ensure(list: &mut Vec<Project>, raw: &str) -> Result<Project, String> {
     upsert(list, raw, false)
+}
+
+/// Register a Git worktree as a child project. The canonical path is still the
+/// identity; the parent and branch are display / lifecycle metadata.
+pub fn ensure_workspace(
+    list: &mut Vec<Project>,
+    raw: &str,
+    parent: &str,
+    branch: &str,
+) -> Result<Project, String> {
+    let project = upsert(list, raw, false)?;
+    if let Some(existing) = list.iter_mut().find(|p| p.id == project.id) {
+        existing.parent = parent.to_string();
+        existing.branch = branch.to_string();
+    }
+    sort(list);
+    save(list)?;
+    find(list, &project.id)
+        .cloned()
+        .ok_or_else(|| "workspace vanished after save".to_string())
 }
 
 /// The app-owned default project. It is deliberately outside OpenCode's
@@ -299,6 +333,8 @@ mod tests {
             opened,
             default: false,
             pinned: false,
+            parent: String::new(),
+            branch: String::new(),
         }
     }
 

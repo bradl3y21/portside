@@ -1903,6 +1903,13 @@ body.is-dragging #pane, body.is-dragging #pane * { cursor: copy; }
 }
 
 .move-card { width: min(520px, calc(100vw - 40px)); }
+.workspace-card { width: min(480px, calc(100vw - 40px)); }
+.workspace-card .field { margin-top: 10px; }
+.workspace-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 14px;
+}
 
 .move-list {
   display: flex;
@@ -2210,6 +2217,15 @@ body.is-dragging #pane, body.is-dragging #pane * { cursor: copy; }
   white-space: nowrap;
   font: 10px/1.35 var(--mono);
   color: var(--muted);
+}
+
+.project-current-branch {
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 9px/1.35 var(--mono);
+  color: var(--accent-soft);
 }
 
 .project-current-actions {

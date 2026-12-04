@@ -30,6 +30,7 @@
         <span class="project-current-badge" id="project-current-badge"></span>
       </div>
       <div class="project-current-path" id="project-current-path"></div>
+      <div class="project-current-branch" id="project-current-branch" hidden></div>
       <div class="project-current-actions">
         <button class="ghost" id="project-new-chat" title="New chat in this project">+ chat</button>
         <button class="ghost" id="project-default" title="Use this project for new chats">default</button>
@@ -40,6 +41,7 @@
     <div class="section" id="projects-title">-- projects --</div>
     <div class="projects" id="projects"></div>
     <button class="ghost" id="open-project">+ Open folder</button>
+    <button class="ghost" id="new-workspace" title="Create a Git worktree workspace from this project">+ workspace</button>
 
     <div class="gap-8"></div>
     <div class="section">-- chats --</div>
@@ -636,6 +638,21 @@
     </div>
     <p class="lede" id="move-chat-label"></p>
     <div class="move-list" id="move-list"></div>
+  </div>
+</div>
+
+<div class="modal" id="workspace-modal" hidden>
+  <div class="modal-card workspace-card">
+    <div class="modal-head">
+      <h2>New workspace</h2>
+      <div class="spacer"></div>
+      <button class="ghost" id="workspace-cancel">cancel</button>
+    </div>
+    <p class="lede" id="workspace-label"></p>
+    <label class="field"><span>name</span><input id="workspace-name" placeholder="landing-page" spellcheck="false" autocomplete="off"></label>
+    <div class="workspace-actions">
+      <button class="ghost" id="workspace-create">create workspace</button>
+    </div>
   </div>
 </div>
 

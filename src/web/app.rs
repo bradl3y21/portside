@@ -4109,6 +4109,96 @@ fn worktree_root(project: &str) -> PathBuf {
         .join(project)
 }
 
+fn portside_workspaces_root() -> PathBuf {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_else(|_| ".".into());
+    Path::new(&home)
+        .join("Documents")
+        .join("Portside")
+        .join("workspaces")
+}
+
+fn workspace_slug(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    let out = out.trim_matches('-').to_string();
+    if out.is_empty() {
+        "workspace".into()
+    } else {
+        out
+    }
+}
+
+/// Create a user-facing Git worktree and branch. The checkout lives under
+/// `Documents\Portside\workspaces`, separate from the parent project.
+fn create_project_workspace(root: &Path, name: &str) -> Result<(PathBuf, String), String> {
+    let check = git_output(root, &["rev-parse", "--is-inside-work-tree"])?;
+    if !check.status.success()
+        || String::from_utf8_lossy(&check.stdout).trim() != "true"
+    {
+        return Err("workspaces need a git repository at the project root".into());
+    }
+    let slug = workspace_slug(name);
+    let base = portside_workspaces_root();
+    fs::create_dir_all(&base).map_err(|e| format!("{}: {e}", base.display()))?;
+    let mut path = base.join(&slug);
+    let mut suffix = 2;
+    while path.exists() {
+        path = base.join(format!("{slug}-{suffix}"));
+        suffix += 1;
+    }
+    let mut branch = format!("portside/{slug}");
+    let mut branch_suffix = 2;
+    loop {
+        let existing = git_output(
+            root,
+            &[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ],
+        )?;
+        if !existing.status.success() {
+            break;
+        }
+        branch = format!("portside/{slug}-{branch_suffix}");
+        branch_suffix += 1;
+    }
+    let out = git_output(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            &branch,
+            &path.display().to_string(),
+            "HEAD",
+        ],
+    )?;
+    if !out.status.success() {
+        let _ = fs::remove_dir_all(&path);
+        return Err(format!(
+            "git worktree add failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok((path, branch))
+}
+
 fn checked_worktree(project: &str, chat: &str, id: &str) -> Result<PathBuf, String> {
     let worktree = subagents::get(project, chat, id)
         .map(|c| c.worktree)
@@ -16363,7 +16453,14 @@ impl App {
                     return Err("stop the current turn before moving this chat".into());
                 }
                 let open = self.chat_id == id;
-                store::move_chat(&self.project, &target.id, id)?;
+                let is_team = store::load(&self.project, id)?.team;
+                if is_team {
+                    team::check_chat_runs(&self.project, &target.id, id)?;
+                }
+                store::move_chat(&self.project, &target.id, id, is_team)?;
+                if is_team {
+                    team::move_chat_runs(&self.project, &target.id, id, &target.path)?;
+                }
                 if open {
                     self.switch_project(&target.path)?;
                     self.open_chat_state(id)?;
@@ -16376,6 +16473,77 @@ impl App {
                             team: s.team,
                         })
                         .collect();
+                }
+                Ok(Reply {
+                    data: self.project_snapshot(),
+                    events: Vec::new(),
+                })
+            }
+
+            "new_workspace" => {
+                let name = args
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .ok_or("new_workspace needs a name")?;
+                let current = projects::find(&self.projects, &self.project)
+                    .cloned()
+                    .ok_or("open a project before creating a workspace")?;
+                if !current.parent.is_empty() {
+                    return Err("a workspace cannot create another workspace".into());
+                }
+                let ws = self.workspace()?;
+                let (path, branch) = create_project_workspace(ws.root(), name)?;
+                let project = projects::ensure_workspace(
+                    &mut self.projects,
+                    &path.to_string_lossy(),
+                    &current.id,
+                    &branch,
+                )?;
+                self.switch_project(&project.path)
+            }
+
+            "remove_workspace" => {
+                let id = args
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .ok_or("remove_workspace needs a project id")?;
+                let project = projects::find(&self.projects, id)
+                    .cloned()
+                    .ok_or("no such workspace")?;
+                if project.parent.is_empty() {
+                    return Err("that project is not a workspace".into());
+                }
+                if project.default {
+                    return Err(
+                        "set another default project before deleting this workspace".into()
+                    );
+                }
+                let parent = projects::find(&self.projects, &project.parent).cloned();
+                let repo = parent
+                    .as_ref()
+                    .map(|p| PathBuf::from(&p.path))
+                    .unwrap_or_else(|| PathBuf::from(&project.path));
+                if Path::new(&project.path).exists() {
+                    let out = git_output(
+                        &repo,
+                        &["worktree", "remove", project.path.as_str()],
+                    )?;
+                    if !out.status.success() {
+                        return Err(format!(
+                            "could not remove the workspace (commit or discard its changes first): {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        ));
+                    }
+                }
+                let was_current = self.project == id;
+                projects::remove(&mut self.projects, id)?;
+                if was_current {
+                    let fallback = parent
+                        .or_else(|| projects::default_project(&self.projects).cloned())
+                        .ok_or("no project left after removing the workspace")?;
+                    return self.switch_project(&fallback.path);
                 }
                 Ok(Reply {
                     data: self.project_snapshot(),
