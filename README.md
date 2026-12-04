@@ -175,7 +175,9 @@ and a streaming chat pane. Five tabs: **Chat**, **Team**, **Voice**, **Models** 
   download is refreshed and selected automatically.
 - **Settings** holds context, expert cache, port, pack path, hot-expert list and
   the vision projector as editable fields; they are used on the next Start and
-  do not restart a running server.
+  do not restart a running server. It also sets the per-task writer and
+  read-only time/token limits, the default **Edge0 plan** choice, and whether the
+  handoff may auto-start Edge0 on the configured Edge0 port.
 - **Split panel** (the `panel` chip, `Ctrl+Alt+B`, `Ctrl+Alt+F`, `Ctrl+Alt+N`)
   opens a resizable right pane with **Browser**, **Files** and **Network** tabs.
   The browser is an embedded WebView2 with multiple tabs, agent `browser_*`
@@ -184,7 +186,10 @@ and a streaming chat pane. Five tabs: **Chat**, **Team**, **Voice**, **Models** 
 - **Team chats** — start one from the **Team** tab or with `/team <goal>`. Team
   chats are marked `team · <title>` in the sidebar, and all team work lives in
   the **Team** tab: start form, live chat transcript, member board, composer and
-  stop. Typing while a team runs steers it. See `docs/TEAMS.md`.
+  stop. Typing while a team runs steers it. A `patch_conflict` card shows the
+  writer worktree, its base commit and the per-file writer diff; **ask model**
+  writes markers and prepares a resolution prompt for the chat model. See
+  `docs/TEAMS.md`.
 - **Chat windows** (the ↗ button on a chat row) open a chat-only window with
   its own process: transcript, composer, tool cards, approvals and stop. The ◫
   button or **+ Split** also tiles the main window left and the chat right.

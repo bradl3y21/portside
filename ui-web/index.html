@@ -322,9 +322,11 @@
           <button class="ghost" data-conflict="theirs">take theirs</button>
           <button class="ghost" data-conflict="ours">keep ours</button>
           <button class="ghost" data-conflict="markers">write markers</button>
+          <button class="ghost" data-conflict="model" title="Write markers and prepare a resolution prompt for the chat model">ask model</button>
           <button class="accent" data-conflict="commit">commit resolved</button>
           <button class="ghost danger" data-conflict="discard">discard</button>
         </div>
+        <div class="team-conflict-files" id="team-conflict-files"></div>
       </div>
 
       <div class="team-start" id="team-start">
@@ -547,6 +549,18 @@
         </label>
         <p class="lede">How many <code>task</code> children may run at once. With auto on, the server's reported slots decide, leaving one slot for the parent. Turn auto off to use the number directly. <code>general</code> children each get their own worktree, so they can run together.</p>
         <p class="lede">Durable team runs restart Tiel with this many server slots and restore one slot when the run ends. Normal chat keeps one slot and the full context.</p>
+
+        <div class="gap-12"></div>
+
+        <h2>Team budgets</h2>
+        <label class="field"><span>writer time (s)</span><input data-field="team_writer_secs" value="1200"></label>
+        <label class="field"><span>writer tokens</span><input data-field="team_writer_tokens" value="30000"></label>
+        <label class="field"><span>read-only time (s)</span><input data-field="team_read_secs" value="600"></label>
+        <label class="field"><span>read-only tokens</span><input data-field="team_read_tokens" value="15000"></label>
+        <p class="lede">Per-task wall-clock and completion-token limits. A task that sets its own limit wins; long run multiplies these by four. Writers get the larger window, research/verify/review the smaller one.</p>
+        <label class="field"><span>Edge0 plan by default</span><input type="checkbox" data-field="team_edge_plan"></label>
+        <label class="field"><span>auto-start Edge0</span><input type="checkbox" data-field="edge_auto_start"></label>
+        <p class="lede">The handoff loads Edge0 for the project planner, then returns to Tiel for writers. With auto-start off, it only uses an Edge0 server that is already running; with it on, Portside can start Edge0 on the configured Edge0 port.</p>
 
         <div class="gap-12"></div>
 

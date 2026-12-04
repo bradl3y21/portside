@@ -5,7 +5,8 @@
 snapshot is `C:\Users\magnu\Documents\Default Project\portside-public`. It does
 not cover The Quiet Reach, Blender, or any game asset work.
 
-Updated 2026-12-04 after workspace merge/cleanup and the nested workspace list.
+Updated 2026-12-04 after the conflict-card follow-ups and the team budget /
+Edge0 settings pass.
 
 Portside is a local Windows client for local models: one small Rust binary and
 the WebView2 runtime Windows already has. It is a coding console with reviewable
@@ -14,14 +15,38 @@ tools, not an IDE.
 ## Current release
 
 - Public repo: `https://github.com/bradl3y21/portside`
-- Latest release: **v0.12.0** â€”
-  `https://github.com/bradl3y21/portside/releases/tag/v0.12.0`
+- Latest release: **v0.13.0** â€”
+  `https://github.com/bradl3y21/portside/releases/tag/v0.13.0`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `4a2d8a5`; public commit: `3cf59bc`.
-- `cargo test`: **305 passed, 5 ignored, 0 failed**.
+- Source commit: `PENDING`; public commit: `PENDING`.
+- `cargo test`: **309 passed, 5 ignored, 0 failed**.
 - Context engine: **v2, 23 Python tests passed**.
-- Binary: **14,760,448 bytes (14.08 MiB)** of a **30 MB** budget.
-- Installer: **5,266,694 bytes**.
+- Binary: **14,815,744 bytes (14.13 MiB)** of a **30 MB** budget.
+- Installer: **5,275,118 bytes**.
+
+## What changed in v0.13.0
+
+- **Conflict card.** The `patch_conflict` card now shows the writer worktree's
+  base commit and its per-file staged diff in collapsed file blocks. After a
+  resolution, the immediate status shows the short commit hash and the task
+  report records it.
+- **Ask model.** A new card action writes diff3 markers when needed, switches
+  to Chat and prefills a resolution prompt for the chat model. The user reviews
+  and sends it; the model edits the main tree and the user then presses
+  **commit resolved**.
+- The card actions no longer inherit the sidebar's fixed-width `.ghost`
+  geometry, and the card scrolls internally so the actions stay reachable.
+- **Team budgets.** Settings → Team budgets exposes writer and read-only
+  wall-clock/token limits. They are copied onto each run's tasks (task-specific
+  values win), shown in the task row, and long run still multiplies them by
+  four.
+- **Edge0 settings.** Settings → Edge0 plan by default pre-checks the Team
+  form's handoff checkbox. Settings → auto-start Edge0 controls whether the
+  handoff may load Edge0 when none is already healthy on the configured port;
+  off means only an already-running Edge0 is used.
+- New tests cover conflict diff splitting, budget parsing/clamping and
+  run-level budget defaults. The conflict card and ask-model path were verified
+  in the UI with a real Git conflict and writer worktree.
 
 ## What changed in v0.12.0
 
@@ -400,9 +425,9 @@ opens the Browser / Files / Network split pane.
 
 ## Size and tests
 
-- Binary: **14,760,448 bytes (14.08 MiB)** of a **30 MB** budget.
-- Installer: **5,266,694 bytes**.
-- `cargo test`: **305 passed, 5 ignored, 0 failed** (2026-12-04).
+- Binary: **14,815,744 bytes (14.13 MiB)** of a **30 MB** budget.
+- Installer: **5,275,118 bytes**.
+- `cargo test`: **309 passed, 5 ignored, 0 failed** (2026-12-04).
 - Context engine: **v2, 23 Python tests passed**.
 
 ## Private publishing
@@ -448,7 +473,7 @@ bundle a model. Setup and troubleshooting: `docs/INSTALL.md`.
 
 The engine release is `engine-v0.1.0` in `llama-moe-tier`: the CUDA asset
 bundles the CUDA 13.5 runtime and was verified on an RTX 5080; the CPU asset is
-the fallback. The client installer release is `v0.12.0`. The public snapshot was
+the fallback. The client installer release is `v0.13.0`. The public snapshot was
 verified with a fresh clone plus `cargo check`, and the no-gh/no-git install
 path was verified with HTTP zip downloads.
 
@@ -589,8 +614,11 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
   tasks use a healthy Edge0 on `e_port`, the `Edge0 plan` handoff ejects Edge0
   and reloads Tiel before writers, milestone replanning extends a project, and
   the opt-in `worktrees` mode applies each writer as a `team:` commit. Tasks have
-  wall-clock/token budgets and an owned-file stall guard. Team interaction stays
-  in the Team tab. See `docs/TEAMS.md` and `docs/TEAM-ORCHESTRATOR.md`.
+  wall-clock/token budgets (editable under Settings → Team budgets and shown on
+  each task row) and an owned-file stall guard. The conflict card shows the
+  writer diff and base commit and can prepare a model-assisted resolution. Team
+  interaction stays in the Team tab. See `docs/TEAMS.md` and
+  `docs/TEAM-ORCHESTRATOR.md`.
 - MCP: stdio and streamable HTTP servers from `mcp.json` (headers/session IDs,
   JSON or SSE responses), `mcp__<server>__<tool>` in both chat and code,
   deny-by-src policy, and the composer `mcp` chip.
@@ -704,29 +732,24 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
 
 ## Next, in order
 
-1. **Conflict card follow-ups**: show the applied commit and a per-file source
-   diff in the card, and let the lead agent request a model-assisted marker
-   resolution before the commit.
-2. **Budget and Edge0 Settings**: expose per-task time/token limits and the
-   Edge0 handoff toggle/port, with optional auto-start.
-3. **Port the context engine into Rust**: use its hash-addressed storage,
+1. **Port the context engine into Rust**: use its hash-addressed storage,
    budget selection and board rendering for chat/team compaction, with the
    Python module as the reference and test fixture.
-4. **Planner ownership validation across replan batches**, and a larger graph
+2. **Planner ownership validation across replan batches**, and a larger graph
    than one compact planner pass.
-5. **Physical Android device pass**; the fake-adb loop passes, but real
+3. **Physical Android device pass**; the fake-adb loop passes, but real
    rendering, logcat and performance still need hardware.
-6. **LSP rename/code actions/formatters**; diagnostics and navigation exist.
-7. **Grow the eval matrix** to 20â€“50 tasks and record real-model baselines.
-8. **Deeper semantic map**: LSP symbol ranking is in; tree-sitter/PageRank and
+4. **LSP rename/code actions/formatters**; diagnostics and navigation exist.
+5. **Grow the eval matrix** to 20â€“50 tasks and record real-model baselines.
+6. **Deeper semantic map**: LSP symbol ranking is in; tree-sitter/PageRank and
    symbol-aware search across files are next.
-9. **Per-child live token counts** in the Agents panel.
-10. **Mission queue**: unfinished missions resume on boot/chat open; a queue
-    that runs multiple missions while the parent chat stays idle is next.
-11. **iOS via remote Mac/CI**; local iOS on Windows is not possible.
-12. **REA provider setup and evidence UI**; the preset exposes 14 core tools and
+7. **Per-child live token counts** in the Agents panel.
+8. **Mission queue**: unfinished missions resume on boot/chat open; a queue
+   that runs multiple missions while the parent chat stays idle is next.
+9. **iOS via remote Mac/CI**; local iOS on Windows is not possible.
+10. **REA provider setup and evidence UI**; the preset exposes 14 core tools and
     a target path, but deep native analysis still needs Hopper/Ghidra/IDA.
-13. **Hugging Face auth and richer cards**: a Hub token for gated/private repos,
+11. **Hugging Face auth and richer cards**: a Hub token for gated/private repos,
     README rendering, and model-card images from the repo itself.
 
 ## Rules

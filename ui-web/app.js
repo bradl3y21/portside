@@ -715,6 +715,7 @@
   const teamConflict = $("#team-conflict");
   const teamConflictBody = $("#team-conflict-body");
   const teamConflictStatus = $("#team-conflict-status");
+  const teamConflictFiles = $("#team-conflict-files");
   const teamPause = $("#team-pause");
   const teamResume = $("#team-resume");
   const teamTasks = $("#team-tasks");
@@ -947,11 +948,29 @@
         teamConflictBody.textContent = [
           `task: ${conflict.title || conflict.task} (${conflict.task})`,
           `worktree: ${conflict.path}`,
+          `base commit: ${conflict.head || "(unknown)"}`,
           `files: ${(conflict.files || []).join(", ") || "(none)"}`,
+          conflict.markers ? "markers: written; edit the files, then commit resolved" : "",
           "",
           conflict.error || "",
-        ].join("\n");
+        ]
+          .filter((line, index, lines) => line || lines[index - 1] !== "")
+          .join("\n");
       }
+      if (teamConflictFiles) {
+        teamConflictFiles.replaceChildren();
+        for (const entry of conflict.diff || []) {
+          const details = document.createElement("details");
+          const summary = document.createElement("summary");
+          summary.textContent = entry.file;
+          const pre = document.createElement("pre");
+          pre.textContent = entry.diff || "";
+          details.append(summary, pre);
+          teamConflictFiles.append(details);
+        }
+      }
+    } else if (teamConflictFiles) {
+      teamConflictFiles.replaceChildren();
     }
     if (teamRunStatus) teamRunStatus.textContent = run.status || "unknown";
     if (teamRunProgress) {
@@ -1008,9 +1027,17 @@
       title.textContent = `${task.phase} · ${task.title}`;
       const owner = document.createElement("span");
       owner.className = "task-owner";
+      const secs = task.budget_secs || 0;
+      const tokens = task.budget_tokens || 0;
+      const window =
+        secs || tokens
+          ? ` · ${secs >= 3600 ? `${(secs / 3600).toFixed(1)}h` : `${Math.round(secs / 60)}m`}/${Math.round(
+              tokens / 1000
+            )}k tok`
+          : "";
       owner.textContent = `${task.owner}${task.attempts ? ` · try ${task.attempts}` : ""}${
         task.failure ? ` · ${task.failure}` : ""
-      }`;
+      }${window}`;
       row.append(status, title, owner);
       row.addEventListener("click", () => {
         const member = (state.team || []).find(
@@ -1324,11 +1351,58 @@
       .catch(showError);
   });
 
+  function conflictPrompt(run) {
+    const conflict = run.conflict || {};
+    const files =
+      (conflict.files || []).join(", ") ||
+      (conflict.diff || []).map((entry) => entry.file).join(", ") ||
+      "the conflicted files";
+    return [
+      `The team run "${run.goal}" is blocked on a patch conflict in ${run.workspace}.`,
+      `Task: ${conflict.title || conflict.task}.`,
+      `The main tree has conflict markers in: ${files}.`,
+      "Read those files and resolve every <<<<<<<, =======, >>>>>>> block. Preserve the intent of both sides; do not pick one side blindly.",
+      "Edit the files in the main tree. Do not run git commit or git merge, and do not delete the files.",
+      'When no markers remain, say "ready to commit" so I can press Commit resolved on the Team tab.',
+    ].join("\n");
+  }
+
+  function openConflictPrompt(run) {
+    if (!draft) return;
+    draft.value = conflictPrompt(run);
+    activate("chat");
+    draft.focus();
+    setStatus(
+      "conflict prompt ready",
+      "review it, then send to let the chat model resolve the markers"
+    );
+  }
+
+  function askModelForConflict(run) {
+    if (!run || !run.conflict) return;
+    if (run.conflict.markers) {
+      openConflictPrompt(run);
+      return;
+    }
+    ipc("team_conflict_apply", { id: run.id, strategy: "markers" })
+      .then((d) => {
+        state.teamRun = d.run || state.teamRun;
+        renderTeamRun();
+        renderTeamChrome();
+        openConflictPrompt(state.teamRun || run);
+      })
+      .catch(showError);
+  }
+
   teamConflict?.querySelectorAll("[data-conflict]").forEach((button) => {
     button.addEventListener("click", () => {
       const run = state.teamRun;
       if (!run || !run.conflict) return;
       const action = button.dataset.conflict;
+      if (action === "model") {
+        askModelForConflict(run);
+        return;
+      }
       const call =
         action === "discard"
           ? ipc("team_conflict_discard", { id: run.id })
@@ -1340,7 +1414,7 @@
           state.teamRun = d.run || state.teamRun;
           setStatus(
             d.markers ? "conflict markers written" : "conflict resolved",
-            d.markers ? "resolve the files in the main tree, then press commit resolved" : ""
+            d.detail || (d.commit ? `commit ${d.commit}` : "")
           );
           renderTeamRun();
           renderTeamChrome();
@@ -3473,6 +3547,10 @@
         else input.value = s[key];
       }
     }
+    const teamEdge = $("#team-edge");
+    if (teamEdge && s && s.team_edge_plan !== undefined) {
+      teamEdge.checked = !!s.team_edge_plan;
+    }
   }
 
   function collectSettings() {
@@ -4344,6 +4422,13 @@
     input.addEventListener("change", saveSettingsSoon);
     input.addEventListener("blur", saveSettingsSoon);
   }
+
+  document
+    .querySelector('[data-field="team_edge_plan"]')
+    ?.addEventListener("change", (event) => {
+      const teamEdge = $("#team-edge");
+      if (teamEdge) teamEdge.checked = !!event.target.checked;
+    });
 
   let toastTimer = 0;
   function hideToast() {

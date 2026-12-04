@@ -91,9 +91,11 @@ app restart. The chat `/team` command remains the model-driven path.
   a review `VERDICT: FAIL` adds a fix and another review; `UNKNOWN` adds a
   read-only verification task. Cycle and task budgets bound the loop.
 - Every task has a wall-clock and completion-token budget: writers default to
-  20 min / 30k tokens; research, verify and review to 10 min / 15k. A budget
-  stop returns an explicit `TASK BUDGET REACHED` report (a reviewer gets
-  `VERDICT: UNKNOWN`), never a silent pass.
+  20 min / 30k tokens; research, verify and review to 10 min / 15k. Settings →
+  **Team budgets** overrides those defaults; a task that names its own limit
+  wins, and **long run** multiplies the window by four. The task row shows the
+  effective window. A budget stop returns an explicit `TASK BUDGET REACHED`
+  report (a reviewer gets `VERDICT: UNKNOWN`), never a silent pass.
 - A writer's stall timer only resets when it edits a file the task owns. Editing
   or re-running its own test harness for ten rounds triggers the report nudge;
   the task budgets are the backstop.
@@ -163,10 +165,13 @@ lists.
 The `Edge0 plan` checkbox on a `project` run means: stop the app-owned Tiel
 server, load Edge0 on `e_port`, run the planner there, then stop Edge0 and reload
 Tiel before any writer starts. This frees VRAM instead of keeping both models
-resident.
+resident. Settings → **Edge0 plan by default** pre-checks the box.
 
 - The app must own the current server (use Start/autostart, not an external
   `serve` process).
+- Settings → **auto-start Edge0** controls whether the handoff may load Edge0
+  when no Edge0 server is already healthy on `e_port`. With it off, the handoff
+  uses only an Edge0 server that is already running.
 - A failed Edge0 load restores Tiel and continues with the compact planner on
   Tiel; it does not block the run.
 - If Edge0 was already healthy, the plan uses it; review/writers return to Tiel
@@ -198,22 +203,28 @@ writers use the shared serialized workspace and no commits are created.
 ### Conflict resolution
 
 A `patch_conflict` is not a dead end. The Team tab shows a conflict card with
-the task, kept worktree and files, plus five actions:
+the task, kept worktree, its base commit, the writer's per-file diff and the
+files, plus six actions:
 
 - **take theirs** - resolve every conflicted file with the writer's version;
 - **keep ours** - keep the main tree's version;
 - **write markers** - leave diff3 conflict markers in the main tree and block
   the run so the user or the lead agent can edit the files and then press
   **commit resolved**;
+- **ask model** - write markers if needed, switch to Chat and prefill a
+  resolution prompt for the chat model; the prompt tells it to edit the files
+  without committing, then the user presses **commit resolved**;
 - **commit resolved** - verify there are no unmerged files and no `<<<<<<<`
   markers, commit the resolution, remove the worktree and resume the run;
 - **discard** - remove the worktree and block the run so it can plan different
   work.
 
-The backend always starts with a real `git apply --3way`. Ours/theirs resolve
-per file, then require a clean index before committing; a clean three-way apply
-commits directly. The resolution is a normal `team:` commit, and the resumed
-run continues at the gate. Conflict paths are validated so a card cannot point
+The card opens each file's diff in a collapsed `<details>` block. The backend
+always starts with a real `git apply --3way`. Ours/theirs resolve per file, then
+require a clean index before committing; a clean three-way apply commits
+directly. The resolution is a normal `team:` commit; its short hash is shown in
+the immediate status line and recorded in the task report, and the resumed run
+continues at the gate. Conflict paths are validated so a card cannot point
 outside Portside's worktree folder.
 
 ### Dual review

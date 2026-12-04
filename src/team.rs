@@ -419,6 +419,16 @@ pub struct TeamRun {
     /// the run expected.
     #[serde(default = "default_parallel")]
     pub max_parallel: u32,
+    /// Per-run default task budgets copied from Settings at start/resume.
+    /// Zero falls back to the built-in phase budget.
+    #[serde(default)]
+    pub writer_secs: u64,
+    #[serde(default)]
+    pub writer_tokens: u32,
+    #[serde(default)]
+    pub read_secs: u64,
+    #[serde(default)]
+    pub read_tokens: u32,
     /// Writers run in isolated git worktrees and their patches are applied to
     /// the main tree one at a time. Default false keeps the shared-workspace
     /// path, which needs no clean tree and no commits.
@@ -493,6 +503,10 @@ impl TeamRun {
             debate_reviews: false,
             debate_done: false,
             max_parallel: 1,
+            writer_secs: 0,
+            writer_tokens: 0,
+            read_secs: 0,
+            read_tokens: 0,
             isolate_writers: false,
             board: Vec::new(),
             gate: String::new(),

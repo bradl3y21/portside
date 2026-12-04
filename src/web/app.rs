@@ -1343,6 +1343,12 @@ fn defaults() -> Settings {
         subagent_parallel: "4".into(),
         subagent_auto_slots: true,
         team_parallel: "2".into(),
+        team_writer_secs: "1200".into(),
+        team_writer_tokens: "30000".into(),
+        team_read_secs: "600".into(),
+        team_read_tokens: "15000".into(),
+        team_edge_plan: false,
+        edge_auto_start: false,
         rea_target: String::new(),
         permissions_writes: "allow".into(),
         permissions_shell: "allow".into(),
@@ -1405,6 +1411,18 @@ fn with_defaults(mut s: Settings) -> Settings {
     }
     if s.team_parallel.trim().is_empty() {
         s.team_parallel = d.team_parallel;
+    }
+    if s.team_writer_secs.trim().is_empty() {
+        s.team_writer_secs = d.team_writer_secs;
+    }
+    if s.team_writer_tokens.trim().is_empty() {
+        s.team_writer_tokens = d.team_writer_tokens;
+    }
+    if s.team_read_secs.trim().is_empty() {
+        s.team_read_secs = d.team_read_secs;
+    }
+    if s.team_read_tokens.trim().is_empty() {
+        s.team_read_tokens = d.team_read_tokens;
     }
     s.permissions_writes = project_config::normalize_policy(&s.permissions_writes);
     s.permissions_shell = project_config::normalize_policy(&s.permissions_shell);
@@ -1500,6 +1518,24 @@ fn settings_from_json(v: &Value) -> Settings {
     }
     if let Some(x) = get_str(v, "team_parallel") {
         s.team_parallel = x;
+    }
+    if let Some(x) = get_str(v, "team_writer_secs") {
+        s.team_writer_secs = x;
+    }
+    if let Some(x) = get_str(v, "team_writer_tokens") {
+        s.team_writer_tokens = x;
+    }
+    if let Some(x) = get_str(v, "team_read_secs") {
+        s.team_read_secs = x;
+    }
+    if let Some(x) = get_str(v, "team_read_tokens") {
+        s.team_read_tokens = x;
+    }
+    if let Some(x) = v.get("team_edge_plan").and_then(|x| x.as_bool()) {
+        s.team_edge_plan = x;
+    }
+    if let Some(x) = v.get("edge_auto_start").and_then(|x| x.as_bool()) {
+        s.edge_auto_start = x;
     }
     if let Some(x) = get_str(v, "rea_target") {
         s.rea_target = x;
@@ -4509,6 +4545,68 @@ fn team_conflict_worktree(task: &team::TeamTask) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The writer's staged worktree diff, split per file for the conflict card.
+/// One git call, capped in both per-file and total size.
+fn conflict_diffs(worktree: &Path) -> Vec<Value> {
+    const MAX_FILES: usize = 8;
+    const MAX_FILE_CHARS: usize = 4000;
+    const MAX_TOTAL_CHARS: usize = 12000;
+    let mut out = Vec::new();
+    let Ok(diff) = git_output(
+        worktree,
+        &["diff", "--cached", "--no-color", "--unified=2", "HEAD"],
+    ) else {
+        return out;
+    };
+    if !diff.status.success() {
+        return out;
+    }
+    let text = String::from_utf8_lossy(&diff.stdout);
+    let mut chunks: Vec<(String, String)> = Vec::new();
+    let mut current: Option<(String, String)> = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git a/") {
+            if let Some((file, body)) = current.take() {
+                chunks.push((file, body));
+            }
+            let file = rest
+                .split_once(" b/")
+                .map(|(path, _)| path)
+                .unwrap_or("unknown");
+            current = Some((file.to_string(), format!("{line}\n")));
+        } else if let Some((_, body)) = current.as_mut() {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    if let Some((file, body)) = current.take() {
+        chunks.push((file, body));
+    }
+    let mut total = 0usize;
+    for (file, body) in chunks.into_iter().take(MAX_FILES) {
+        let room = MAX_TOTAL_CHARS.saturating_sub(total);
+        if room == 0 {
+            break;
+        }
+        let capped = head_chars(body.trim_end(), room.min(MAX_FILE_CHARS));
+        if capped.is_empty() {
+            continue;
+        }
+        total += capped.len();
+        out.push(json!({ "file": file, "diff": capped }));
+    }
+    out
+}
+
+fn conflict_head(worktree: &Path) -> String {
+    git_output(worktree, &["rev-parse", "--short", "HEAD"])
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|hash| !hash.is_empty())
+        .unwrap_or_default()
+}
+
 fn commit_conflict_resolution(
     project: &str,
     chat: &str,
@@ -5628,11 +5726,28 @@ fn team_run_json(run: &team::TeamRun) -> Value {
         .find(|task| task.failure_code() == "patch_conflict")
         .and_then(|task| {
             let path = team_conflict_worktree(task)?;
+            let worktree = Path::new(&path);
+            let diffs = conflict_diffs(worktree);
+            let files = if task.files.is_empty() {
+                diffs
+                    .iter()
+                    .filter_map(|entry| entry.get("file").and_then(|v| v.as_str()))
+                    .map(str::to_string)
+                    .collect()
+            } else {
+                task.files.clone()
+            };
             Some(json!({
                 "task": task.id,
                 "title": task.title,
                 "path": path,
-                "files": task.files,
+                "files": files,
+                "head": conflict_head(worktree),
+                "diff": diffs,
+                "markers": task
+                    .evidence
+                    .iter()
+                    .any(|entry| entry.starts_with("conflict markers:")),
                 "error": truncate_for_model(task.report.trim(), 2000),
             }))
         });
@@ -7280,7 +7395,26 @@ fn team_endpoint(
 }
 
 fn team_task_budget(run: &team::TeamRun, task: &team::TeamTask) -> (u64, u32) {
-    let (mut secs, mut tokens) = task.budget();
+    let (phase_secs, phase_tokens) = task.budget();
+    let (default_secs, default_tokens) = if task.is_writer() {
+        (run.writer_secs, run.writer_tokens)
+    } else {
+        (run.read_secs, run.read_tokens)
+    };
+    let mut secs = if task.max_secs > 0 {
+        task.max_secs
+    } else if default_secs > 0 {
+        default_secs
+    } else {
+        phase_secs
+    };
+    let mut tokens = if task.max_tokens > 0 {
+        task.max_tokens
+    } else if default_tokens > 0 {
+        default_tokens
+    } else {
+        phase_tokens
+    };
     if task.id == "plan" && run.plan_with_edge0 {
         // Edge0's thinking pass is slow; give the one Edge0 planner a longer
         // window than a normal research task.
@@ -14130,7 +14264,8 @@ impl App {
         let can_handoff = !self.is_edge0
             && self.child.is_some()
             && edge_model.is_some()
-            && edge_target_port.is_some();
+            && edge_target_port.is_some()
+            && (self.settings.edge_auto_start || edge_port.is_some());
         Ok(TeamRunContext {
             proxy,
             port: self.port,
@@ -17232,7 +17367,7 @@ impl App {
                 let edge_plan = args
                     .get("edge_plan")
                     .and_then(|x| x.as_bool())
-                    .unwrap_or(false);
+                    .unwrap_or(self.settings.team_edge_plan);
                 let long_run = args
                     .get("long_run")
                     .and_then(|x| x.as_bool())
@@ -17290,6 +17425,12 @@ impl App {
                     run.last_error =
                         "isolated worktrees need a clean git tree; using shared writers".into();
                 }
+                let (writer_secs, writer_tokens) = self.settings.team_writer_budget();
+                let (read_secs, read_tokens) = self.settings.team_read_budget();
+                run.writer_secs = writer_secs;
+                run.writer_tokens = writer_tokens;
+                run.read_secs = read_secs;
+                run.read_tokens = read_tokens;
                 run.start();
                 run.long_run = long_run;
                 if long_run {
@@ -17489,6 +17630,12 @@ impl App {
                 run.recover();
                 run.status = team::RunStatus::Running;
                 run.last_error.clear();
+                let (writer_secs, writer_tokens) = self.settings.team_writer_budget();
+                let (read_secs, read_tokens) = self.settings.team_read_budget();
+                run.writer_secs = writer_secs;
+                run.writer_tokens = writer_tokens;
+                run.read_secs = read_secs;
+                run.read_tokens = read_tokens;
                 team::save(&run)?;
                 let live = team_controls().lock().unwrap().contains_key(&run.id);
                 if live {
@@ -17619,10 +17766,12 @@ impl App {
                         data: json!({
                             "run": team_run_json(&run),
                             "markers": true,
+                            "detail": note,
                         }),
                         events: Vec::new(),
                     });
                 }
+                let commit = conflict_head(ws.root());
                 if let Some(member) = run.task_mut(&task.id) {
                     member.status = team::TaskStatus::Done;
                     member.report = format!("conflict resolved ({strategy}): {note}");
@@ -17647,7 +17796,11 @@ impl App {
                 ctx.max_parallel = parallel as usize;
                 let run = start_team_runner(ctx, run)?;
                 Ok(Reply {
-                    data: json!({ "run": team_run_json(&run) }),
+                    data: json!({
+                        "run": team_run_json(&run),
+                        "commit": commit,
+                        "detail": note,
+                    }),
                     events: Vec::new(),
                 })
             }
@@ -17680,6 +17833,7 @@ impl App {
                     Path::new(&worktree),
                     &task.title,
                 )?;
+                let commit = conflict_head(ws.root());
                 if let Some(member) = run.task_mut(&task.id) {
                     member.status = team::TaskStatus::Done;
                     member.report = format!("conflict markers resolved: {note}");
@@ -17704,7 +17858,11 @@ impl App {
                 ctx.max_parallel = parallel as usize;
                 let run = start_team_runner(ctx, run)?;
                 Ok(Reply {
-                    data: json!({ "run": team_run_json(&run) }),
+                    data: json!({
+                        "run": team_run_json(&run),
+                        "commit": commit,
+                        "detail": note,
+                    }),
                     events: Vec::new(),
                 })
             }
@@ -19733,6 +19891,27 @@ mod context_tests {
     }
 
     #[test]
+    fn run_budget_defaults_apply_to_tasks_without_their_own_limits() {
+        let mut run = team::TeamRun::new("p-team", "c-team", "goal", "web", "C:\\work");
+        run.writer_secs = 900;
+        run.writer_tokens = 42_000;
+        run.read_secs = 300;
+        run.read_tokens = 12_000;
+        let writer = run.tasks.iter().find(|task| task.id == "implement").unwrap();
+        assert_eq!(team_task_budget(&run, writer), (900, 42_000));
+        let review = run
+            .tasks
+            .iter()
+            .find(|task| task.phase == team::Phase::Review)
+            .unwrap();
+        assert_eq!(team_task_budget(&run, review), (300, 12_000));
+        let mut explicit = writer.clone();
+        explicit.max_secs = 2400;
+        explicit.max_tokens = 60_000;
+        assert_eq!(team_task_budget(&run, &explicit), (2400, 60_000));
+    }
+
+    #[test]
     fn long_run_multiplies_task_budgets() {
         let mut run = team::TeamRun::new("p-team", "c-team", "goal", "web", "C:\\work");
         let writer = run.tasks.iter().find(|task| task.id == "implement").unwrap();
@@ -21354,5 +21533,59 @@ mod workspace_merge_tests {
         let merge_head = git_output(&parent, &["rev-parse", "--verify", "MERGE_HEAD"]).unwrap();
         assert!(!merge_head.status.success());
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod conflict_card_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = git_output(dir, args).unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn a_writer_diff_is_split_per_file_for_the_conflict_card() {
+        let dir = std::env::temp_dir().join(format!(
+            "portside-conflict-diff-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init"]);
+        git(&dir, &["config", "user.email", "test@example.com"]);
+        git(&dir, &["config", "user.name", "Portside Test"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "two\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-m", "base"]);
+        std::fs::write(dir.join("a.txt"), "one changed\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "two changed\n").unwrap();
+        git(&dir, &["add", "."]);
+
+        let diffs = conflict_diffs(&dir);
+        assert_eq!(diffs.len(), 2);
+        let files: Vec<&str> = diffs
+            .iter()
+            .filter_map(|entry| entry.get("file").and_then(|v| v.as_str()))
+            .collect();
+        assert!(files.contains(&"a.txt"));
+        assert!(files.contains(&"b.txt"));
+        let a = diffs
+            .iter()
+            .find(|entry| entry.get("file").and_then(|v| v.as_str()) == Some("a.txt"))
+            .unwrap();
+        assert!(a
+            .get("diff")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .contains("+one changed"));
+        assert!(!conflict_head(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -303,13 +303,12 @@ and renders durable state; it does not depend on a model turn being open.
 
 ## Next
 
-- **Worktree conflict UX**: a three-way conflict currently blocks the run and
-  keeps the worktree. Add a resolution/apply view and a retry step.
-- **Budget controls**: expose per-task time/token limits in Settings and show
-  remaining budget on the task card.
+- **Remaining budget**: the task row shows the configured window; add elapsed
+  time and consumed tokens so the remaining budget is visible live.
 - **Planner refinement**: ownership checks across replans and a larger graph
   beyond one planner pass.
-- **Mixed-model settings**: an explicit Edge0 team toggle/port and auto-start
-  instead of discovering a pack and requiring an app-owned server.
+- **Model-assisted conflict resolution**: the card can prefill a resolution
+  prompt and write markers; a future pass can let the run request it directly
+  and verify the result before the commit.
 - **Token/cost budget**, auto-start on login, and a notification policy for
   multi-day runs.

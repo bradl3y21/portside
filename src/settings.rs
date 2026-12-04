@@ -71,6 +71,23 @@ pub struct Settings {
     /// starts with one slot so it keeps the full context window.
     #[serde(default = "default_team_parallel")]
     pub team_parallel: String,
+    /// Per-task wall-clock and completion-token limits, used when a task does
+    /// not carry its own values. Writers get more room than read-only roles.
+    #[serde(default = "default_team_writer_secs")]
+    pub team_writer_secs: String,
+    #[serde(default = "default_team_writer_tokens")]
+    pub team_writer_tokens: String,
+    #[serde(default = "default_team_read_secs")]
+    pub team_read_secs: String,
+    #[serde(default = "default_team_read_tokens")]
+    pub team_read_tokens: String,
+    /// Pre-check the Team form's Edge0 planning handoff for project runs.
+    #[serde(default)]
+    pub team_edge_plan: bool,
+    /// Let the handoff start Edge0 when it is not already running. Off means
+    /// the plan uses only an Edge0 server that is already healthy.
+    #[serde(default)]
+    pub edge_auto_start: bool,
     /// Preferred target for the REA reverse-engineering server. Empty means
     /// the user names the target in the prompt.
     #[serde(default)]
@@ -107,6 +124,36 @@ fn default_team_parallel() -> String {
     "2".into()
 }
 
+fn default_team_writer_secs() -> String {
+    "1200".into()
+}
+
+fn default_team_writer_tokens() -> String {
+    "30000".into()
+}
+
+fn default_team_read_secs() -> String {
+    "600".into()
+}
+
+fn default_team_read_tokens() -> String {
+    "15000".into()
+}
+
+fn budget_pair(raw_secs: &str, raw_tokens: &str, secs: u64, tokens: u32) -> (u64, u32) {
+    let secs = raw_secs
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(secs)
+        .clamp(60, 24 * 60 * 60);
+    let tokens = raw_tokens
+        .trim()
+        .parse::<u32>()
+        .unwrap_or(tokens)
+        .clamp(1_000, 1_000_000);
+    (secs, tokens)
+}
+
 impl Settings {
     /// Clamp the UI string to a safe worker count. A missing or malformed
     /// value falls back to four, which is useful on a multi-slot server and
@@ -139,6 +186,21 @@ impl Settings {
             .parse::<u32>()
             .unwrap_or(2)
             .clamp(1, 4)
+    }
+
+    /// Default wall-clock and completion-token window for a writer task.
+    pub fn team_writer_budget(&self) -> (u64, u32) {
+        budget_pair(
+            &self.team_writer_secs,
+            &self.team_writer_tokens,
+            1200,
+            30_000,
+        )
+    }
+
+    /// Default window for research, verification and review tasks.
+    pub fn team_read_budget(&self) -> (u64, u32) {
+        budget_pair(&self.team_read_secs, &self.team_read_tokens, 600, 15_000)
     }
 }
 
@@ -206,6 +268,42 @@ mod tests {
         assert_eq!(s.subagent_limit(), 4);
         let s = parse(r#"{"subagent_auto_slots": false, "subagent_parallel": "3"}"#).unwrap();
         assert_eq!(s.subagent_limit_for(Some(8)), 3);
+    }
+
+    #[test]
+    fn team_budgets_default_and_clamp() {
+        let s = parse("{}").unwrap();
+        assert_eq!(s.team_writer_budget(), (1200, 30_000));
+        assert_eq!(s.team_read_budget(), (600, 15_000));
+        let s = parse(
+            r#"{"team_writer_secs":"900","team_writer_tokens":"42000",
+                "team_read_secs":"300","team_read_tokens":"12000"}"#,
+        )
+        .unwrap();
+        assert_eq!(s.team_writer_budget(), (900, 42_000));
+        assert_eq!(s.team_read_budget(), (300, 12_000));
+        let s = parse(
+            r#"{"team_writer_secs":"1","team_writer_tokens":"1",
+                "team_read_secs":"999999","team_read_tokens":"99999999"}"#,
+        )
+        .unwrap();
+        assert_eq!(s.team_writer_budget(), (60, 1_000));
+        assert_eq!(s.team_read_budget(), (86_400, 1_000_000));
+        let s = parse(
+            r#"{"team_writer_secs":"junk","team_writer_tokens":"junk"}"#,
+        )
+        .unwrap();
+        assert_eq!(s.team_writer_budget(), (1200, 30_000));
+    }
+
+    #[test]
+    fn edge_plan_and_auto_start_default_off() {
+        let s = parse("{}").unwrap();
+        assert!(!s.team_edge_plan);
+        assert!(!s.edge_auto_start);
+        let s = parse(r#"{"team_edge_plan":true,"edge_auto_start":true}"#).unwrap();
+        assert!(s.team_edge_plan);
+        assert!(s.edge_auto_start);
     }
 
     #[test]
