@@ -4199,6 +4199,101 @@ fn create_project_workspace(root: &Path, name: &str) -> Result<(PathBuf, String)
     Ok((path, branch))
 }
 
+#[derive(Debug)]
+struct WorkspaceMerge {
+    merged: bool,
+    commit: String,
+}
+
+/// Merge a workspace branch into its parent. Both trees must be clean.
+/// Conflicts and failed commits abort the merge instead of leaving the parent
+/// mid-merge; an already-merged branch reports `merged: false`.
+fn merge_workspace_into_parent(
+    workspace: &Path,
+    parent_root: &Path,
+    branch: &str,
+    name: &str,
+) -> Result<WorkspaceMerge, String> {
+    if !workspace.is_dir() {
+        return Err("the workspace worktree no longer exists".into());
+    }
+    let dirty = git_output(workspace, &["status", "--porcelain"])?;
+    if !dirty.status.success() {
+        return Err(format!(
+            "could not inspect the workspace: {}",
+            String::from_utf8_lossy(&dirty.stderr).trim()
+        ));
+    }
+    if !String::from_utf8_lossy(&dirty.stdout).trim().is_empty() {
+        return Err(
+            "commit or discard the workspace changes before merging into the parent".into(),
+        );
+    }
+    let parent_dirty = git_output(parent_root, &["status", "--porcelain"])?;
+    if !parent_dirty.status.success() {
+        return Err(format!(
+            "could not inspect the parent project: {}",
+            String::from_utf8_lossy(&parent_dirty.stderr).trim()
+        ));
+    }
+    if !String::from_utf8_lossy(&parent_dirty.stdout)
+        .trim()
+        .is_empty()
+    {
+        return Err(
+            "commit or discard the parent project changes before merging a workspace".into(),
+        );
+    }
+    let merge = git_output(
+        parent_root,
+        &["merge", "--no-ff", "--no-commit", branch],
+    )?;
+    if !merge.status.success() {
+        let _ = git_output(parent_root, &["merge", "--abort"]);
+        return Err(format!(
+            "workspace merge failed and was aborted: {}",
+            String::from_utf8_lossy(&merge.stderr).trim()
+        ));
+    }
+    let merge_head = git_output(parent_root, &["rev-parse", "--verify", "MERGE_HEAD"])?;
+    if !merge_head.status.success() {
+        return Ok(WorkspaceMerge {
+            merged: false,
+            commit: String::new(),
+        });
+    }
+    let message = format!("Merge workspace {name}");
+    let commit = git_output(
+        parent_root,
+        &[
+            "-c",
+            "user.name=Portside",
+            "-c",
+            "user.email=portside@local",
+            "commit",
+            "-m",
+            message.as_str(),
+            "--no-verify",
+        ],
+    )?;
+    if !commit.status.success() {
+        let _ = git_output(parent_root, &["merge", "--abort"]);
+        return Err(format!(
+            "workspace merge commit failed and was aborted: {}",
+            String::from_utf8_lossy(&commit.stderr).trim()
+        ));
+    }
+    let hash = git_output(parent_root, &["rev-parse", "--short", "HEAD"])
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .unwrap_or_else(|| "(unknown)".into());
+    Ok(WorkspaceMerge {
+        merged: true,
+        commit: hash,
+    })
+}
+
 fn checked_worktree(project: &str, chat: &str, id: &str) -> Result<PathBuf, String> {
     let worktree = subagents::get(project, chat, id)
         .map(|c| c.worktree)
@@ -16504,6 +16599,41 @@ impl App {
                 self.switch_project(&project.path)
             }
 
+            "merge_workspace" => {
+                let id = args
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .ok_or("merge_workspace needs a project id")?;
+                let project = projects::find(&self.projects, id)
+                    .cloned()
+                    .ok_or("no such workspace")?;
+                if project.parent.is_empty() || project.branch.trim().is_empty() {
+                    return Err("that project is not a workspace".into());
+                }
+                let parent = projects::find(&self.projects, &project.parent)
+                    .cloned()
+                    .ok_or("the workspace parent project is missing")?;
+                let outcome = merge_workspace_into_parent(
+                    Path::new(&project.path),
+                    Path::new(&parent.path),
+                    &project.branch,
+                    &project.name,
+                )?;
+                Ok(Reply {
+                    data: json!({
+                        "merged": outcome.merged,
+                        "commit": outcome.commit,
+                        "detail": if outcome.merged {
+                            format!("merged {} into {}", project.branch, parent.name)
+                        } else {
+                            "the parent already contains this workspace branch".to_string()
+                        },
+                        "run": self.project_snapshot(),
+                    }),
+                    events: Vec::new(),
+                })
+            }
+
             "remove_workspace" => {
                 let id = args
                     .get("id")
@@ -21085,5 +21215,144 @@ mod guard_tests {
             &allowed
         ));
         assert!(!approval_allowed(&[], &allowed));
+    }
+}
+
+#[cfg(test)]
+mod workspace_merge_tests {
+    use super::*;
+
+    fn temp_root(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "portside-ws-merge-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = git_output(dir, args).unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn repo(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = temp_root(name);
+        let parent = root.join("parent");
+        std::fs::create_dir_all(&parent).unwrap();
+        git(&parent, &["init"]);
+        git(&parent, &["config", "user.email", "test@example.com"]);
+        git(&parent, &["config", "user.name", "Portside Test"]);
+        std::fs::write(parent.join("a.txt"), "one\n").unwrap();
+        git(&parent, &["add", "."]);
+        git(&parent, &["commit", "-m", "base"]);
+        let workspace = root.join("workspace");
+        git(
+            &parent,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "portside/feature",
+                workspace.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        (root, parent, workspace)
+    }
+
+    fn head(dir: &Path) -> String {
+        let out = git_output(dir, &["rev-parse", "HEAD"]).unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn a_clean_workspace_merges_and_commits_as_portside() {
+        let (root, parent, workspace) = repo("clean");
+        std::fs::write(workspace.join("b.txt"), "feature\n").unwrap();
+        git(&workspace, &["add", "."]);
+        git(&workspace, &["commit", "-m", "feature"]);
+
+        let outcome =
+            merge_workspace_into_parent(&workspace, &parent, "portside/feature", "feature")
+                .unwrap();
+        assert!(outcome.merged);
+        assert!(!outcome.commit.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(parent.join("b.txt"))
+                .unwrap()
+                .trim(),
+            "feature"
+        );
+        let subject = git_output(&parent, &["log", "-1", "--pretty=%s"]).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&subject.stdout).trim(),
+            "Merge workspace feature"
+        );
+
+        let before = head(&parent);
+        let again =
+            merge_workspace_into_parent(&workspace, &parent, "portside/feature", "feature")
+                .unwrap();
+        assert!(!again.merged);
+        assert_eq!(before, head(&parent));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_dirty_workspace_blocks_the_merge() {
+        let (root, parent, workspace) = repo("dirty-workspace");
+        std::fs::write(workspace.join("dirty.txt"), "uncommitted").unwrap();
+        let before = head(&parent);
+        let error =
+            merge_workspace_into_parent(&workspace, &parent, "portside/feature", "feature")
+                .unwrap_err();
+        assert!(error.contains("workspace changes"), "{error}");
+        assert_eq!(before, head(&parent));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_dirty_parent_blocks_the_merge() {
+        let (root, parent, workspace) = repo("dirty-parent");
+        std::fs::write(workspace.join("b.txt"), "feature\n").unwrap();
+        git(&workspace, &["add", "."]);
+        git(&workspace, &["commit", "-m", "feature"]);
+        std::fs::write(parent.join("local.txt"), "uncommitted").unwrap();
+        let before = head(&parent);
+        let error =
+            merge_workspace_into_parent(&workspace, &parent, "portside/feature", "feature")
+                .unwrap_err();
+        assert!(error.contains("parent project changes"), "{error}");
+        assert_eq!(before, head(&parent));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_conflict_aborts_and_leaves_the_parent_clean() {
+        let (root, parent, workspace) = repo("conflict");
+        std::fs::write(workspace.join("a.txt"), "theirs\n").unwrap();
+        git(&workspace, &["add", "."]);
+        git(&workspace, &["commit", "-m", "theirs"]);
+        std::fs::write(parent.join("a.txt"), "ours\n").unwrap();
+        git(&parent, &["add", "."]);
+        git(&parent, &["commit", "-m", "ours"]);
+        let before = head(&parent);
+
+        let error =
+            merge_workspace_into_parent(&workspace, &parent, "portside/feature", "feature")
+                .unwrap_err();
+        assert!(error.contains("aborted"), "{error}");
+        assert_eq!(before, head(&parent));
+        let status = git_output(&parent, &["status", "--porcelain"]).unwrap();
+        assert!(String::from_utf8_lossy(&status.stdout).trim().is_empty());
+        let merge_head = git_output(&parent, &["rev-parse", "--verify", "MERGE_HEAD"]).unwrap();
+        assert!(!merge_head.status.success());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

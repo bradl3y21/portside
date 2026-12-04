@@ -223,9 +223,16 @@ block the move.
 A Git project can create a **workspace**: a new worktree under
 `Documents\Portside\workspaces` with its own `portside/<name>` branch, project
 entry and chats. Workspaces show a `↳` marker and a **WORKSPACE** badge with the
-branch. Deleting a workspace removes its worktree; uncommitted changes block the
+branch. When a parent project is active, its workspaces appear in a nested
+`-- workspaces --` section; otherwise they sit under their parent in the project
+list. Deleting a workspace removes its worktree; uncommitted changes block the
 delete instead of being discarded. A workspace cannot create another
 workspace.
+
+The active workspace also has a **merge** action. It merges the workspace branch
+into the parent with a merge commit authored as Portside. Both trees must be
+clean first; a conflict or failed commit aborts the merge and leaves the parent
+untouched. Merging an already-merged branch is a no-op.
 
 Project-level config lives in `.portside.json`: the verification gate, shell and
 write policy, ordered Claude-style permission rules, project instructions, LSP

@@ -5,8 +5,7 @@
 snapshot is `C:\Users\magnu\Documents\Default Project\portside-public`. It does
 not cover The Quiet Reach, Blender, or any game asset work.
 
-Updated 2026-12-04 after team-chat migration and the first project workspace
-(worktree) UI.
+Updated 2026-12-04 after workspace merge/cleanup and the nested workspace list.
 
 Portside is a local Windows client for local models: one small Rust binary and
 the WebView2 runtime Windows already has. It is a coding console with reviewable
@@ -15,14 +14,29 @@ tools, not an IDE.
 ## Current release
 
 - Public repo: `https://github.com/bradl3y21/portside`
-- Latest release: **v0.11.0** â€”
-  `https://github.com/bradl3y21/portside/releases/tag/v0.11.0`
+- Latest release: **v0.12.0** â€”
+  `https://github.com/bradl3y21/portside/releases/tag/v0.12.0`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `bfad937`; public commit: `8310c5b`.
-- `cargo test`: **301 passed, 5 ignored, 0 failed**.
+- Source commit: `PENDING`; public commit: `PENDING`.
+- `cargo test`: **305 passed, 5 ignored, 0 failed**.
 - Context engine: **v2, 23 Python tests passed**.
-- Binary: **14,751,744 bytes (14.07 MiB)** of a **30 MB** budget.
-- Installer: **5,263,869 bytes**.
+- Binary: **14,760,448 bytes (14.08 MiB)** of a **30 MB** budget.
+- Installer: **5,266,694 bytes**.
+
+## What changed in v0.12.0
+
+- **Workspace merge.** The active workspace has a **merge** action that merges
+  its `portside/<name>` branch into the parent project with a `--no-ff` merge
+  commit authored as Portside.
+- Both the workspace and the parent must be clean. A conflict or failed commit
+  aborts the merge, leaving no `MERGE_HEAD` or conflict markers behind. Merging
+  an already-merged branch is a no-op.
+- **Nested workspace list.** When a parent project is active, its workspaces
+  appear in a separate `-- workspaces --` section. Under any other project they
+  stay nested beneath their parent with a `↳` marker.
+- Merging was verified through the UI with a disposable Git repo, and new tests
+  cover a clean merge plus commit, an already-merged no-op, dirty workspace,
+  dirty parent, and conflict abort.
 
 ## What changed in v0.11.0
 
@@ -386,9 +400,9 @@ opens the Browser / Files / Network split pane.
 
 ## Size and tests
 
-- Binary: **14,751,744 bytes (14.07 MiB)** of a **30 MB** budget.
-- Installer: **5,263,869 bytes**.
-- `cargo test`: **301 passed, 5 ignored, 0 failed** (2026-12-04).
+- Binary: **14,760,448 bytes (14.08 MiB)** of a **30 MB** budget.
+- Installer: **5,266,694 bytes**.
+- `cargo test`: **305 passed, 5 ignored, 0 failed** (2026-12-04).
 - Context engine: **v2, 23 Python tests passed**.
 
 ## Private publishing
@@ -434,7 +448,7 @@ bundle a model. Setup and troubleshooting: `docs/INSTALL.md`.
 
 The engine release is `engine-v0.1.0` in `llama-moe-tier`: the CUDA asset
 bundles the CUDA 13.5 runtime and was verified on an RTX 5080; the CPU asset is
-the fallback. The client installer release is `v0.11.0`. The public snapshot was
+the fallback. The client installer release is `v0.12.0`. The public snapshot was
 verified with a fresh clone plus `cargo check`, and the no-gh/no-git install
 path was verified with HTTP zip downloads.
 
@@ -535,7 +549,9 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
   entries are forgotten at startup without deleting folders or chats. A normal
   chat can move to another project with its transcript and sidecars; a finished
   team chat moves its run and ledger too. Git projects can create a child
-  worktree **workspace** with its own branch and chats.
+  worktree **workspace** with its own branch and chats; active workspaces nest
+  in a `-- workspaces --` list and can merge back into the parent when both
+  trees are clean.
 - Project context: `AGENTS.md`, `.portside/rules/*.md` and skills from
   `.portside`/`.claude`/`.agents`; skill bodies load on demand through
   `skill(name)`. See `docs/HARNESS.md`.

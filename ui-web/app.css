@@ -2251,7 +2251,8 @@ body.is-dragging #pane, body.is-dragging #pane * { cursor: copy; }
 .project-current-actions .ghost:hover { color: var(--text-secondary); background: var(--hover); }
 .project-current-actions .ghost:disabled { opacity: 0.35; }
 
-.projects {
+.projects,
+.workspaces {
   flex: 0 0 auto;
   max-height: 88px;
   overflow-y: auto;
@@ -2260,6 +2261,14 @@ body.is-dragging #pane, body.is-dragging #pane * { cursor: copy; }
   flex-direction: column;
   gap: 2px;
 }
+
+.projects .project-child {
+  padding-left: 18px;
+  font-size: 11px;
+  color: var(--muted-strong);
+}
+
+.projects .project-child:hover { color: var(--text-secondary); }
 
 .projects .ghost {
   height: 28px;

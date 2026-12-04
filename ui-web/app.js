@@ -2784,7 +2784,13 @@
     const pinButton = $("#project-pin");
     if (pinButton) {
       pinButton.disabled = !active;
+      pinButton.hidden = !active || !!active.parent;
       pinButton.textContent = active && active.pinned ? "unpin" : "pin";
+    }
+    const mergeButton = $("#project-merge");
+    if (mergeButton) {
+      mergeButton.disabled = !active || !active.parent;
+      mergeButton.hidden = !active || !active.parent;
     }
     const removeButton = $("#project-remove");
     if (removeButton) {
@@ -2795,18 +2801,12 @@
         : "Remove from the list; the folder is kept";
       removeButton.textContent = active && active.parent ? "delete" : "remove";
     }
-    const others = state.projects.filter((project) => project.id !== state.project);
-    const title = $("#projects-title");
-    if (title) title.hidden = !others.length;
-    const box = $("#projects");
-    box.replaceChildren();
-    box.hidden = !others.length;
-    if (!others.length) return;
-    for (const project of others) {
+    const addProjectButton = (box, project, child = false) => {
       const button = document.createElement("button");
-      button.className = "ghost";
-      const marker = project.parent ? "  ↳" : project.default ? "  *" : project.pinned ? "  ^" : "";
-      button.textContent = project.name + marker;
+      button.className = "ghost" + (child ? " project-child" : "");
+      const prefix = child ? "↳ " : "";
+      const suffix = project.default ? " *" : project.pinned ? " ^" : "";
+      button.textContent = prefix + project.name + suffix;
       button.title =
         project.path +
         (project.parent
@@ -2818,7 +2818,42 @@
               : "");
       button.addEventListener("click", () => openProject(project.id));
       box.append(button);
+    };
+
+    const activeChildren = state.projects.filter(
+      (project) => project.id !== state.project && project.parent === state.project
+    );
+    const workspacesTitle = $("#workspaces-title");
+    const workspacesBox = $("#workspaces");
+    if (workspacesTitle) workspacesTitle.hidden = !activeChildren.length;
+    if (workspacesBox) {
+      workspacesBox.hidden = !activeChildren.length;
+      workspacesBox.replaceChildren();
+      for (const child of activeChildren) addProjectButton(workspacesBox, child, true);
     }
+
+    const top = state.projects.filter(
+      (project) => project.id !== state.project && !project.parent
+    );
+    const known = new Set(state.projects.map((project) => project.id));
+    const orphaned = state.projects.filter(
+      (project) =>
+        project.id !== state.project && project.parent && !known.has(project.parent)
+    );
+    const title = $("#projects-title");
+    if (title) title.hidden = !top.length && !orphaned.length;
+    const box = $("#projects");
+    box.replaceChildren();
+    box.hidden = !top.length && !orphaned.length;
+    for (const project of top) {
+      addProjectButton(box, project);
+      for (const child of state.projects) {
+        if (child.id !== state.project && child.parent === project.id) {
+          addProjectButton(box, child, true);
+        }
+      }
+    }
+    for (const project of orphaned) addProjectButton(box, project);
   }
 
   function applyProject(d) {
@@ -4133,6 +4168,29 @@
       .catch(showError);
   }
 
+  function mergeWorkspace() {
+    const project = state.projects.find((item) => item.id === state.project);
+    if (!project || !project.parent) return;
+    const parent = state.projects.find((item) => item.id === project.parent);
+    const target = parent ? parent.name : "its parent";
+    if (
+      !confirm(
+        `Merge ${project.branch || "this workspace"} into ${target}?\n\nBoth worktrees must be clean; conflicts are aborted.`
+      )
+    ) {
+      return;
+    }
+    ipc("merge_workspace", { id: project.id })
+      .then((d) => {
+        if (d.run) applyProject(d.run);
+        setStatus(
+          d.merged ? "workspace merged" : "workspace already merged",
+          d.detail || (d.commit ? `commit ${d.commit}` : "")
+        );
+      })
+      .catch(showError);
+  }
+
   function removeProject() {
     const project = state.projects.find((item) => item.id === state.project);
     if (!project || project.default) return;
@@ -4175,6 +4233,7 @@
   $("#project-new-chat")?.addEventListener("click", newChatInProject);
   $("#project-default")?.addEventListener("click", setDefaultProject);
   $("#project-pin")?.addEventListener("click", togglePinProject);
+  $("#project-merge")?.addEventListener("click", mergeWorkspace);
   $("#project-remove")?.addEventListener("click", removeProject);
   $("#open-project").addEventListener("click", pickProject);
   $("#settings-open-project").addEventListener("click", pickProject);
