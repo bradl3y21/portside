@@ -18,7 +18,7 @@ tools, not an IDE.
 - Latest release: **v0.8.1** â€”
   `https://github.com/bradl3y21/portside/releases/tag/v0.8.1`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commits: `PENDING`; public commit: `PENDING`.
+- Source commit: `d0eac12`; public commit: `2d3a368`.
 - `cargo test`: **289 passed, 5 ignored, 0 failed**.
 - Context engine: **v2, 23 Python tests passed**.
 - Binary: **14,548,480 bytes (13.87 MiB)** of a **30 MB** budget.
@@ -366,6 +366,8 @@ path was verified with HTTP zip downloads.
 
 Public commits (clean snapshot):
 
+- `2d3a368` fix: stabilize the 102k llama server;
+- `0350e6e` docs: record the v0.8.0 public commit;
 - `dbce07d` P2 conflict UI, REA broker/cache, dual review and hidden-test eval;
 - `b401c6a` docs: record the v0.7.0 public commit;
 - `04fe67a` team harness P0/P1, headless runner and v2 context engine;
