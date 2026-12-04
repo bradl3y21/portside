@@ -18,7 +18,7 @@ tools, not an IDE.
 - Latest release: **v0.8.0** â€”
   `https://github.com/bradl3y21/portside/releases/tag/v0.8.0`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `cff73b0`; public commit: `PENDING`.
+- Source commits: `cff73b0` (code), `580eb9d` (docs); public commit: `dbce07d`.
 - `cargo test`: **288 passed, 5 ignored, 0 failed**.
 - Context engine: **v2, 23 Python tests passed**.
 - Binary: **14,548,480 bytes (13.87 MiB)** of a **30 MB** budget.
@@ -346,6 +346,9 @@ path was verified with HTTP zip downloads.
 
 Public commits (clean snapshot):
 
+- `dbce07d` P2 conflict UI, REA broker/cache, dual review and hidden-test eval;
+- `b401c6a` docs: record the v0.7.0 public commit;
+- `04fe67a` team harness P0/P1, headless runner and v2 context engine;
 - `4616cac` run team writers in parallel with server slots;
 - `b0d67df` docs: record the team summary release;
 - `77804d8` long-run team budgets and a durable completion summary;
