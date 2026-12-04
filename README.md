@@ -314,14 +314,17 @@ file and any missing folders. `/plan` separates
 planning from editing. The deterministic harness test suite covers path guards,
 reads, search, line endings, new files, edit validation and diff output; a
 model-quality eval suite is still to come. This is a coding console, not an
-editor: it has no interactive terminal, LSP, or inline completion. Keep a real
-editor open beside it.
+editor: it has no interactive terminal or inline completion. Keep a real editor
+open beside it.
 
 ### Language server (LSP)
 
 Portside lazily starts an external language server for the current workspace.
-The read-only first slice exposes `lsp_status`, `lsp_diagnostics`,
-`lsp_definition`, `lsp_references`, `lsp_hover` and `lsp_symbols`. Servers are
+It exposes `lsp_status`, `lsp_diagnostics`, `lsp_definition`, `lsp_references`,
+`lsp_hover` and `lsp_symbols`, plus gated `lsp_rename`, `lsp_format` and
+`lsp_code_actions`. The edit tools use the normal write policy, one approval
+diff, Python syntax checks and undo records; `preview=true` returns the diff
+without writing. Servers are
 configured in `.portside.json` (`lsp.rust`, `lsp.python`, …) or auto-detected
 from `Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, Gradle,
 `pubspec.yaml` and `CMakeLists.txt`. Nothing is bundled. See `docs/LSP.md`.

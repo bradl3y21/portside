@@ -1019,6 +1019,62 @@ pub fn lsp_tool() -> serde_json::Value {
                     "required": ["query"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "lsp_rename",
+                "description": "Rename the symbol at a 1-based line/column through the language server. Applies the server's workspace edit with the project write policy and undo records. Set preview=true to inspect the diff without writing.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Workspace-relative file"},
+                        "line": {"type": "integer"},
+                        "column": {"type": "integer"},
+                        "new_name": {"type": "string"},
+                        "preview": {"type": "boolean", "description": "Only return the diff"}
+                    },
+                    "required": ["path", "line", "column", "new_name"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "lsp_format",
+                "description": "Format one file through the language server. Applies by default with the project write policy and undo records; preview=true only returns the diff.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "tab_size": {"type": "integer", "description": "Default 4"},
+                        "insert_spaces": {"type": "boolean", "description": "Default true"},
+                        "preview": {"type": "boolean"}
+                    },
+                    "required": ["path"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "lsp_code_actions",
+                "description": "List language-server code actions at a 1-based position or range. Pass apply=true and a 1-based index to apply one that has an edit. Command-only actions are listed but not executed.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "line": {"type": "integer"},
+                        "column": {"type": "integer"},
+                        "end_line": {"type": "integer"},
+                        "end_column": {"type": "integer"},
+                        "apply": {"type": "boolean"},
+                        "index": {"type": "integer"},
+                        "preview": {"type": "boolean"}
+                    },
+                    "required": ["path", "line", "column"]
+                }
+            }
         }
     ])
 }
@@ -2352,7 +2408,7 @@ mod stream_tests {
     }
 
     #[test]
-    fn lsp_tools_cover_the_read_only_surface() {
+    fn lsp_tools_cover_the_surface() {
         let tool = lsp_tool();
         let names: Vec<&str> = tool
             .as_array()
@@ -2367,6 +2423,9 @@ mod stream_tests {
             "lsp_references",
             "lsp_hover",
             "lsp_symbols",
+            "lsp_rename",
+            "lsp_format",
+            "lsp_code_actions",
         ] {
             assert!(names.contains(&required), "missing {required}: {names:?}");
         }

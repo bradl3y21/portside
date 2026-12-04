@@ -2896,7 +2896,7 @@ fn is_write_tool(name: &str) -> bool {
     matches!(
         name,
         "create_file" | "apply_patch" | "apply_patches" | "write" | "edit" | "blender_export"
-            | "mobile_clear" | "mobile_shell"
+            | "mobile_clear" | "mobile_shell" | "lsp_rename" | "lsp_format"
     )
 }
 
@@ -3337,6 +3337,8 @@ pub(crate) fn model_tool_result(name: &str, text: &str) -> String {
         "lsp_diagnostics" => 10_000,
         "lsp_definition" | "lsp_references" | "lsp_hover" => 6000,
         "lsp_symbols" => 8000,
+        "lsp_rename" | "lsp_format" => 12_000,
+        "lsp_code_actions" => 12_000,
         "process_start" => 3000,
         "process_logs" => 8000,
         "process_stop" | "process_list" => 4000,
@@ -8628,6 +8630,124 @@ fn unified_diff(path: &str, old: &str, new: &str) -> String {
         .to_string()
 }
 
+/// Apply an LSP WorkspaceEdit through the normal review path: project write
+/// policy, one approval for the whole edit, Python syntax check, undo records
+/// and a diff in the result. The language server never writes files itself.
+fn apply_lsp_edit(
+    ws: &Workspace,
+    proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
+    session: &Arc<Mutex<HashSet<String>>>,
+    permissions: &Permissions,
+    edit: &Value,
+    label: &str,
+) -> String {
+    let files = match lsp::workspace_edit_files(ws.root(), edit) {
+        Ok(files) => files,
+        Err(e) => return format!("{label} failed: {e}"),
+    };
+    if files.is_empty() {
+        return format!("{label}: no edits");
+    }
+    let mut prepared = Vec::new();
+    for file in files {
+        match ws.document(&file.rel) {
+            Ok(doc) => prepared.push((file, doc)),
+            Err(e) => return format!("{label} failed: {e}"),
+        }
+    }
+    let mut diff = String::new();
+    for (file, _) in &prepared {
+        diff.push_str(&unified_diff(&file.rel, &file.old, &file.new));
+    }
+    let diff = head_chars(&diff, 12_000);
+    for (file, _) in &prepared {
+        if project_config::writes_policy_for(permissions, &file.rel) == Policy::Deny {
+            return format!(
+                "{label} denied by project policy for {}; no file was written",
+                file.rel
+            );
+        }
+    }
+    let needs_approval = prepared
+        .iter()
+        .any(|(file, _)| project_config::writes_policy_for(permissions, &file.rel) == Policy::Ask);
+    if needs_approval {
+        let keys: Vec<String> = prepared
+            .iter()
+            .map(|(file, _)| format!("edit:{}", file.rel))
+            .collect();
+        let title = format!("Apply {}", head_chars(label, 100));
+        if !approve(proxy, session, &keys, &title, &diff) {
+            return format!("{label} rejected by the user; no file was written");
+        }
+    }
+    for (file, _) in &prepared {
+        let warnings = python_sensor(&file.path, &file.new);
+        if warnings.contains("syntax check failed") {
+            return format!(
+                "{label} rejected: Python syntax check failed for {}; no file was written.\n{warnings}",
+                file.rel
+            );
+        }
+    }
+    let mut written: Vec<usize> = Vec::new();
+    for (index, (file, doc)) in prepared.iter().enumerate() {
+        let body = if doc.crlf {
+            file.new.replace('\n', "\r\n")
+        } else {
+            file.new.clone()
+        };
+        if let Err(e) = fs::write(&file.path, body.as_bytes()) {
+            for previous in written.iter().rev() {
+                let (file, doc) = &prepared[*previous];
+                let _ = fs::write(&file.path, doc.text.as_bytes());
+            }
+            return format!(
+                "{label} write failed on {}: {e}; earlier files were restored",
+                file.rel
+            );
+        }
+        written.push(index);
+    }
+    let mut total_edits = 0usize;
+    for (file, doc) in &prepared {
+        total_edits += file.edits;
+        let hash = workspace::hash_file(&file.path).unwrap_or_default();
+        let mut undo = UndoEdit {
+            id: String::new(),
+            path: file.rel.clone(),
+            old: doc.text.clone(),
+            applied_hash: hash,
+            created: false,
+            snapshot: None,
+        };
+        let _ = save_undo(&ws.root_display(), &mut undo);
+        let _ = proxy.send_event(UserEvent::Undo(undo));
+    }
+    format!(
+        "{label} applied to {} file(s), {total_edits} edit(s).\n{diff}",
+        prepared.len()
+    )
+}
+
+fn preview_lsp_edit(ws: &Workspace, edit: &Value, label: &str) -> String {
+    match lsp::workspace_edit_files(ws.root(), edit) {
+        Ok(files) if files.is_empty() => format!("{label}: no edits"),
+        Ok(files) => {
+            let mut diff = String::new();
+            for file in &files {
+                diff.push_str(&unified_diff(&file.rel, &file.old, &file.new));
+            }
+            format!(
+                "{label} preview: {} file(s). Pass apply=true to write it.\n{}",
+                files.len(),
+                head_chars(&diff, 12_000)
+            )
+        }
+        Err(e) => format!("{label} failed: {e}"),
+    }
+}
+
 fn docs_for(index: Option<&docs::DocsIndex>) -> &docs::DocsIndex {
     match index {
         Some(index) => index,
@@ -10453,6 +10573,184 @@ print("EXPORTED", path, len(selected), "objects")
                 .map(|cfg| cfg.lsp)
                 .unwrap_or_default();
             lsp::symbols(ws.root(), query, &config)
+        }
+        "lsp_rename" => {
+            let Some(ws) = workspace else {
+                return "lsp_rename is unavailable: code mode is off or no workspace is set".into();
+            };
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let Ok(file) = ws.file(path) else {
+                return format!("lsp_rename failed: {path} is outside the workspace");
+            };
+            let line = args.get("line").and_then(|v| v.as_u64()).unwrap_or(1);
+            let column = args.get("column").and_then(|v| v.as_u64()).unwrap_or(1);
+            let new_name = args
+                .get("new_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let config = project_config::load(&ws.root_display())
+                .map(|cfg| cfg.lsp)
+                .unwrap_or_default();
+            match lsp::rename(ws.root(), &file, line, column, new_name, &config) {
+                Ok(edit) => {
+                    if args
+                        .get("preview")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        preview_lsp_edit(ws, &edit, "lsp_rename")
+                    } else {
+                        apply_lsp_edit(
+                            ws,
+                            proxy,
+                            session,
+                            permissions,
+                            &edit,
+                            &format!("LSP rename to {}", new_name.trim()),
+                        )
+                    }
+                }
+                Err(e) => format!("lsp_rename failed: {e}"),
+            }
+        }
+        "lsp_format" => {
+            let Some(ws) = workspace else {
+                return "lsp_format is unavailable: code mode is off or no workspace is set".into();
+            };
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let Ok(file) = ws.file(path) else {
+                return format!("lsp_format failed: {path} is outside the workspace");
+            };
+            let tab_size = args.get("tab_size").and_then(|v| v.as_u64()).unwrap_or(4);
+            let insert_spaces = args
+                .get("insert_spaces")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let config = project_config::load(&ws.root_display())
+                .map(|cfg| cfg.lsp)
+                .unwrap_or_default();
+            match lsp::formatting(ws.root(), &file, tab_size, insert_spaces, &config) {
+                Ok(edit) => {
+                    if args
+                        .get("preview")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        preview_lsp_edit(ws, &edit, "lsp_format")
+                    } else {
+                        apply_lsp_edit(ws, proxy, session, permissions, &edit, "LSP format")
+                    }
+                }
+                Err(e) => format!("lsp_format failed: {e}"),
+            }
+        }
+        "lsp_code_actions" => {
+            let Some(ws) = workspace else {
+                return "lsp_code_actions is unavailable: code mode is off or no workspace is set".into();
+            };
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let Ok(file) = ws.file(path) else {
+                return format!("lsp_code_actions failed: {path} is outside the workspace");
+            };
+            let line = args.get("line").and_then(|v| v.as_u64()).unwrap_or(1);
+            let column = args.get("column").and_then(|v| v.as_u64()).unwrap_or(1);
+            let end_line = args.get("end_line").and_then(|v| v.as_u64());
+            let end_column = args.get("end_column").and_then(|v| v.as_u64());
+            let apply = args.get("apply").and_then(|v| v.as_bool()).unwrap_or(false);
+            let config = project_config::load(&ws.root_display())
+                .map(|cfg| cfg.lsp)
+                .unwrap_or_default();
+            if apply {
+                let index = args.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
+                if index == 0 {
+                    return "lsp_code_actions apply needs a 1-based index from the list".into();
+                }
+                return match lsp::code_action_edit(
+                    ws.root(),
+                    &file,
+                    line,
+                    column,
+                    end_line,
+                    end_column,
+                    index as usize,
+                    &config,
+                ) {
+                    Ok((title, edit)) => {
+                        if args
+                            .get("preview")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                        {
+                            preview_lsp_edit(ws, &edit, &format!("LSP code action: {title}"))
+                        } else {
+                            apply_lsp_edit(
+                                ws,
+                                proxy,
+                                session,
+                                permissions,
+                                &edit,
+                                &format!("LSP code action: {title}"),
+                            )
+                        }
+                    }
+                    Err(e) => format!("lsp_code_actions failed: {e}"),
+                };
+            }
+            match lsp::code_actions(
+                ws.root(),
+                &file,
+                line,
+                column,
+                end_line,
+                end_column,
+                &config,
+            ) {
+                Ok(actions) if actions.is_empty() => {
+                    format!("no code actions at {path}:{line}:{column}")
+                }
+                Ok(actions) => {
+                    let mut out = format!(
+                        "code actions at {path}:{line}:{column} ({}):\n",
+                        actions.len()
+                    );
+                    for (index, action) in actions.iter().enumerate() {
+                        let title = action
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("(untitled)");
+                        let kind = action
+                            .get("kind")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let preferred = action
+                            .get("isPreferred")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let editable = action
+                            .get("edit")
+                            .filter(|v| !v.is_null())
+                            .is_some()
+                            || action.get("data").is_some();
+                        out.push_str(&format!(
+                            "{}. {title}{}{}{}\n",
+                            index + 1,
+                            if kind.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" [{kind}]")
+                            },
+                            if preferred { " (preferred)" } else { "" },
+                            if editable {
+                                String::new()
+                            } else {
+                                " (no edit; command actions are not run)".to_string()
+                            }
+                        ));
+                    }
+                    out
+                }
+                Err(e) => format!("lsp_code_actions failed: {e}"),
+            }
         }
         "mobile_info" => {
             let Some(ws) = workspace else {

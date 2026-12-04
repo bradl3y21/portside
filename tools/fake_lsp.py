@@ -75,6 +75,9 @@ while True:
                         "referencesProvider": True,
                         "hoverProvider": True,
                         "workspaceSymbolProvider": True,
+                        "renameProvider": True,
+                        "documentFormattingProvider": True,
+                        "codeActionProvider": True,
                     }
                 },
             }
@@ -156,6 +159,73 @@ while True:
                             },
                         },
                     }
+                ],
+            }
+        )
+    elif method == "textDocument/rename":
+        uri = params["textDocument"]["uri"]
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "changes": {
+                        uri: [
+                            {
+                                "range": {
+                                    "start": {"line": 0, "character": 3},
+                                    "end": {"line": 0, "character": 6},
+                                },
+                                "newText": "renamed",
+                            }
+                        ]
+                    }
+                },
+            }
+        )
+    elif method == "textDocument/formatting":
+        uri = params["textDocument"]["uri"]
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": [
+                    {
+                        "range": {
+                            "start": {"line": 0, "character": 0},
+                            "end": {"line": 0, "character": 0},
+                        },
+                        "newText": "// formatted\n",
+                    }
+                ],
+            }
+        )
+    elif method == "textDocument/codeAction":
+        uri = params["textDocument"]["uri"]
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": [
+                    {
+                        "title": "Add fake header",
+                        "kind": "quickfix",
+                        "isPreferred": True,
+                        "edit": {
+                            "changes": {
+                                uri: [
+                                    {
+                                        "range": {
+                                            "start": {"line": 0, "character": 0},
+                                            "end": {"line": 0, "character": 0},
+                                        },
+                                        "newText": "// header\n",
+                                    }
+                                ]
+                            }
+                        },
+                    },
+                    {"title": "Run fake command", "kind": "quickfix", "command": "fake.command"},
                 ],
             }
         )

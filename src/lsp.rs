@@ -23,6 +23,16 @@ const MAX_LOCATIONS: usize = 30;
 type Pending = Arc<Mutex<HashMap<i64, Sender<Value>>>>;
 type Diagnostics = Arc<Mutex<HashMap<String, Vec<Value>>>>;
 
+/// One file changed by a WorkspaceEdit, with normalized LF text.
+#[derive(Clone, Debug)]
+pub struct LspFileEdit {
+    pub path: PathBuf,
+    pub rel: String,
+    pub old: String,
+    pub new: String,
+    pub edits: usize,
+}
+
 struct Server {
     language: String,
     child: Child,
@@ -820,6 +830,345 @@ pub fn symbols(root: &Path, query: &str, config: &BTreeMap<String, LspServerConf
     }
 }
 
+fn offset_at(text: &str, line: u64, character: u64) -> Result<usize, String> {
+    let mut start = 0usize;
+    for _ in 0..line {
+        start = text[start..]
+            .find('\n')
+            .map(|index| start + index + 1)
+            .ok_or_else(|| format!("line {} is past the end of the file", line + 1))?;
+    }
+    let mut end = text[start..]
+        .find('\n')
+        .map(|index| start + index)
+        .unwrap_or(text.len());
+    // A CRLF line ending is not part of the character count.
+    if end > start && text.as_bytes()[end - 1] == b'\r' {
+        end -= 1;
+    }
+    let mut units = 0u64;
+    for (offset, ch) in text[start..end].char_indices() {
+        if units == character {
+            return Ok(start + offset);
+        }
+        let width = ch.len_utf16() as u64;
+        if units < character && units + width > character {
+            return Err(format!(
+                "column {} splits a UTF-16 surrogate pair on line {}",
+                character + 1,
+                line + 1
+            ));
+        }
+        units += width;
+    }
+    if units == character {
+        Ok(end)
+    } else {
+        Err(format!(
+            "column {} is past the end of line {}",
+            character + 1,
+            line + 1
+        ))
+    }
+}
+
+/// Apply LSP TextEdits to LF-normalized text. Edits are applied from the end
+/// so earlier offsets stay valid; overlapping edits are rejected.
+pub fn apply_text_edits(text: &str, edits: &[Value]) -> Result<String, String> {
+    let mut parsed: Vec<(usize, usize, String)> = Vec::new();
+    for (index, edit) in edits.iter().enumerate() {
+        let range = edit
+            .get("range")
+            .ok_or_else(|| format!("edit {} has no range", index + 1))?;
+        let start = range
+            .pointer("/start/line")
+            .and_then(|value| value.as_u64())
+            .ok_or_else(|| format!("edit {} has no start line", index + 1))?;
+        let start_col = range
+            .pointer("/start/character")
+            .and_then(|value| value.as_u64())
+            .ok_or_else(|| format!("edit {} has no start column", index + 1))?;
+        let end = range
+            .pointer("/end/line")
+            .and_then(|value| value.as_u64())
+            .ok_or_else(|| format!("edit {} has no end line", index + 1))?;
+        let end_col = range
+            .pointer("/end/character")
+            .and_then(|value| value.as_u64())
+            .ok_or_else(|| format!("edit {} has no end column", index + 1))?;
+        let start_offset = offset_at(text, start, start_col)?;
+        let end_offset = offset_at(text, end, end_col)?;
+        if start_offset > end_offset {
+            return Err(format!("edit {} has an inverted range", index + 1));
+        }
+        let new_text = edit
+            .get("newText")
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| format!("edit {} has no newText", index + 1))?
+            .replace("\r\n", "\n");
+        parsed.push((start_offset, end_offset, new_text));
+    }
+    parsed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut next_start = text.len();
+    for (start, end, _) in &parsed {
+        if *end > next_start {
+            return Err("LSP edits overlap".into());
+        }
+        next_start = *start;
+    }
+    let mut out = text.to_string();
+    for (start, end, new_text) in parsed {
+        out.replace_range(start..end, &new_text);
+    }
+    Ok(out)
+}
+
+/// Convert a WorkspaceEdit (`changes` or text-document `documentChanges`) into
+/// normalized per-file edits. File create/rename/delete operations are not
+/// applied here; callers get a clear error instead of a partial edit.
+pub fn workspace_edit_files(root: &Path, edit: &Value) -> Result<Vec<LspFileEdit>, String> {
+    let root_abs = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut by_path: BTreeMap<PathBuf, Vec<Value>> = BTreeMap::new();
+    if let Some(changes) = edit.get("changes").and_then(|value| value.as_object()) {
+        for (uri, edits) in changes {
+            let path = PathBuf::from(uri_to_path(uri));
+            let list = edits.as_array().cloned().unwrap_or_default();
+            by_path.entry(path).or_default().extend(list);
+        }
+    }
+    if let Some(changes) = edit.get("documentChanges").and_then(|value| value.as_array()) {
+        for change in changes {
+            if let Some(kind) = change.get("kind").and_then(|value| value.as_str()) {
+                return Err(format!(
+                    "the language server requested {}, which Portside does not apply yet",
+                    kind
+                ));
+            }
+            let Some(uri) = change
+                .pointer("/textDocument/uri")
+                .and_then(|value| value.as_str())
+            else {
+                continue;
+            };
+            let edits = change
+                .get("edits")
+                .and_then(|value| value.as_array())
+                .cloned()
+                .unwrap_or_default();
+            by_path
+                .entry(PathBuf::from(uri_to_path(uri)))
+                .or_default()
+                .extend(edits);
+        }
+    }
+    let mut out = Vec::new();
+    for (path, edits) in by_path {
+        if edits.is_empty() {
+            continue;
+        }
+        let canonical = std::fs::canonicalize(&path).unwrap_or(path.clone());
+        if !canonical.starts_with(&root_abs) {
+            return Err(format!(
+                "the language server targets {}, outside the workspace",
+                display_path(&path)
+            ));
+        }
+        let raw = std::fs::read_to_string(&canonical)
+            .map_err(|e| format!("{}: {e}", display_path(&canonical)))?;
+        let old = raw.replace("\r\n", "\n");
+        let new = apply_text_edits(&old, &edits)?;
+        if new == old {
+            continue;
+        }
+        let rel = canonical
+            .strip_prefix(&root_abs)
+            .unwrap_or(&canonical)
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        out.push(LspFileEdit {
+            path: canonical,
+            rel,
+            old,
+            new,
+            edits: edits.len(),
+        });
+    }
+    Ok(out)
+}
+
+/// Ask the server for a rename WorkspaceEdit. Positions are 1-based.
+pub fn rename(
+    root: &Path,
+    path: &Path,
+    line: u64,
+    column: u64,
+    new_name: &str,
+    config: &BTreeMap<String, LspServerConfig>,
+) -> Result<Value, String> {
+    let new_name = new_name.trim();
+    if new_name.is_empty() {
+        return Err("a new name is required".into());
+    }
+    if new_name.contains(['\r', '\n', '\0']) {
+        return Err("the new name must be a single symbol name".into());
+    }
+    let (server, _) = ensure_server(root, path, config)?;
+    let mut guard = server.lock().unwrap();
+    let (uri, _) = guard.open(path)?;
+    let params = json!({
+        "textDocument": {"uri": uri},
+        "position": {"line": line.saturating_sub(1), "character": column.saturating_sub(1)},
+        "newName": new_name
+    });
+    guard.request(
+        "textDocument/rename",
+        params,
+        Duration::from_secs(15),
+    )
+}
+
+/// Ask the server for document-formatting TextEdits, wrapped as a WorkspaceEdit.
+pub fn formatting(
+    root: &Path,
+    path: &Path,
+    tab_size: u64,
+    insert_spaces: bool,
+    config: &BTreeMap<String, LspServerConfig>,
+) -> Result<Value, String> {
+    let (server, _) = ensure_server(root, path, config)?;
+    let mut guard = server.lock().unwrap();
+    let (uri, _) = guard.open(path)?;
+    let params = json!({
+        "textDocument": {"uri": uri},
+        "options": {
+            "tabSize": tab_size.clamp(1, 16),
+            "insertSpaces": insert_spaces
+        }
+    });
+    let edits = guard.request(
+        "textDocument/formatting",
+        params,
+        Duration::from_secs(15),
+    )?;
+    if edits.is_null() {
+        return Ok(json!({"changes": {}}));
+    }
+    if !edits.is_array() {
+        return Err("the language server returned formatting data that is not an edit list".into());
+    }
+    let uri = file_uri(path);
+    let mut changes = serde_json::Map::new();
+    changes.insert(uri, edits);
+    Ok(json!({"changes": changes}))
+}
+
+fn code_action_range(
+    line: u64,
+    column: u64,
+    end_line: Option<u64>,
+    end_column: Option<u64>,
+) -> Value {
+    let start = json!({
+        "line": line.saturating_sub(1),
+        "character": column.saturating_sub(1)
+    });
+    let end = json!({
+        "line": end_line.unwrap_or(line).saturating_sub(1),
+        "character": end_column.unwrap_or(column).saturating_sub(1)
+    });
+    json!({"start": start, "end": end})
+}
+
+fn request_code_actions(
+    guard: &mut Server,
+    uri: &str,
+    range: Value,
+) -> Result<Vec<Value>, String> {
+    let params = json!({
+        "textDocument": {"uri": uri},
+        "range": range,
+        "context": {"diagnostics": [], "triggerKind": 1}
+    });
+    let result = guard.request(
+        "textDocument/codeAction",
+        params,
+        Duration::from_secs(12),
+    )?;
+    match result {
+        Value::Array(items) => Ok(items),
+        Value::Object(_) => Ok(vec![result]),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// List code actions for a position or range. Actions are returned as the
+/// server sent them; the handler decides which fields to show.
+pub fn code_actions(
+    root: &Path,
+    path: &Path,
+    line: u64,
+    column: u64,
+    end_line: Option<u64>,
+    end_column: Option<u64>,
+    config: &BTreeMap<String, LspServerConfig>,
+) -> Result<Vec<Value>, String> {
+    let (server, _) = ensure_server(root, path, config)?;
+    let mut guard = server.lock().unwrap();
+    let (uri, _) = guard.open(path)?;
+    request_code_actions(
+        &mut guard,
+        &uri,
+        code_action_range(line, column, end_line, end_column),
+    )
+}
+
+/// Resolve one code action (1-based index) into a WorkspaceEdit. Commands are
+/// not executed; only actions with an edit (or a resolvable edit) are applied.
+pub fn code_action_edit(
+    root: &Path,
+    path: &Path,
+    line: u64,
+    column: u64,
+    end_line: Option<u64>,
+    end_column: Option<u64>,
+    index: usize,
+    config: &BTreeMap<String, LspServerConfig>,
+) -> Result<(String, Value), String> {
+    let (server, _) = ensure_server(root, path, config)?;
+    let mut guard = server.lock().unwrap();
+    let (uri, _) = guard.open(path)?;
+    let actions = request_code_actions(
+        &mut guard,
+        &uri,
+        code_action_range(line, column, end_line, end_column),
+    )?;
+    let action = actions
+        .get(index.saturating_sub(1))
+        .ok_or_else(|| format!("there is no code action {index}"))?;
+    let title = action
+        .get("title")
+        .and_then(|value| value.as_str())
+        .unwrap_or("code action")
+        .to_string();
+    if let Some(edit) = action.get("edit").filter(|edit| !edit.is_null()) {
+        return Ok((title, edit.clone()));
+    }
+    if action.get("data").is_some() {
+        let resolved = guard.request(
+            "codeAction/resolve",
+            action.clone(),
+            Duration::from_secs(12),
+        )?;
+        if let Some(edit) = resolved.get("edit").filter(|edit| !edit.is_null()) {
+            return Ok((title, edit.clone()));
+        }
+    }
+    Err(format!(
+        "{title}: the action has no edit (commands are not executed)"
+    ))
+}
+
 pub fn status(root: &Path, config: &BTreeMap<String, LspServerConfig>) -> String {
     let mut out = format!("LSP root: {}\n", display_path(root));
     if config.is_empty() {
@@ -939,6 +1288,146 @@ mod tests {
         let uri = file_uri(path);
         assert!(uri.starts_with("file:///C:/A%20Folder/a%20b.rs"), "{uri}");
         assert_eq!(uri_to_path(&uri), r"C:\A Folder\a b.rs");
+    }
+
+    #[test]
+    fn text_edits_apply_back_to_front_and_count_utf16() {
+        let text = "let x = \"😀\";\nlet name = old;\n";
+        let edits = vec![
+            json!({
+                "range": {
+                    "start": {"line": 0, "character": 9},
+                    "end": {"line": 0, "character": 11}
+                },
+                "newText": "ok"
+            }),
+            json!({
+                "range": {
+                    "start": {"line": 1, "character": 11},
+                    "end": {"line": 1, "character": 14}
+                },
+                "newText": "new"
+            }),
+        ];
+        let out = apply_text_edits(text, &edits).unwrap();
+        assert_eq!(out, "let x = \"ok\";\nlet name = new;\n");
+    }
+
+    #[test]
+    fn text_edits_reject_overlaps_and_bad_positions() {
+        let text = "abcdef\n";
+        let overlapping = vec![
+            json!({
+                "range": {
+                    "start": {"line": 0, "character": 0},
+                    "end": {"line": 0, "character": 3}
+                },
+                "newText": "x"
+            }),
+            json!({
+                "range": {
+                    "start": {"line": 0, "character": 2},
+                    "end": {"line": 0, "character": 5}
+                },
+                "newText": "y"
+            }),
+        ];
+        assert!(apply_text_edits(text, &overlapping).is_err());
+        let past_end = vec![json!({
+            "range": {
+                "start": {"line": 0, "character": 99},
+                "end": {"line": 0, "character": 99}
+            },
+            "newText": "x"
+        })];
+        assert!(apply_text_edits(text, &past_end).is_err());
+    }
+
+    #[test]
+    fn workspace_edits_resolve_files_and_normalize_crlf() {
+        let root = std::env::temp_dir().join(format!("portside-lsp-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let path = root.join("src").join("a.rs");
+        std::fs::write(&path, "fn old() {\r\n}\r\n").unwrap();
+        let edit = json!({
+            "changes": {
+                file_uri(&path): [{
+                    "range": {
+                        "start": {"line": 0, "character": 3},
+                        "end": {"line": 0, "character": 6}
+                    },
+                    "newText": "new"
+                }]
+            }
+        });
+        let files = workspace_edit_files(&root, &edit).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].rel, "src/a.rs");
+        assert_eq!(files[0].old, "fn old() {\n}\n");
+        assert_eq!(files[0].new, "fn new() {\n}\n");
+
+        let outside = std::env::temp_dir().join("outside-portside.rs");
+        let outside_edit = json!({
+            "changes": {
+                file_uri(&outside): [{
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 0, "character": 0}
+                    },
+                    "newText": "x"
+                }]
+            }
+        });
+        assert!(workspace_edit_files(&root, &outside_edit).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fake_server_drives_rename_format_and_code_actions() {
+        if find_tool("python").is_none() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("portside-lsp-fake-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let file = root.join("src").join("main.rs");
+        std::fs::write(&file, "fn old() {\n}\n").unwrap();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tools")
+            .join("fake_lsp.py")
+            .display()
+            .to_string();
+        let mut config = BTreeMap::new();
+        config.insert(
+            "rust".into(),
+            LspServerConfig {
+                command: "python".into(),
+                args: vec![script],
+            },
+        );
+
+        let edit = rename(&root, &file, 1, 4, "renamed", &config).unwrap();
+        let files = workspace_edit_files(&root, &edit).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].new, "fn renamed() {\n}\n");
+
+        let edit = formatting(&root, &file, 4, true, &config).unwrap();
+        let files = workspace_edit_files(&root, &edit).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].new.starts_with("// formatted\n"));
+
+        let actions = code_actions(&root, &file, 1, 1, None, None, &config).unwrap();
+        assert_eq!(actions.len(), 2);
+        let (title, edit) =
+            code_action_edit(&root, &file, 1, 1, None, None, 1, &config).unwrap();
+        assert_eq!(title, "Add fake header");
+        let files = workspace_edit_files(&root, &edit).unwrap();
+        assert!(files[0].new.starts_with("// header\n"));
+        assert!(code_action_edit(&root, &file, 1, 1, None, None, 2, &config).is_err());
+
+        shutdown_all();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

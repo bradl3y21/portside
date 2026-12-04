@@ -5,8 +5,8 @@
 snapshot is `C:\Users\magnu\Documents\Default Project\portside-public`. It does
 not cover The Quiet Reach, Blender, or any game asset work.
 
-Updated 2026-12-04 after adding cross-batch planner ownership validation and a
-larger planner graph.
+Updated 2026-12-04 after adding LSP rename, formatting and code actions through
+the reviewable write path.
 
 Portside is a local Windows client for local models: one small Rust binary and
 the WebView2 runtime Windows already has. It is a coding console with reviewable
@@ -15,15 +15,34 @@ tools, not an IDE.
 ## Current release
 
 - Public repo: `https://github.com/bradl3y21/portside`
-- Latest release: **v0.15.0** â€”
-  `https://github.com/bradl3y21/portside/releases/tag/v0.15.0`
+- Latest release: **v0.16.0** â€”
+  `https://github.com/bradl3y21/portside/releases/tag/v0.16.0`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `7551aed`; public commit: `ad43b73`.
-- `cargo test`: **327 passed, 5 ignored, 0 failed**.
+- Source commit: `PENDING`; public commit: `PENDING`.
+- `cargo test`: **331 passed, 5 ignored, 0 failed**.
 - Context engine: **v2, 23 Python tests passed**; Rust port in `src/context.rs`
   with 10 module tests.
-- Binary: **14,879,744 bytes (14.19 MiB)** of a **30 MB** budget.
-- Installer: **5,292,771 bytes**.
+- Binary: **14,988,800 bytes (14.29 MiB)** of a **30 MB** budget.
+- Installer: **5,311,319 bytes**.
+
+## What changed in v0.16.0
+
+- **LSP rename.** `lsp_rename` resolves the symbol through the language server,
+  validates the returned `WorkspaceEdit`, and applies it through the normal
+  write policy. `preview=true` returns the diff only.
+- **LSP formatting.** `lsp_format` uses the server's formatting provider with
+  configurable tab size/insert-spaces; applies by default, previews on request.
+- **LSP code actions.** `lsp_code_actions` lists actions at a position/range;
+  `apply=true` plus a 1-based index applies one with an edit. Deferred edits are
+  resolved with `codeAction/resolve`.
+- Workspace edits are path-checked, applied from the end, mapped from LSP
+  UTF-16 positions to UTF-8 byte offsets, and CRLF-normalized while editing.
+  Python files must pass the syntax sensor. Every changed file gets an undo
+  record and a unified diff; an ask-policy edit shows one combined approval.
+- File create/rename/delete operations are rejected rather than partially
+  applied. Command-only code actions are listed but not executed.
+- The fake LSP server now covers rename, formatting and code actions; a real
+  stdio integration test starts it through the client and applies its edits.
 
 ## What changed in v0.15.0
 
@@ -462,9 +481,9 @@ opens the Browser / Files / Network split pane.
 
 ## Size and tests
 
-- Binary: **14,879,744 bytes (14.19 MiB)** of a **30 MB** budget.
-- Installer: **5,292,771 bytes**.
-- `cargo test`: **327 passed, 5 ignored, 0 failed** (2026-12-04).
+- Binary: **14,988,800 bytes (14.29 MiB)** of a **30 MB** budget.
+- Installer: **5,311,319 bytes**.
+- `cargo test`: **331 passed, 5 ignored, 0 failed** (2026-12-04).
 - Context engine: **v2, 23 Python tests passed**; Rust port: **10 tests**.
 
 ## Private publishing
@@ -510,7 +529,7 @@ bundle a model. Setup and troubleshooting: `docs/INSTALL.md`.
 
 The engine release is `engine-v0.1.0` in `llama-moe-tier`: the CUDA asset
 bundles the CUDA 13.5 runtime and was verified on an RTX 5080; the CPU asset is
-the fallback. The client installer release is `v0.15.0`. The public snapshot was
+the fallback. The client installer release is `v0.16.0`. The public snapshot was
 verified with a fresh clone plus `cargo check`, and the no-gh/no-git install
 path was verified with HTTP zip downloads.
 
@@ -693,10 +712,12 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
   build/test/analyze, install/launch/stop/clear, read logcat, dump the UI,
   click/type/press, screenshot, and open the `Ctrl+Alt+M` Mobile panel. No
   bundled SDK, no iOS. See `docs/MOBILE.md`.
-- LSP v1: lazy external language servers with `lsp_diagnostics`,
-  `lsp_definition`, `lsp_references`, `lsp_hover` and `lsp_symbols`; configured
-  per project or auto-detected. `repo_map` uses workspace symbols when a server
-  is available. See `docs/LSP.md`.
+- LSP: lazy external language servers with `lsp_diagnostics`,
+  `lsp_definition`, `lsp_references`, `lsp_hover`, `lsp_symbols`, plus gated
+  `lsp_rename`, `lsp_format` and `lsp_code_actions`; configured per project or
+  auto-detected. Edits use the normal write policy, approval diff, Python syntax
+  check and undo records. `repo_map` uses workspace symbols when a server is
+  available. See `docs/LSP.md`.
 - Mission resume: an unfinished mission in the current chat is resumed through
   the composer after boot or chat open. See `docs/MISSION.md`.
 - Long-run budget: 1024 absolute rounds (384 small), no-progress stop after 32;
@@ -780,17 +801,16 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
 
 1. **Physical Android device pass**; the fake-adb loop passes, but real
    rendering, logcat and performance still need hardware.
-2. **LSP rename/code actions/formatters**; diagnostics and navigation exist.
-3. **Grow the eval matrix** to 20â€“50 tasks and record real-model baselines.
-4. **Deeper semantic map**: LSP symbol ranking is in; tree-sitter/PageRank and
+2. **Grow the eval matrix** to 20â€“50 tasks and record real-model baselines.
+3. **Deeper semantic map**: LSP symbol ranking is in; tree-sitter/PageRank and
    symbol-aware search across files are next.
-5. **Per-child live token counts** in the Agents panel.
-6. **Mission queue**: unfinished missions resume on boot/chat open; a queue
+4. **Per-child live token counts** in the Agents panel.
+5. **Mission queue**: unfinished missions resume on boot/chat open; a queue
    that runs multiple missions while the parent chat stays idle is next.
-7. **iOS via remote Mac/CI**; local iOS on Windows is not possible.
-8. **REA provider setup and evidence UI**; the preset exposes 14 core tools and
+6. **iOS via remote Mac/CI**; local iOS on Windows is not possible.
+7. **REA provider setup and evidence UI**; the preset exposes 14 core tools and
    a target path, but deep native analysis still needs Hopper/Ghidra/IDA.
-9. **Hugging Face auth and richer cards**: a Hub token for gated/private repos,
+8. **Hugging Face auth and richer cards**: a Hub token for gated/private repos,
    README rendering, and model-card images from the repo itself.
 
 ## Rules

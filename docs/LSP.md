@@ -1,12 +1,12 @@
 # LSP bridge
 
-Status: **read-only v1 implemented and verified against a fake stdio server**  
-Date: 2026-12-02
+Status: **read + gated edits, verified against a fake stdio server**
+Date: 2026-12-04
 
 ## What it does
 
 Portside starts an external language server lazily for the current workspace and
-language. The first slice is read-only:
+language:
 
 - `lsp_status` — configured servers, auto-detected tools and running instances.
 - `lsp_diagnostics` — compiler/type diagnostics for one file.
@@ -14,6 +14,10 @@ language. The first slice is read-only:
 - `lsp_references` — references at a 1-based line/column.
 - `lsp_hover` — type, signature or docs.
 - `lsp_symbols` — workspace symbol search.
+- `lsp_rename` — rename the symbol at a 1-based line/column.
+- `lsp_format` — format one file with the server's formatting provider.
+- `lsp_code_actions` — list code actions at a position/range and optionally
+  apply one that carries an edit.
 
 Servers are ordinary stdio processes. Nothing is bundled; install the server
 you want (`rust-analyzer`, `clangd`, `pyright-langserver`,
@@ -75,6 +79,28 @@ the project marker exists:
 The system prompt tells the model that an LSP result is authoritative for types
 and errors.
 
+## Rename, format and code actions
+
+These three tools ask the server for a `WorkspaceEdit` and then use the same
+review path as `apply_patch`:
+
+- the edit is validated against the workspace root;
+- text edits are applied from the end, with LSP UTF-16 positions mapped to
+  UTF-8 byte offsets (CRLF is normalized while applying);
+- project `permissions.writes` decides allow/ask/deny; an ask shows one diff
+  for the whole edit;
+- Python files must pass the syntax sensor before anything is written;
+- every changed file gets an undo record and a unified diff in the result.
+
+`lsp_rename` and `lsp_format` apply by default. Pass `preview=true` to get the
+diff without writing. `lsp_code_actions` lists actions first; pass `apply=true`
+and the 1-based `index` to apply one. Actions are resolved with
+`codeAction/resolve` when the server defers the edit.
+
+The server never writes files itself. File create/rename/delete operations in a
+`WorkspaceEdit` are reported as unsupported instead of being partially applied,
+and command-only code actions are listed but not executed.
+
 ## Semantic repo map
 
 When `repo_map` has a query and an LSP server is available, the handler asks
@@ -87,11 +113,14 @@ the term-ranked map.
 This is the first step from a lexical map to a symbol map. It still uses the
 existing path/body ranker for files without symbols.
 
-## Verification — 2026-12-02
+## Verification — 2026-12-04
 
-A fake stdio LSP server (`tools/fake_lsp.py`) returned fixed diagnostics,
-definition, two references, hover text and one workspace symbol. Through the
-release UI, `LSPTEST` completed all six tools:
+A fake stdio LSP server (`tools/fake_lsp.py`) returns fixed diagnostics,
+definition, two references, hover text, one workspace symbol, a rename edit, a
+formatting edit and two code actions (one editable, one command-only). Through
+the release UI, `LSPTEST` completed the read tools; the edit tools are covered
+by an integration test that starts the same fake server through the real stdio
+client and applies its `WorkspaceEdit`s:
 
 | Tool | Result |
 | --- | --- |
@@ -101,15 +130,20 @@ release UI, `LSPTEST` completed all six tools:
 | `lsp_references` | two locations |
 | `lsp_hover` | `fake_hover` text |
 | `lsp_symbols` | `fake_symbol (kind 12)` |
+| `lsp_rename` | `fn old()` -> `fn renamed()` |
+| `lsp_format` | `// formatted` header inserted |
+| `lsp_code_actions` | lists the editable action and the command-only action; applying index 1 inserts `// header` |
 | semantic `repo_map` | `Workspace map symbol-ranked for "fake_symbol"` with `src/main.rs` first |
 
-`cargo test`: **186 passed, 5 ignored, 0 failed**. Release:
-**13,208,576 bytes (12.60 MiB of 30 MB)**, 0 warnings.
+`cargo test`: **331 passed, 5 ignored, 0 failed**. Release:
+**14,988,800 bytes (14.29 MiB of 30 MB)**, 0 warnings.
 
 ## Limits
 
-- Read-only. No rename, formatting, code actions or signature help yet.
-- No semantic repo map yet; the map is still the term-ranked v1.
+- Rename applies text edits, not file rename/create/delete operations. A server
+  that wants those operations gets a clear rejection instead of a partial edit.
+- Command-only code actions are listed but not executed; no signature help,
+  range formatting or organize-imports command yet.
 - A server can take several seconds to index on first use.
 - Diagnostics wait up to 8 s by default; a clean file may return before a slow
   server has finished analyzing it.
