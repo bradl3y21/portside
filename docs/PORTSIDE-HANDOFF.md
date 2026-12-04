@@ -18,7 +18,7 @@ tools, not an IDE.
 - Latest release: **v0.10.0** â€”
   `https://github.com/bradl3y21/portside/releases/tag/v0.10.0`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `PENDING`; public commit: `PENDING`.
+- Source commit: `07823de`; public commit: `734944b`.
 - `cargo test`: **298 passed, 5 ignored, 0 failed**.
 - Context engine: **v2, 23 Python tests passed**.
 - Binary: **14,720,000 bytes (14.04 MiB)** of a **30 MB** budget.
@@ -424,6 +424,8 @@ path was verified with HTTP zip downloads.
 
 Public commits (clean snapshot):
 
+- `734944b` move chats and their sidecars between projects;
+- `72013b3` docs: record the v0.9.1 public commit;
 - `5c2dfc7` polish: compact sidebar, themed controls and cleaner Team/Models layout;
 - `0946a93` docs: record the v0.9.0 public commit;
 - `d3b00c7` default projects and Hugging Face model browser;
