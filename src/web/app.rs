@@ -196,8 +196,9 @@ const GENERAL_SYSTEM: &str = "You are a general subagent for Portside working in
 worktree. You can read, write, edit and run commands inside that worktree. Make the requested \
 change, run the narrowest test, and return one concise report: the worktree path, files changed, \
 commands and results, and any remaining risk. Use the write/edit tools; never put tool-call XML in \
-your report. For a large file, use apply_patch with a few exact hunks, or write a small first part \
-and use edit to extend it, so the output limit cannot cut off the tool call. Do not ask questions. \
+your report. Keep every write/edit call small: at most about 4,000 characters of new content. For a \
+large file, use apply_patch with a few exact hunks, or write a small first part and use edit to \
+append, so the output limit cannot cut off the tool call. Do not ask questions. \
 Do not touch anything outside \
 the worktree. The parent reviews your diff; do not merge it yourself.";
 const GENERAL_SHARED_SYSTEM: &str = "You are a general subagent for Portside working in the team's \
@@ -1323,6 +1324,7 @@ fn defaults() -> Settings {
         web: false,
         model: String::new(),
         profile: "auto".into(),
+        hf_token: String::new(),
         e_ctx: "131072".into(),
         e_port: "8000".into(),
         e_conv_cache_mib: "1024".into(),
@@ -1458,6 +1460,9 @@ fn settings_from_json(v: &Value) -> Settings {
     }
     if let Some(x) = get_str(v, "profile") {
         s.profile = x;
+    }
+    if let Some(x) = get_str(v, "hf_token") {
+        s.hf_token = x;
     }
     if let Some(x) = get_str(v, "e_ctx") {
         s.e_ctx = x;
@@ -3199,6 +3204,38 @@ fn push_tool_images(msgs: &mut Vec<Msg>, content: &str) {
     }
 }
 
+/// Pull the evidence index entry out of a REA tool result. The raw result stays
+/// in the tool card; this only records the id and a compact summary.
+fn rea_evidence_entry(name: &str, target: &str, text: &str) -> Option<store::ReaEvidence> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    let id = value
+        .get("evidence_id")
+        .or_else(|| value.get("evidenceId"))
+        .or_else(|| value.pointer("/evidence/id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?;
+    let operation = value
+        .get("operation")
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| name.trim_start_matches("mcp__rea__"));
+    let summary = value
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| head_chars(s, 240))
+        .unwrap_or_else(|| head_chars(operation, 240));
+    Some(store::ReaEvidence {
+        id: id.to_string(),
+        tool: operation.to_string(),
+        target: target.to_string(),
+        bytes: text.len() as u64,
+        created: store::now(),
+        summary,
+    })
+}
+
 /// REA Evidence can be megabytes; the UI keeps the full record, but the model
 /// needs the counts and selectors, not a truncated JSON prefix. Summarise the
 /// common Evidence shapes and point at inspect_analysis_view for the rest.
@@ -3670,6 +3707,45 @@ fn format_mission(mission: &store::Mission) -> String {
         }
     }
     out
+}
+
+/// The resume prompt for any mission, independent of the open chat. The queue
+/// uses the same text as boot/chat-open resume.
+fn mission_resume_text(mission: &store::Mission) -> Option<String> {
+    let unfinished_features: Vec<String> = mission
+        .features
+        .iter()
+        .filter(|feature| !feature.passes)
+        .map(|feature| format!("{} {}", feature.id, feature.text))
+        .collect();
+    let pending_step = mission
+        .steps
+        .iter()
+        .find(|step| step.status != "completed")
+        .map(|step| step.text.clone());
+    if mission.goal.trim().is_empty()
+        || (unfinished_features.is_empty() && pending_step.is_none())
+    {
+        return None;
+    }
+    let mut prompt = format!(
+        "Mission mode: resume the unfinished mission. Goal: {}. ",
+        mission.goal.trim()
+    );
+    if !unfinished_features.is_empty() {
+        prompt.push_str(&format!(
+            "Unfinished features: {}. ",
+            unfinished_features.join("; ")
+        ));
+    }
+    if let Some(step) = pending_step {
+        prompt.push_str(&format!("Next unfinished step: {step}. "));
+    }
+    prompt.push_str(
+        "Inspect the current files first, continue the work, keep the mission and progress \
+         current, run the gate, and request the independent review before finishing.",
+    );
+    Some(prompt)
 }
 
 fn mission_block(mission: &store::Mission) -> String {
@@ -5471,6 +5547,14 @@ fn run_subagent(
             }
         };
         task_tokens = task_tokens.saturating_add(turn.stats.completion_tokens as u64);
+        if let Some(id) = child_id {
+            subagents::add_usage(
+                id,
+                turn.stats.approx_prompt_tokens as u64,
+                turn.stats.completion_tokens as u64,
+                round + 1,
+            );
+        }
         let (clean, text_calls) = chat::parse_text_tool_calls(&turn.text);
         let mut calls = if report_only || no_tools {
             Vec::new()
@@ -5705,6 +5789,10 @@ fn child_summary(child: &subagents::Child) -> Value {
         "model": child.model,
         "port": child.port,
         "background": child.background,
+        "prompt_tokens": child.prompt_tokens,
+        "completion_tokens": child.completion_tokens,
+        "total_tokens": child.prompt_tokens.saturating_add(child.completion_tokens),
+        "rounds": child.rounds,
         "report": truncate_for_model(&child.report, 6000),
         "can_cancel": child.background && child.status == subagents::RUNNING,
         "can_diff": !child.worktree.trim().is_empty(),
@@ -5735,6 +5823,10 @@ fn record_summary(record: &subagents::Record) -> Value {
         "model": record.model,
         "port": record.port,
         "background": false,
+        "prompt_tokens": record.prompt_tokens,
+        "completion_tokens": record.completion_tokens,
+        "total_tokens": record.prompt_tokens.saturating_add(record.completion_tokens),
+        "rounds": record.rounds,
         "report": truncate_for_model(&record.report, 6000),
         "can_cancel": false,
         "can_diff": !record.worktree.trim().is_empty(),
@@ -6027,6 +6119,9 @@ fn run_blocking_subagent(
         port,
         started: store::now(),
         finished: 0,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        rounds: 0,
         consumed: false,
         background: false,
         cancel: Arc::new(AtomicBool::new(false)),
@@ -6479,6 +6574,11 @@ pub fn headless_team(
         ));
     }
     let settings = with_defaults(settings::load().unwrap_or_else(defaults));
+    let configured_ctx = settings.ctx.trim().parse().unwrap_or(32_768);
+    let ctx = crate::server::context_size(port)
+        .map(|actual| actual.min(configured_ctx))
+        .unwrap_or(configured_ctx);
+    crate::chat::set_prompt_ctx(ctx);
     let cfg = project_config::load(workspace)?;
     let mut permissions = cfg.permissions.clone();
     project_config::apply_client_defaults(
@@ -7069,8 +7169,11 @@ fn team_runner(mut ctx: TeamRunContext, run_id: String, control: TeamControl) {
                         .as_ref()
                         .map(|ws| team_changed_summary(&run, ws.root()))
                         .unwrap_or_default();
-                    run.final_summary = run.completion_summary(&changed);
+                    // Complete first: completion_summary reads the run status,
+                    // and a summary generated before `complete` says "TEAM
+                    // RUNNING" even though the run is done.
                     run.complete(&run.review.clone());
+                    run.final_summary = run.completion_summary(&changed);
                     let _ = team::save(&run);
                     notify_team(&ctx, &run_id, "done", "team finished with a passing review");
                     break;
@@ -7967,6 +8070,9 @@ fn spawn_background_subagent(
         port,
         started: store::now(),
         finished: 0,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        rounds: 0,
         consumed: false,
         background: true,
         cancel: cancel.clone(),
@@ -9504,7 +9610,11 @@ fn run_tool_inner(
             Policy::Allow => {
                 if name.starts_with("mcp__rea__") {
                     let target = crate::rea_broker::target_from_args(args, workspace);
-                    crate::rea_broker::call(name, args, &target)
+                    let result = crate::rea_broker::call(name, args, &target);
+                    if let Some(entry) = rea_evidence_entry(name, &target, &result) {
+                        let _ = store::append_rea_evidence(project, entry);
+                    }
+                    result
                 } else {
                     crate::mcp::call_model(name, args)
                 }
@@ -13827,6 +13937,7 @@ fn spawn_agent(
 impl App {
     pub fn new() -> App {
         let settings = with_defaults(settings::load().unwrap_or_else(defaults));
+        crate::hf::set_token(&settings.hf_token);
         let models = scan_models();
 
         let sel_model = if !settings.model.is_empty() && Path::new(&settings.model).exists() {
@@ -13851,11 +13962,17 @@ impl App {
         } else {
             settings.port.trim().parse().unwrap_or(8080)
         };
-        let ctx_max = if is_edge0 {
+        let configured_ctx = if is_edge0 {
             settings.e_ctx.trim().parse().unwrap_or(131072)
         } else {
             settings.ctx.trim().parse().unwrap_or(32768)
         };
+        // The settings can outlive a server started with a smaller window. Use
+        // the server's real context when it reports one.
+        let ctx_max = crate::server::context_size(port)
+            .map(|actual| actual.min(configured_ctx))
+            .unwrap_or(configured_ctx);
+        crate::chat::set_prompt_ctx(ctx_max);
         let mut settings = settings;
         let mut projects = projects::load();
         projects::forget_ephemeral(&mut projects);
@@ -14095,40 +14212,7 @@ impl App {
             return None;
         }
         let mission = store::load_mission(&self.project, &self.chat_id);
-        let unfinished_features: Vec<String> = mission
-            .features
-            .iter()
-            .filter(|feature| !feature.passes)
-            .map(|feature| format!("{} {}", feature.id, feature.text))
-            .collect();
-        let pending_step = mission
-            .steps
-            .iter()
-            .find(|step| step.status != "completed")
-            .map(|step| step.text.clone());
-        if mission.goal.trim().is_empty()
-            || (unfinished_features.is_empty() && pending_step.is_none())
-        {
-            return None;
-        }
-        let mut prompt = format!(
-            "Mission mode: resume the unfinished mission. Goal: {}. ",
-            mission.goal.trim()
-        );
-        if !unfinished_features.is_empty() {
-            prompt.push_str(&format!(
-                "Unfinished features: {}. ",
-                unfinished_features.join("; ")
-            ));
-        }
-        if let Some(step) = pending_step {
-            prompt.push_str(&format!("Next unfinished step: {step}. "));
-        }
-        prompt.push_str(
-            "Inspect the current files first, continue the work, keep the mission and progress \
-             current, run the gate, and request the independent review before finishing.",
-        );
-        Some(prompt)
+        mission_resume_text(&mission)
     }
 
     fn boot(&self) -> Value {
@@ -17236,6 +17320,56 @@ impl App {
                 ))
             }
 
+            "missions" => {
+                let mut rows: Vec<(u64, Value)> = Vec::new();
+                for project in &self.projects {
+                    for (chat, mission) in store::list_missions(&project.id) {
+                        let Some(resume) = mission_resume_text(&mission) else {
+                            continue;
+                        };
+                        let Ok(session) = store::load(&project.id, &chat) else {
+                            continue;
+                        };
+                        if session.team {
+                            // Durable team runs have their own resume path.
+                            continue;
+                        }
+                        let pending_steps = mission
+                            .steps
+                            .iter()
+                            .filter(|step| step.status != "completed")
+                            .count();
+                        let pending_features = mission
+                            .features
+                            .iter()
+                            .filter(|feature| !feature.passes)
+                            .count();
+                        rows.push((
+                            mission.updated,
+                            json!({
+                                "project": project.id,
+                                "project_name": project.name,
+                                "project_path": project.path,
+                                "chat": chat,
+                                "title": session.title,
+                                "goal": mission.goal,
+                                "pending_steps": pending_steps,
+                                "pending_features": pending_features,
+                                "updated": mission.updated,
+                                "resume": resume,
+                            }),
+                        ));
+                    }
+                }
+                rows.sort_by(|a, b| b.0.cmp(&a.0));
+                Ok(Reply {
+                    data: json!({
+                        "missions": rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>()
+                    }),
+                    events: Vec::new(),
+                })
+            }
+
             "open_chat" => {
                 let id = args
                     .get("id")
@@ -17557,6 +17691,48 @@ impl App {
                 data: crate::mcp::rea_status(),
                 events: Vec::new(),
             }),
+
+            "rea_providers" => Ok(Reply {
+                data: json!({ "providers": crate::rea_broker::providers() }),
+                events: Vec::new(),
+            }),
+
+            "rea_evidence" => Ok(Reply {
+                data: json!({
+                    "evidence": store::load_rea_evidence(&self.project),
+                    "broker": {
+                        "hits": crate::rea_broker::stats().0,
+                        "misses": crate::rea_broker::stats().1,
+                    },
+                }),
+                events: Vec::new(),
+            }),
+
+            "pick_rea_target" => {
+                let kind = args
+                    .get("kind")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("file");
+                let picked = if kind == "folder" {
+                    rfd::FileDialog::new()
+                        .set_title("Choose REA target folder")
+                        .pick_folder()
+                } else {
+                    rfd::FileDialog::new()
+                        .set_title("Choose REA target")
+                        .pick_file()
+                };
+                match picked {
+                    Some(path) => Ok(Reply {
+                        data: json!({ "path": path.display().to_string() }),
+                        events: Vec::new(),
+                    }),
+                    None => Ok(Reply {
+                        data: json!({ "cancelled": true }),
+                        events: Vec::new(),
+                    }),
+                }
+            }
 
             "set_code" => {
                 let on = args.get("on").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -18664,6 +18840,17 @@ impl App {
                     next.workspace = self.settings.workspace.clone();
                 }
                 self.settings = next;
+                let configured = if self.is_edge0 {
+                    self.settings.e_ctx.trim().parse().unwrap_or(self.ctx_max)
+                } else {
+                    self.settings.ctx.trim().parse().unwrap_or(self.ctx_max)
+                };
+                let ctx = crate::server::context_size(self.port)
+                    .map(|actual| actual.min(configured))
+                    .unwrap_or(configured);
+                self.ctx_max = ctx;
+                crate::chat::set_prompt_ctx(ctx);
+                crate::hf::set_token(&self.settings.hf_token);
                 project_config::apply_client_defaults(
                     &mut self.permissions,
                     &self.settings.permissions_writes,
@@ -20695,6 +20882,24 @@ mod context_tests {
     }
 
     #[test]
+    fn rea_evidence_entry_extracts_the_compact_index() {
+        let raw = json!({
+            "operation": "inspect_pe_imports",
+            "evidence_id": "ev_test",
+            "summary": "PE32+ with 12 imports"
+        })
+        .to_string();
+        let entry =
+            rea_evidence_entry("mcp__rea__inspect_pe_imports", "target.exe", &raw).unwrap();
+        assert_eq!(entry.id, "ev_test");
+        assert_eq!(entry.tool, "inspect_pe_imports");
+        assert_eq!(entry.target, "target.exe");
+        assert!(entry.bytes > 0);
+        assert!(entry.summary.contains("PE32"));
+        assert!(rea_evidence_entry("mcp__rea__x", "target", "not json").is_none());
+    }
+
+    #[test]
     fn rea_summary_keeps_import_counts_and_evidence_id() {
         let text = json!({
             "operation": "inspect_pe_imports",
@@ -20761,6 +20966,44 @@ mod context_tests {
         );
         assert!(bad.contains("at most one"), "{bad}");
         assert_eq!(mission.steps.len(), 2);
+    }
+
+    #[test]
+    fn mission_resume_text_names_unfinished_work() {
+        let mission = store::Mission {
+            goal: "ship the portal".into(),
+            steps: vec![
+                TodoItem {
+                    text: "inspect".into(),
+                    status: "completed".into(),
+                },
+                TodoItem {
+                    text: "fix the CSRF check".into(),
+                    status: "in_progress".into(),
+                },
+            ],
+            features: vec![
+                store::Feature {
+                    id: "F1".into(),
+                    text: "gate passes".into(),
+                    passes: true,
+                    evidence: String::new(),
+                },
+                store::Feature {
+                    id: "F2".into(),
+                    text: "portal loads".into(),
+                    passes: false,
+                    evidence: String::new(),
+                },
+            ],
+            ..store::Mission::default()
+        };
+        let text = mission_resume_text(&mission).unwrap();
+        assert!(text.contains("ship the portal"), "{text}");
+        assert!(text.contains("F2 portal loads"), "{text}");
+        assert!(text.contains("fix the CSRF check"), "{text}");
+        assert!(!text.contains("F1 "), "{text}");
+        assert!(mission_resume_text(&store::Mission::default()).is_none());
     }
 
     #[test]
@@ -21429,6 +21672,9 @@ mod context_tests {
             port: 0,
             started: store::now(),
             finished: store::now(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            rounds: 0,
             consumed: false,
             background: false,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -21486,6 +21732,9 @@ mod context_tests {
             port: 8081,
             started: store::now(),
             finished: store::now(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            rounds: 0,
             consumed: false,
             background: false,
             cancel: Arc::new(AtomicBool::new(false)),

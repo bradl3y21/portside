@@ -41,6 +41,10 @@ pub struct Child {
     pub finished: u64,
     pub consumed: bool,
     pub background: bool,
+    /// Live cumulative usage across the child's rounds.
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub rounds: u32,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -63,6 +67,12 @@ pub struct Record {
     pub port: u16,
     pub started: u64,
     pub finished: u64,
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    #[serde(default)]
+    pub completion_tokens: u64,
+    #[serde(default)]
+    pub rounds: u32,
 }
 
 
@@ -171,6 +181,9 @@ pub fn save_meta(project: &str, chat: &str, id: &str) -> Result<(), String> {
         port: child.port,
         started: child.started,
         finished: child.finished,
+        prompt_tokens: child.prompt_tokens,
+        completion_tokens: child.completion_tokens,
+        rounds: child.rounds,
     };
     let dir = session_dir(project, chat);
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -244,6 +257,16 @@ pub fn list_records(project: &str, chat: &str) -> Vec<Record> {
     }
     out.sort_by(|a, b| a.started.cmp(&b.started).then_with(|| a.id.cmp(&b.id)));
     out
+}
+
+/// Add one round's usage to the live child. The parent's Agents panel polls
+/// this registry, so it updates without a disk write per round.
+pub fn add_usage(id: &str, prompt: u64, completion: u64, round: u32) {
+    if let Some(child) = children().lock().unwrap().get_mut(id) {
+        child.prompt_tokens = child.prompt_tokens.saturating_add(prompt);
+        child.completion_tokens = child.completion_tokens.saturating_add(completion);
+        child.rounds = round;
+    }
 }
 
 pub fn clear_worktree(id: &str) {
@@ -427,10 +450,29 @@ mod tests {
             port: 0,
             started: now(),
             finished: 0,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            rounds: 0,
             consumed: false,
             background: true,
             cancel: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[test]
+    fn usage_accumulates_on_the_live_child() {
+        let p = format!("p-{}", new_id());
+        let c = format!("c-{}", new_id());
+        let id = new_id();
+        register_unchecked(child(&id, &p, &c));
+        add_usage(&id, 120, 30, 1);
+        add_usage(&id, 200, 40, 2);
+        let live = get(&p, &c, &id).unwrap();
+        assert_eq!(live.prompt_tokens, 320);
+        assert_eq!(live.completion_tokens, 70);
+        assert_eq!(live.rounds, 2);
+        finish(&id, "done".into());
+        let _ = std::fs::remove_dir_all(store::dir(&p));
     }
 
     #[test]

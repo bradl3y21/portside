@@ -1114,18 +1114,54 @@ impl TeamRun {
     /// Reject overlapping writer ownership inside one planner report and
     /// against earlier planner batches. Host `fix-*` writers are exempt: they
     /// intentionally touch whatever a failed task or review named.
+    /// True when `from` can reach `target` through `depends_on`. A later writer
+    /// may reuse a file when an earlier writer is in its dependency chain; the
+    /// scheduler serializes them. Two independent writers may not.
+    fn depends_on_task(
+        tasks: &HashMap<&str, &TeamTask>,
+        from: &str,
+        target: &str,
+    ) -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![from];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(task) = tasks.get(id) else {
+                continue;
+            };
+            for dep in &task.depends_on {
+                if dep == target {
+                    return true;
+                }
+                stack.push(dep.as_str());
+            }
+        }
+        false
+    }
+
     fn validate_planner_ownership(
         existing: &[TeamTask],
         added: &[TeamTask],
     ) -> Result<(), String> {
+        let all: HashMap<&str, &TeamTask> = existing
+            .iter()
+            .chain(added.iter())
+            .map(|task| (task.id.as_str(), task))
+            .collect();
         let writers: Vec<&TeamTask> = added.iter().filter(|task| task.is_writer()).collect();
         for (index, writer) in writers.iter().enumerate() {
             for other in &writers[index + 1..] {
                 if let Some(file) = overlapping_owned_file(&writer.files, &other.files) {
-                    return Err(format!(
-                        "planner writers {} and {} both own {file}",
-                        writer.id, other.id
-                    ));
+                    if !Self::depends_on_task(&all, &writer.id, &other.id)
+                        && !Self::depends_on_task(&all, &other.id, &writer.id)
+                    {
+                        return Err(format!(
+                            "planner writers {} and {} both own {file} without a dependency",
+                            writer.id, other.id
+                        ));
+                    }
                 }
             }
         }
@@ -1135,10 +1171,12 @@ impl TeamRun {
                 .filter(|task| task.is_writer() && !task.id.starts_with("fix-"))
             {
                 if let Some(file) = overlapping_owned_file(&writer.files, &prior.files) {
-                    return Err(format!(
-                        "replanned writer {} owns {file}, already owned by {}",
-                        writer.id, prior.id
-                    ));
+                    if !Self::depends_on_task(&all, &writer.id, &prior.id) {
+                        return Err(format!(
+                            "replanned writer {} owns {file}, already owned by {} without a dependency",
+                            writer.id, prior.id
+                        ));
+                    }
                 }
             }
         }
@@ -1288,7 +1326,15 @@ impl TeamRun {
 
     /// The safe path when the planner is unavailable or its JSON is invalid.
     pub fn apply_fallback_plan(&mut self) -> Result<(), String> {
-        let tasks = preset_tasks(&self.goal, "web");
+        // A project run must never fall back to the web-page tasks. Use a
+        // generic research/implement/review plan so the goal is still worked
+        // on, and keep the preset-specific tasks for the other presets.
+        let tasks = match self.preset.as_str() {
+            "project" => project_fallback_tasks(&self.goal),
+            "app" => preset_tasks(&self.goal, "app"),
+            "review" => preset_tasks(&self.goal, "review"),
+            _ => preset_tasks(&self.goal, "web"),
+        };
         self.apply_plan(tasks)
     }
 
@@ -1852,6 +1898,41 @@ fn repair_json_delimiters(text: &str) -> Option<String> {
     } else {
         Some(out)
     }
+}
+
+fn project_fallback_tasks(goal: &str) -> Vec<TeamTask> {
+    vec![
+        task(
+            "research",
+            "research the workspace and plan",
+            Phase::Research,
+            "explore",
+            "architect",
+            research_prompt(goal),
+            &[],
+            &[],
+        ),
+        task(
+            "implement",
+            "implement the goal",
+            Phase::Implement,
+            "general",
+            "implementer",
+            implement_prompt(goal),
+            &["research"],
+            &[],
+        ),
+        task(
+            "review",
+            "review the finished work",
+            Phase::Review,
+            "review",
+            "reviewer",
+            review_prompt(goal),
+            &["implement"],
+            &[],
+        ),
+    ]
 }
 
 pub fn preset_tasks(goal: &str, preset: &str) -> Vec<TeamTask> {
@@ -2914,6 +2995,22 @@ mod tests {
     }
 
     #[test]
+    fn planner_allows_a_later_writer_to_reuse_a_file_after_a_verify_step() {
+        let mut run = sample("build the engine", "project");
+        let mut verify = writer_task("t2", &[]);
+        verify.depends_on = vec!["t1".into()];
+        let mut fix = writer_task("t3", &["context_engine.py"]);
+        fix.depends_on = vec!["t2".into()];
+        run.apply_plan(vec![
+            writer_task("t1", &["context_engine.py"]),
+            verify,
+            fix,
+        ])
+        .unwrap();
+        assert!(run.task("t3").is_some());
+    }
+
+    #[test]
     fn host_fix_writers_are_exempt_from_replan_ownership() {
         let mut run = sample("fix it", "project");
         run.add_fix_task("fix", "fix", &[], &["app.js".into()], &[])
@@ -2982,6 +3079,8 @@ mod tests {
         assert!(run.planned);
         assert!(run.validate().is_ok());
         assert!(run.tasks.iter().any(|task| task.id == "research"));
+        assert!(run.tasks.iter().any(|task| task.id == "implement"));
+        assert!(!run.tasks.iter().any(|task| task.id == "frontend"));
         assert!(run.tasks.iter().any(|task| task.phase == Phase::Review));
     }
 

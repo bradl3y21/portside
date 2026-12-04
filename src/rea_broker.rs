@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -127,6 +127,63 @@ pub fn call(tool: &str, args: &Value, target: &str) -> String {
         cache_put(&path, &text);
     }
     text
+}
+
+fn find_command(name: &str) -> Option<PathBuf> {
+    if Path::new(name).is_file() {
+        return Some(PathBuf::from(name));
+    }
+    #[cfg(windows)]
+    let probe = ("where", name);
+    #[cfg(not(windows))]
+    let probe = ("which", name);
+    let mut cmd = std::process::Command::new(probe.0);
+    cmd.arg(probe.1);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Native tools REA can use as a provider. Portside only reports what is on
+/// PATH; REA still chooses and configures its own provider.
+pub fn providers() -> Vec<Value> {
+    let groups: &[(&str, &[&str])] = &[
+        ("Hopper", &["hopper", "Hopper"]),
+        ("Ghidra", &["analyzeHeadless", "ghidraRun"]),
+        ("IDA", &["ida64", "ida", "idat64"]),
+        ("Kuna", &["kuna"]),
+        ("Rizin", &["rizin"]),
+        ("radare2", &["radare2", "r2"]),
+        ("GDB", &["gdb"]),
+        ("LLDB", &["lldb"]),
+        ("Node/npx", &["npx", "node"]),
+    ];
+    groups
+        .iter()
+        .map(|(name, commands)| {
+            let found = commands.iter().find_map(|command| {
+                find_command(command).map(|path| (command.to_string(), path))
+            });
+            json!({
+                "name": name,
+                "commands": commands,
+                "found": found.is_some(),
+                "command": found.as_ref().map(|(command, _)| command.clone()).unwrap_or_default(),
+                "path": found.as_ref().map(|(_, path)| path.display().to_string()).unwrap_or_default(),
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

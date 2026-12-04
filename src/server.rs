@@ -428,6 +428,44 @@ pub fn parallel_slots(port: u16) -> Option<u32> {
     None
 }
 
+/// The context the running server was actually started with. llama.cpp reports
+/// `default_generation_settings.n_ctx` in `/props`; Edge0-style servers may put
+/// `max_context` in `/health`. None means unknown, so callers keep the setting.
+pub fn context_size(port: u16) -> Option<u32> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_millis(400))
+        .timeout_read(Duration::from_millis(1500))
+        .build();
+    for path in ["/props", "/health"] {
+        let url = format!("http://127.0.0.1:{port}{path}");
+        let Ok(response) = agent.get(&url).call() else {
+            continue;
+        };
+        if response.status() != 200 {
+            continue;
+        }
+        let Ok(body) = response.into_string() else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) else {
+            continue;
+        };
+        for pointer in [
+            "/default_generation_settings/n_ctx",
+            "/n_ctx",
+            "/max_context",
+            "/context",
+        ] {
+            if let Some(n) = value.pointer(pointer).and_then(|v| v.as_u64()) {
+                if n > 0 {
+                    return Some(n as u32);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Locate the Edge0 front end. Overridable with LLM_EDGE0_INFER_EXE, then the
 /// known build path; the engine binary (strata) is resolved from model.json at
 /// launch, so only this front end needs to be found here.

@@ -1,8 +1,7 @@
 # Team evaluation
 
-Status: **harness scenarios + a headless eval runner implemented**, 2026-12-03.
-The real-model 10-task run can now be executed with
-`tools/team_eval.py`.
+Status: **harness scenarios + a headless eval runner implemented**, 2026-12-04.
+The matrix now has 20 fixtures; real-model runs use `tools/team_eval.py`.
 
 ## Two levels
 
@@ -171,3 +170,88 @@ failures were the same server fault; they pass at 102k now.
 
 The eval is a harness check on small tasks, not a SWE-bench score. Larger tasks
 with hidden tests are the next measurement.
+
+## 20-task matrix (2026-12-04)
+
+The runner now ships **20 fixtures**. The original ten are joined by:
+
+| Task | What it checks |
+| --- | --- |
+| `queue` | FIFO queue and empty-pop behavior |
+| `csvsum` | CSV parsing, Decimal sum and negative rows |
+| `dedupe` | first-seen order instead of set order |
+| `template` | `{{key}}` replacement and missing-key preservation |
+| `dates` | ISO date parsing |
+| `routes` | slash normalization and root handling |
+| `bank` | non-positive/overdrawn withdrawal validation |
+| `matrix` | row/column transpose |
+| `words` | frequency count with alphabetical ties |
+| `port` | empty default and invalid port rejection |
+
+Every task has a public test plus an unseen `test_hidden_*` case. The runner
+materializes the fixture, runs the team, checks that test files did not change,
+copies the hidden suite in, runs the same gate, and removes it. Baseline runs
+use `llm-client -p` on the same fixture.
+
+Team prompts are now bounded to the server's real context before every request
+(see `docs/HARNESS.md`). This matters for small-context runs: an unbounded
+65k run can otherwise build a 100k+ replanner/writer prompt and kill the
+server. The new-10 Tiel run uses a dedicated settings profile whose `ctx`
+matches the 65536-token server.
+
+Confirmed locally before model runs: all ten new fixtures fail their public
+gate before a fix and pass both the public and hidden gates after an
+independent reference fix. Use `--tasks` to run a subset:
+
+```powershell
+python tools/team_eval.py --port 8081 --tasks queue,csvsum,dedupe --baseline
+```
+
+### 20-task results (2026-12-04)
+
+Tiel 35B: the first ten at **102400** context (team only), the new ten at
+**65536** with bounded requests and a matching settings profile. Full data:
+`tools/team_eval_20.json`.
+
+| Task | Team | Team s | Hidden | Baseline | Baseline s |
+| --- | --- | ---: | --- | --- | ---: |
+| `greet` | PASS | 31.4 | PASS | - | - |
+| `math` | PASS | 25.9 | PASS | - | - |
+| `slug` | PASS | 48.8 | PASS | - | - |
+| `cli` | PASS | 27.1 | PASS | - | - |
+| `config` | PASS | 29.2 | PASS | - | - |
+| `models` | PASS | 43.5 | PASS | - | - |
+| `docs` | PASS | 40.1 | PASS | - | - |
+| `alias` | PASS | 17.0 | PASS | - | - |
+| `render` | PASS | 24.9 | PASS | - | - |
+| `double` | PASS | 37.5 | PASS | - | - |
+| `queue` | PASS | 34.4 | PASS | PASS | 4.4 |
+| `csvsum` | PASS | 38.5 | PASS | PASS | 3.6 |
+| `dedupe` | PASS | 17.9 | PASS | PASS | 4.0 |
+| `template` | PASS | 41.5 | PASS | PASS | 4.1 |
+| `dates` | PASS | 24.4 | PASS | PASS | 3.9 |
+| `routes` | FAIL | 41.6 | FAIL | PASS | 8.7 |
+| `bank` | PASS | 41.5 | PASS | PASS | 3.2 |
+| `matrix` | PASS | 13.7 | PASS | PASS | 2.8 |
+| `words` | PASS | 24.5 | PASS | PASS | 5.3 |
+| `port` | FAIL | 37.2 | FAIL | FAIL | 5.2 |
+
+**Team 18/20**, hidden **18/20**; baseline **9/10** on the new ten (the first
+ten baseline was recorded in the earlier 102k tables; that JSON kept team
+results only).
+
+The two failures are real generalization gaps, not harness errors:
+
+- `routes`: the team collapsed internal slashes but left a leading `//`
+  (`"//a/b"` instead of `"/a/b"`). The public test only covered
+  `"users//1/"`; the hidden leading-slash case caught it. The baseline passed.
+- `port`: the team and baseline both used `int(text)` without stripping, so a
+  whitespace-only `"  "` raised instead of defaulting to 8080. Public inputs
+  `"9090"`, `""` and `"nope"` did not expose it.
+
+Both runs passed their public gate and the independent review; the hidden
+suite did its job. Do not weaken it to match these implementations.
+
+The bounded 65k run completed every new task without a context-overflow
+request; the largest logged prompt was 23,293 tokens. The server process was
+restarted after the run for the separate context-engine durability test.

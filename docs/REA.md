@@ -1,7 +1,8 @@
 # REA reverse-engineering preset
 
-Status: **implemented**, 2026-12-02.  
-Upstream: <https://github.com/morluto/rea> (MIT).  
+Status: **implemented**, updated 2026-12-04.
+
+Upstream: <https://github.com/morluto/rea> (MIT).
 Version: `rea-agents@7.0.0`.
 
 REA is an external MCP server for reverse engineering binaries, applications,
@@ -14,7 +15,7 @@ stdio MCP server.
 Settings → **Reverse engineering**:
 
 - turn on **REA server**;
-- optionally set a **target** path (an absolute file or folder);
+- optionally set a **target** path with the **file** / **folder** picker;
 - click **mcp** in the composer to load the server;
 - the project's `.portside.json` must allow MCP:
 
@@ -48,6 +49,26 @@ cache. A 900-second tool timeout is configured because native analysis can be
 slow.
 
 No Node, REA or package cache is shipped in the Portside binary.
+
+## Provider detection and evidence
+
+Settings → **REA providers** checks common native tools on `PATH` (Hopper,
+Ghidra, IDA, Kuna, Rizin, radare2, GDB, LLDB, Node/npx). It is advisory only:
+REA still chooses and configures its own provider, and deep decompilation needs
+the provider's licence. Install a provider and restart the REA MCP server.
+
+Settings → **REA evidence** lists the compact index of evidence IDs returned by
+this project's REA calls:
+
+- id, operation/tool, target, payload size and a short summary;
+- **inspect** opens the chat composer with an `inspect_analysis_view` prompt for
+  that evidence ID, asking for coverage, limitations and unknowns;
+- the full payload stays in the original tool card; the index is capped at 50
+  entries and deduplicated by evidence ID.
+
+The index lives at
+`%LOCALAPPDATA%\llm-client\projects\<project>\rea-evidence.json`; it is a UI
+index, not a second copy of the evidence.
 
 ## Curated read-only tools
 
@@ -121,8 +142,9 @@ the curated tool list and enable/disable round-trips with other servers present.
 
 - 14 of 274 tools are exposed by default.
 - First start is slow; the MCP chip blocks until the server is ready.
-- No target picker or evidence panel yet; the target is a Settings path.
+- Provider detection only checks `PATH`; a GUI-only install may need a shim or
+  an explicit REA-side configuration.
 - Provider selection and deeper native workflows are REA's own setup; Portside
-  only supplies the MCP connection.
+  only supplies the MCP connection and the evidence index.
 - REA's own MCP instructions are not yet imported into the system prompt; the
   preset uses a compact Portside summary instead.

@@ -521,7 +521,16 @@
         <h2>Mission</h2>
         <label class="field"><span>auto-continue</span><input type="checkbox" data-field="mission_auto_continue"></label>
         <label class="field"><span>notify when done</span><input type="checkbox" data-field="notify_done"></label>
-        <p class="lede">With auto-continue on, an unfinished mission keeps working without another message, up to 8 continuations. The taskbar flashes and the system beeps when a turn finishes or fails.</p>
+        <p class="lede">With auto-continue on, an unfinished mission keeps working without another message, up to 32 continuations. The taskbar flashes and the system beeps when a turn finishes or fails.</p>
+
+        <h2>Mission queue</h2>
+        <div class="mission-queue" id="mission-queue"></div>
+        <div class="mission-queue-actions">
+          <button class="ghost" id="mission-refresh">refresh</button>
+          <button class="ghost" id="mission-run">run queue</button>
+          <button class="ghost" id="mission-stop" disabled>stop after current</button>
+        </div>
+        <p class="lede">The queue finds unfinished missions across your projects and resumes them one chat at a time. The chat you started from is left idle. Each mission still runs under the normal gate, review and auto-continue rules.</p>
 
         <div class="gap-12"></div>
 
@@ -566,9 +575,23 @@
 
         <h2>Reverse engineering</h2>
         <label class="field"><span>REA server</span><input type="checkbox" id="rea-toggle"></label>
-        <label class="field"><span>target</span><input data-field="rea_target" placeholder="C:\path\to\app.exe or folder" spellcheck="false"></label>
+        <div class="field"><span>target</span><input data-field="rea_target" placeholder="C:\path\to\app.exe or folder" spellcheck="false"><button class="ghost rea-pick" id="rea-pick-file" type="button">file</button><button class="ghost rea-pick" id="rea-pick-folder" type="button">folder</button></div>
         <p class="lede" id="rea-status">REA is not configured.</p>
         <p class="lede">REA runs as an optional stdio MCP server through npx, with a curated read-only tool set. The project's <code>.portside.json</code> must allow MCP and include <code>rea</code> in <code>mcp_servers</code> (or leave that list empty). The first start downloads a compatible Node and REA, so it can take a minute.</p>
+
+        <h2>REA providers</h2>
+        <div class="rea-list" id="rea-providers"></div>
+        <div class="mission-queue-actions">
+          <button class="ghost" id="rea-providers-refresh">refresh detection</button>
+        </div>
+        <p class="lede">Portside only checks which native tools are on PATH. REA chooses and configures its own provider; install one of these and restart the REA MCP server. Deep decompilation needs Hopper, Ghidra, IDA or Kuna.</p>
+
+        <h2>REA evidence</h2>
+        <div class="rea-list" id="rea-evidence"></div>
+        <div class="mission-queue-actions">
+          <button class="ghost" id="rea-evidence-refresh">refresh evidence</button>
+        </div>
+        <p class="lede">Evidence IDs from this project's REA calls. Inspect opens a chat prompt that asks for the retained view, coverage, limitations and unknowns; the full payload stays in the original tool card.</p>
 
         <div class="gap-12"></div>
 
@@ -583,6 +606,12 @@
           </select>
         </label>
         <p class="lede">Auto selects from the loaded model label. An explicit profile overrides sampling, thinking, the tool-round budget, the output cap and the soft context cap.</p>
+
+        <div class="gap-12"></div>
+
+        <h2>Hugging Face</h2>
+        <label class="field"><span>access token</span><input type="password" data-field="hf_token" placeholder="hf_..." autocomplete="off" spellcheck="false"></label>
+        <p class="lede">Used for gated/private model repos and downloads. Stored locally in settings.json; leave empty for public models. The token is sent only to huggingface.co.</p>
 
         <div class="gap-12"></div>
 

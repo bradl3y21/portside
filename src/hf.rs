@@ -2,9 +2,53 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use regex::Regex;
+
 const BASE: &str = "https://huggingface.co";
+
+static TOKEN: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn token_slot() -> &'static Mutex<String> {
+    TOKEN.get_or_init(|| Mutex::new(String::new()))
+}
+
+/// Set the Hub token used by API calls and downloads. An empty value restores
+/// anonymous access. The environment remains a fallback for CLI use.
+pub fn set_token(token: &str) {
+    *token_slot().lock().unwrap() = token.trim().to_string();
+}
+
+pub fn token() -> Option<String> {
+    let stored = token_slot().lock().unwrap().clone();
+    let token = if stored.trim().is_empty() {
+        std::env::var("HF_TOKEN")
+            .or_else(|_| std::env::var("HUGGING_FACE_HUB_TOKEN"))
+            .unwrap_or_default()
+    } else {
+        stored
+    };
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+pub fn auth_header() -> Option<String> {
+    token().map(|token| format!("Bearer {token}"))
+}
+
+fn request(url: &str) -> ureq::Request {
+    let req = agent().get(url);
+    match auth_header() {
+        Some(header) => req.set("Authorization", &header),
+        None => req,
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ModelHit {
@@ -43,6 +87,15 @@ pub struct ModelInfo {
     pub card: Value,
     #[serde(default)]
     pub avatar_url: Option<String>,
+    /// README body, fetched separately from the API metadata.
+    #[serde(default)]
+    pub readme: String,
+    /// Images referenced by the README or the repo card.
+    #[serde(default)]
+    pub images: Vec<String>,
+    /// The Hub's gated value (false, true, "auto" or "manual").
+    #[serde(default)]
+    pub gated: Value,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -77,8 +130,23 @@ fn agent() -> ureq::Agent {
 }
 
 fn get_json(url: &str) -> Result<String, String> {
-    match agent().get(url).call() {
+    match request(url).call() {
         Ok(resp) => resp.into_string().map_err(|e| e.to_string()),
+        Err(ureq::Error::Status(401 | 403, _)) => Err(format!(
+            "HTTP {url} was denied; add a Hugging Face token in Settings for gated/private repos"
+        )),
+        Err(ureq::Error::Status(code, _)) => Err(format!("HTTP {code} for {url}")),
+        Err(e) => Err(format!("{e} for {url}")),
+    }
+}
+
+fn get_text(url: &str) -> Result<String, String> {
+    match request(url).call() {
+        Ok(resp) => resp.into_string().map_err(|e| e.to_string()),
+        Err(ureq::Error::Status(404, _)) => Ok(String::new()),
+        Err(ureq::Error::Status(401 | 403, _)) => Err(format!(
+            "HTTP {url} was denied; add a Hugging Face token in Settings for gated/private repos"
+        )),
         Err(ureq::Error::Status(code, _)) => Err(format!("HTTP {code} for {url}")),
         Err(e) => Err(format!("{e} for {url}")),
     }
@@ -114,7 +182,96 @@ pub fn model_info(repo: &str) -> Result<ModelInfo, String> {
         info.author = repo.split('/').next().unwrap_or("").to_string();
     }
     info.avatar_url = avatar_url(&info.author);
+    info.readme = readme(repo).unwrap_or_default();
+    info.images = readme_images(repo, &info.readme);
     Ok(info)
+}
+
+fn readme(repo: &str) -> Result<String, String> {
+    for rev in ["main", "master"] {
+        let body = get_text(&format!("{BASE}/{repo}/resolve/{rev}/README.md"))?;
+        if !body.trim().is_empty() {
+            return Ok(strip_front_matter(&body).chars().take(24_000).collect());
+        }
+    }
+    Ok(String::new())
+}
+
+fn strip_front_matter(text: &str) -> String {
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    if !text.starts_with("---") {
+        return text.to_string();
+    }
+    let mut lines = text.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return text.to_string();
+    }
+    let mut body = String::new();
+    let mut closed = false;
+    for line in lines {
+        if !closed {
+            if line.trim() == "---" {
+                closed = true;
+            }
+            continue;
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
+    if closed {
+        body
+    } else {
+        text.to_string()
+    }
+}
+
+fn resolve_image(repo: &str, raw: &str) -> Option<String> {
+    let src = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+    if src.is_empty() || src.starts_with("data:") {
+        return None;
+    }
+    if src.starts_with("https://") || src.starts_with("http://") {
+        if src.contains("img.shields.io") {
+            return None;
+        }
+        return Some(src.to_string());
+    }
+    if src.starts_with("//") {
+        return Some(format!("https:{src}"));
+    }
+    let path = src.trim_start_matches('/');
+    Some(format!("{BASE}/{repo}/resolve/main/{path}"))
+}
+
+fn readme_images(repo: &str, readme: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(markdown) = Regex::new(r#"!\[[^\]]*\]\(\s*([^)\s]+)"#) else {
+        return out;
+    };
+    let Ok(html) = Regex::new(r#"(?i)<img[^>]+src=["']([^"']+)"#) else {
+        return out;
+    };
+    for cap in markdown.captures_iter(readme) {
+        if let Some(url) = cap.get(1).and_then(|m| resolve_image(repo, m.as_str())) {
+            if !out.contains(&url) {
+                out.push(url);
+            }
+        }
+        if out.len() >= 4 {
+            return out;
+        }
+    }
+    for cap in html.captures_iter(readme) {
+        if let Some(url) = cap.get(1).and_then(|m| resolve_image(repo, m.as_str())) {
+            if !out.contains(&url) {
+                out.push(url);
+            }
+        }
+        if out.len() >= 4 {
+            break;
+        }
+    }
+    out
 }
 
 fn avatar_url(author: &str) -> Option<String> {
@@ -161,6 +318,26 @@ mod tests {
         .unwrap();
         assert_eq!(hit.id, "bartowski/Qwen-GGUF");
         assert_eq!(hit.last_modified.as_deref(), Some("2024-09-19T14:54:16.000Z"));
+    }
+
+    #[test]
+    fn readme_front_matter_and_images_are_resolved() {
+        let readme = strip_front_matter("---\nlicense: apache-2.0\n---\n# Model\n![shot](images/shot.png)\n<img src=\"docs/arch.png\">\n");
+        assert!(readme.starts_with("# Model"));
+        assert!(!readme.contains("license:"));
+        let images = readme_images("acme/model", &readme);
+        assert!(images.contains(&format!("{BASE}/acme/model/resolve/main/images/shot.png")));
+        assert!(images.contains(&format!("{BASE}/acme/model/resolve/main/docs/arch.png")));
+        let badges = readme_images("acme/model", "![b](https://img.shields.io/badge/x)");
+        assert!(badges.is_empty());
+    }
+
+    #[test]
+    fn token_sets_the_bearer_header() {
+        set_token("hf_test_token");
+        assert_eq!(auth_header().as_deref(), Some("Bearer hf_test_token"));
+        set_token("");
+        assert!(auth_header().is_none());
     }
 
     #[test]

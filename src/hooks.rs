@@ -1069,19 +1069,70 @@ mod tests {
     #[test]
     fn http_hook_parses_a_json_decision() {
         use std::io::{Read, Write};
-        use std::net::TcpListener;
+        use std::net::{Shutdown, TcpListener};
+        use std::time::{Duration, Instant};
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
-            // Serve a few connections: ureq can probe and then reconnect, and
-            // one-shot servers made this test flaky under a parallel run.
-            for _ in 0..4 {
-                let Ok((mut socket, _)) = listener.accept() else {
-                    return;
+            // Serve a few connections: ureq can probe and then reconnect. Stop
+            // after a short idle period so the thread never outlives the suite.
+            let mut deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let (mut socket, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => return,
                 };
+                deadline = Instant::now() + Duration::from_secs(3);
+                let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
+                // Read the whole request before answering. A one-shot read can
+                // answer while the client is still writing, and the reset can
+                // discard the response under a parallel test run.
+                let mut request = Vec::new();
                 let mut buf = [0u8; 4096];
-                let _ = socket.read(&mut buf);
+                let mut header_end = None;
+                let mut content_length = 0usize;
+                loop {
+                    let n = match socket.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(_) => break,
+                    };
+                    request.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let head = String::from_utf8_lossy(&request[..pos]);
+                            content_length = head
+                                .lines()
+                                .find_map(|line| {
+                                    let (key, value) = line.split_once(':')?;
+                                    if key.eq_ignore_ascii_case("content-length") {
+                                        value.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                        }
+                    }
+                    if let Some(start) = header_end {
+                        if request.len() >= start + content_length {
+                            break;
+                        }
+                    }
+                    if request.len() > 1_000_000 {
+                        break;
+                    }
+                }
                 let body = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"http nope"}}"#;
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1089,6 +1140,7 @@ mod tests {
                     body
                 );
                 let _ = socket.write_all(response.as_bytes());
+                let _ = socket.shutdown(Shutdown::Write);
             }
         });
         let dir = temp("http");

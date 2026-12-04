@@ -158,13 +158,14 @@ Every child, blocking or background, writes two files:
 ```
 
 The first is metadata (agent, prompt, status, report, worktree, model, port,
-timestamps); the second is the full child conversation, updated after every
-tool round. The metadata file is separate so the panel can poll status without
-reading transcripts.
+timestamps, cumulative prompt/completion tokens and rounds); the second is the
+full child conversation, updated after every tool round. The metadata file is
+separate so the panel can poll status without reading transcripts.
 
 `Ctrl+Alt+A` opens the **Agents** panel (also in the palette):
 
-- the list shows status, agent, description, age and the model:port that ran it;
+- the list shows status, agent, description, age, cumulative tokens/rounds and
+  the model:port that ran it;
 - selecting a child shows its report and complete transcript;
 - background children have Stop; every child with a worktree has Diff, Apply
   and Remove;
@@ -283,13 +284,13 @@ The test project, worktrees and mock were cleaned up after the run.
 
 ## Open work
 
-- Per-child model/profile selection and live token counts in the panel; the
-  panel currently shows status, duration, report and transcript.
+- Per-child model/profile selection is still next; the panel already shows live
+  cumulative tokens, rounds, status, duration, report and transcript.
 - Merge conflict handling: Apply uses `git apply --index` and refuses a dirty
   main tree; a three-way UI is the next step.
 - External read-only docs roots so explore can read installed toolchains
   without shell.
 - A real-model comparison: same task with 1, 2 and 4 children; measure wall
   clock, tokens, gate outcome and KV pressure.
-- Background mission scheduling: a whole mission that continues while the
-  parent chat is idle, rather than per-child background work.
+- Background mission scheduling is handled by the Settings mission queue; it
+  resumes unfinished missions one chat at a time while the parent chat is idle.

@@ -4,10 +4,12 @@
 //! tools return bounded results. The model gets line-addressed slices and
 //! snippets, never an unbounded repository dump.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -65,8 +67,16 @@ pub struct ListFiles {
 pub struct MapEntry {
     pub path: String,
     pub bytes: u64,
-    /// Query hits used by the ranked map; zero for a plain inventory.
+    /// Query hits plus the import-graph PageRank boost.
     pub hits: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct MapFile {
+    rel: String,
+    bytes: u64,
+    hits: usize,
+    imports: Vec<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -446,7 +456,7 @@ impl Workspace {
             return self.repo_map(limit);
         }
         let limit = limit.clamp(20, 800);
-        let mut out = Vec::new();
+        let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
         let mut truncated = false;
         self.walk(&self.root, &mut |path| {
             let rel = match path
@@ -457,32 +467,58 @@ impl Workspace {
                 Some(v) if !v.is_empty() => v,
                 _ => return true,
             };
-            let meta = fs::metadata(path).ok();
-            let bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-            let lower_path = rel.to_lowercase();
-            let path_hits = terms.iter().filter(|term| lower_path.contains(*term)).count();
-            let mut body_hits = 0usize;
-            if bytes <= MAX_FILE_BYTES {
-                if let Ok(data) = fs::read(path) {
-                    if !data.iter().take(4096).any(|b| *b == 0) {
-                        let lower = String::from_utf8_lossy(&data).to_lowercase();
-                        body_hits = terms
-                            .iter()
-                            .map(|term| lower.matches(term).count().min(20))
-                            .sum();
-                    }
-                }
-            }
-            let hits = path_hits * 20 + body_hits;
-            if hits > 0 {
-                out.push(MapEntry { path: rel, bytes, hits });
-            }
-            if out.len() >= 4000 {
+            let bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            files.push((rel, path.to_path_buf(), bytes));
+            if files.len() >= 4000 {
                 truncated = true;
                 return false;
             }
             true
         })?;
+        let known: HashMap<String, usize> = files
+            .iter()
+            .enumerate()
+            .map(|(index, (rel, _, _))| (rel.to_lowercase(), index))
+            .collect();
+        let mut scored: Vec<MapFile> = Vec::with_capacity(files.len());
+        let mut read_budget = 32 * 1024 * 1024usize;
+        for (rel, path, bytes) in &files {
+            let lower_path = rel.to_lowercase();
+            let path_hits = terms.iter().filter(|term| lower_path.contains(*term)).count();
+            let mut body_hits = 0usize;
+            let mut imports = Vec::new();
+            if *bytes <= MAX_FILE_BYTES && read_budget > 0 {
+                if let Ok(data) = fs::read(path) {
+                    if !data.iter().take(4096).any(|b| *b == 0) {
+                        read_budget = read_budget.saturating_sub(data.len());
+                        let text = String::from_utf8_lossy(&data);
+                        let lower = text.to_lowercase();
+                        body_hits = terms
+                            .iter()
+                            .map(|term| lower.matches(term).count().min(20))
+                            .sum();
+                        imports = import_targets(rel, &text, &known);
+                    }
+                }
+            }
+            scored.push(MapFile {
+                rel: rel.clone(),
+                bytes: *bytes,
+                hits: path_hits * 20 + body_hits,
+                imports,
+            });
+        }
+        let ranks = page_rank(&scored);
+        let mut out: Vec<MapEntry> = scored
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| file.hits > 0)
+            .map(|(index, file)| MapEntry {
+                path: file.rel.clone(),
+                bytes: file.bytes,
+                hits: file.hits + (ranks.get(index).copied().unwrap_or(0.0) * 10_000.0) as usize,
+            })
+            .collect();
         out.sort_by(|a, b| b.hits.cmp(&a.hits).then_with(|| a.path.cmp(&b.path)));
         if out.len() > limit {
             out.truncate(limit);
@@ -638,6 +674,190 @@ fn is_sensitive(path: &str) -> bool {
         || name == "credentials"
 }
 
+fn join_rel(dir: &str, spec: &str) -> String {
+    let spec = spec
+        .replace('\\', "/")
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let mut parts: Vec<&str> = dir.split('/').filter(|part| !part.is_empty()).collect();
+    for part in spec.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/").to_lowercase()
+}
+
+fn resolve_known(known: &HashMap<String, usize>, base: &str) -> Option<usize> {
+    let base = base.trim_matches('/').to_lowercase();
+    if base.is_empty() {
+        return None;
+    }
+    let mut candidates = vec![base.clone()];
+    for ext in [
+        ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".c", ".cc", ".cpp",
+        ".h", ".hpp", ".cs",
+    ] {
+        candidates.push(format!("{base}{ext}"));
+    }
+    for index in [
+        "mod.rs",
+        "index.ts",
+        "index.tsx",
+        "index.js",
+        "index.jsx",
+        "__init__.py",
+    ] {
+        candidates.push(format!("{base}/{index}"));
+    }
+    candidates
+        .iter()
+        .find_map(|candidate| known.get(candidate).copied())
+}
+
+fn rust_mod_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^\s*(?:pub\s+)?mod\s+([A-Za-z0-9_]+)\s*;").unwrap())
+}
+
+fn rust_use_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?m)^\s*(?:pub\s+)?use\s+(?:crate|self|super)::([A-Za-z0-9_:]+)").unwrap()
+    })
+}
+
+fn js_import_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?m)(?:from\s+|require\(\s*|import\s+)["']([^"']+)["']"#).unwrap()
+    })
+}
+
+fn py_import_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?m)^\s*(?:from\s+([.\w]+)\s+import|import\s+([.\w]+))").unwrap()
+    })
+}
+
+fn c_include_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?m)^\s*#\s*include\s+["<]([^">]+)[">]"#).unwrap())
+}
+
+/// Lightweight import edges for the semantic map. This is deliberately
+/// tree-sitter-free: a small regex set keeps the binary and the map fast while
+/// still surfacing the module graph that PageRank needs.
+fn import_targets(rel: &str, text: &str, known: &HashMap<String, usize>) -> Vec<usize> {
+    let dir = rel.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
+    let ext = rel.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+    let mut out = Vec::new();
+    let mut add = |base: String| {
+        if let Some(index) = resolve_known(known, &base) {
+            if !out.contains(&index) {
+                out.push(index);
+            }
+        }
+    };
+    match ext {
+        "rs" => {
+            for capture in rust_mod_re().captures_iter(text) {
+                add(join_rel(dir, &capture[1]));
+            }
+            for capture in rust_use_re().captures_iter(text) {
+                let pieces: Vec<&str> = capture[1].split("::").collect();
+                for end in (1..=pieces.len()).rev() {
+                    add(join_rel(dir, &pieces[..end].join("/")));
+                }
+            }
+        }
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => {
+            for capture in js_import_re().captures_iter(text) {
+                let spec = capture[1].trim();
+                if spec.starts_with('.') || spec.starts_with('/') {
+                    add(join_rel(dir, spec));
+                    if let Some(stem) = spec.rsplit_once('/') {
+                        add(join_rel(dir, &format!("{}/index", stem.0)));
+                    }
+                }
+            }
+        }
+        "py" => {
+            for capture in py_import_re().captures_iter(text) {
+                let module = capture
+                    .get(1)
+                    .or_else(|| capture.get(2))
+                    .map(|m| m.as_str())
+                    .unwrap_or("");
+                if module.is_empty() {
+                    continue;
+                }
+                let dots = module.chars().take_while(|c| *c == '.').count();
+                let rest = module.trim_start_matches('.');
+                if rest.is_empty() {
+                    continue;
+                }
+                let mut base = dir.to_string();
+                for _ in 1..dots {
+                    base.push_str("/..");
+                }
+                add(join_rel(&base, &rest.replace('.', "/")));
+            }
+        }
+        "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh" => {
+            for capture in c_include_re().captures_iter(text) {
+                add(join_rel(dir, &capture[1]));
+                add(join_rel("", &capture[1]));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn page_rank(files: &[MapFile]) -> Vec<f64> {
+    let n = files.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut incoming: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut degree = vec![0usize; n];
+    for (from, file) in files.iter().enumerate() {
+        for &to in &file.imports {
+            if to < n && to != from {
+                incoming[to].push(from);
+                degree[from] += 1;
+            }
+        }
+    }
+    let damping = 0.85;
+    let mut rank = vec![1.0 / n as f64; n];
+    for _ in 0..10 {
+        let dangling: f64 = (0..n)
+            .filter(|index| degree[*index] == 0)
+            .map(|index| rank[index])
+            .sum();
+        let dangling_share = damping * dangling / n as f64;
+        let mut next = vec![(1.0 - damping) / n as f64 + dangling_share; n];
+        for to in 0..n {
+            for &from in &incoming[to] {
+                if degree[from] > 0 {
+                    next[to] += damping * rank[from] / degree[from] as f64;
+                }
+            }
+        }
+        rank = next;
+    }
+    rank
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -736,6 +956,54 @@ mod tests {
         assert!(map[0].hits > 0);
         assert!(!map.iter().any(|e| e.path == "README.md"));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn import_graph_resolves_relative_modules_and_ranks_central_files() {
+        let known: HashMap<String, usize> = [
+            ("src/main.rs", 0),
+            ("src/auth.rs", 1),
+            ("src/util.rs", 2),
+            ("web/app.ts", 3),
+            ("web/lib.ts", 4),
+            ("pkg/main.py", 5),
+            ("pkg/core.py", 6),
+        ]
+        .into_iter()
+        .map(|(path, index)| (path.to_string(), index))
+        .collect();
+        let rust = import_targets(
+            "src/main.rs",
+            "mod auth;\nuse crate::util::helper;\n",
+            &known,
+        );
+        assert!(rust.contains(&1), "{rust:?}");
+        assert!(rust.contains(&2), "{rust:?}");
+        let ts = import_targets("web/app.ts", "import { x } from \"./lib\";\n", &known);
+        assert!(ts.contains(&4), "{ts:?}");
+        let py = import_targets("pkg/main.py", "from .core import x\n", &known);
+        assert!(py.contains(&6), "{py:?}");
+
+        let files = vec![
+            MapFile {
+                rel: "a".into(),
+                imports: vec![1, 2],
+                ..MapFile::default()
+            },
+            MapFile {
+                rel: "b".into(),
+                imports: vec![],
+                ..MapFile::default()
+            },
+            MapFile {
+                rel: "c".into(),
+                imports: vec![1],
+                ..MapFile::default()
+            },
+        ];
+        let ranks = page_rank(&files);
+        assert!(ranks[1] > ranks[0], "{ranks:?}");
+        assert!(ranks[1] > ranks[2], "{ranks:?}");
     }
 
     #[test]

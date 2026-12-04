@@ -74,13 +74,18 @@ The `project` preset starts with one read-only planner task. The planner returns
 a compact JSON task graph (4-24 tasks, up to 32 accepted, with dependencies and
 owned files). The host validates ids, dependencies, cycles, the task ceiling and
 writer ownership, synthesizes prompts/acceptance checks and ensures a final
-review exists; if the JSON is invalid or the planner fails, the host falls back
-to the `web` preset graph. This is the multi-day path: the graph can describe a
-roadmap larger than one sitting, and milestone replanning can add 1-12 tasks at
-a time. Replanned writers are checked against every earlier planner batch, not
-just the current one; normalized paths make `./a.js`, `src\a.js` and `A.js`
-count as the same ownership. Host-generated `fix-*` writers are exempt because
-they intentionally touch files named by a failure or review.
+review exists. If the JSON is invalid or the planner fails, a `project` run
+falls back to a generic research -> implement -> review graph; `web`, `app` and
+`review` use their own preset graphs. A project run never falls back to
+web-page tasks. This is the multi-day path: the graph can describe a roadmap
+larger than one sitting, and milestone replanning can add 1-12 tasks at a time.
+Replanned writers are checked against every earlier planner batch, not just the
+current one; normalized paths make `./a.js`, `src\a.js` and `A.js` count as the
+same ownership. A later writer may reuse a file when it depends on the earlier
+writer (directly or through a verify/review task), so an implement -> verify ->
+fix chain is valid; two independent writers may not overlap. Host-generated
+`fix-*` writers are exempt because they intentionally touch files named by a
+failure or review.
 
 ## Durable team runs (v1)
 

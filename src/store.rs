@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -49,8 +50,13 @@ pub fn now() -> u64 {
         .unwrap_or(0)
 }
 
+/// A process-unique chat id. The old second-resolution `chat-<seconds>` could
+/// hand the same id to two chats (or two tests) created in one second, and a
+/// restart could collide with the previous process' last id.
 pub fn new_id() -> String {
-    format!("chat-{}", now())
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("chat-{}-{}-{}", now(), std::process::id(), seq)
 }
 
 /// A deterministic, no-LLM checkpoint for one chat. It lives beside the chat
@@ -133,7 +139,7 @@ pub struct Mission {
     pub updated: u64,
 }
 
-pub fn mission_path(project: &str, chat_id: &str) -> PathBuf {
+pub fn missions_dir(project: &str) -> PathBuf {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
     let d = if project.trim().is_empty() {
         Path::new(&base).join("llm-client").join("missions")
@@ -145,7 +151,44 @@ pub fn mission_path(project: &str, chat_id: &str) -> PathBuf {
             .join("missions")
     };
     let _ = fs::create_dir_all(&d);
-    d.join(format!("{chat_id}.json"))
+    d
+}
+
+pub fn mission_path(project: &str, chat_id: &str) -> PathBuf {
+    missions_dir(project).join(format!("{chat_id}.json"))
+}
+
+/// Every persisted mission for a project, newest first, skipping malformed
+/// files. The caller decides which missions are unfinished.
+pub fn list_missions(project: &str) -> Vec<(String, Mission)> {
+    let dir = missions_dir(project);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|x| x.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(chat) = path
+            .file_stem()
+            .and_then(|x| x.to_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(mission) = serde_json::from_str::<Mission>(raw.trim_start_matches('\u{feff}'))
+        else {
+            continue;
+        };
+        out.push((chat, mission));
+    }
+    out.sort_by(|a, b| b.1.updated.cmp(&a.1.updated).then_with(|| a.0.cmp(&b.0)));
+    out
 }
 
 pub fn load_mission(project: &str, chat_id: &str) -> Mission {
@@ -164,6 +207,61 @@ pub fn save_mission(project: &str, chat_id: &str, mission: &Mission) -> Result<(
     }
     let raw = serde_json::to_string_pretty(mission).map_err(|e| e.to_string())?;
     fs::write(mission_path(project, chat_id), raw).map_err(|e| e.to_string())
+}
+
+/// One retained REA evidence record. The full payload stays in the tool card;
+/// this is the compact index the Settings panel shows.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ReaEvidence {
+    pub id: String,
+    #[serde(default)]
+    pub tool: String,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub created: u64,
+    #[serde(default)]
+    pub summary: String,
+}
+
+fn rea_evidence_path(project: &str) -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
+    let dir = if project.trim().is_empty() {
+        Path::new(&base).join("llm-client")
+    } else {
+        Path::new(&base)
+            .join("llm-client")
+            .join("projects")
+            .join(project)
+    };
+    let _ = fs::create_dir_all(&dir);
+    dir.join("rea-evidence.json")
+}
+
+pub fn load_rea_evidence(project: &str) -> Vec<ReaEvidence> {
+    let Ok(raw) = fs::read_to_string(rea_evidence_path(project)) else {
+        return Vec::new();
+    };
+    serde_json::from_str(raw.trim_start_matches('\u{feff}')).unwrap_or_default()
+}
+
+pub fn append_rea_evidence(project: &str, entry: ReaEvidence) -> Result<(), String> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _guard = LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap();
+    if entry.id.trim().is_empty() {
+        return Ok(());
+    }
+    let mut list = load_rea_evidence(project);
+    list.retain(|old| old.id != entry.id);
+    list.insert(0, entry);
+    list.truncate(50);
+    let raw = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
+    fs::write(rea_evidence_path(project), raw).map_err(|e| e.to_string())
 }
 
 /// The last compaction result for one chat, kept beside the chat so a failure
@@ -697,6 +795,73 @@ mod tests {
         assert_eq!(loaded.goal, "ship the gate");
         assert_eq!(loaded.evidence, ["GATE PASS"]);
         let _ = fs::remove_file(mission_path(&project, "chat-1"));
+    }
+
+    #[test]
+    fn rea_evidence_is_deduped_and_newest_first() {
+        let project = format!("rea-evidence-{}", std::process::id());
+        append_rea_evidence(
+            &project,
+            ReaEvidence {
+                id: "ev1".into(),
+                tool: "inspect_pe_imports".into(),
+                bytes: 10,
+                created: 1,
+                ..ReaEvidence::default()
+            },
+        )
+        .unwrap();
+        append_rea_evidence(
+            &project,
+            ReaEvidence {
+                id: "ev2".into(),
+                tool: "trace_feature".into(),
+                bytes: 20,
+                created: 2,
+                ..ReaEvidence::default()
+            },
+        )
+        .unwrap();
+        append_rea_evidence(
+            &project,
+            ReaEvidence {
+                id: "ev1".into(),
+                tool: "inspect_pe_imports".into(),
+                bytes: 30,
+                created: 3,
+                ..ReaEvidence::default()
+            },
+        )
+        .unwrap();
+        let list = load_rea_evidence(&project);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "ev1");
+        assert_eq!(list[0].bytes, 30);
+        assert_eq!(list[1].id, "ev2");
+        let _ = fs::remove_file(rea_evidence_path(&project));
+    }
+
+    #[test]
+    fn lists_missions_newest_first() {
+        let project = format!("mission-list-{}", std::process::id());
+        let older = Mission {
+            goal: "older".into(),
+            updated: 1,
+            ..Mission::default()
+        };
+        let newer = Mission {
+            goal: "newer".into(),
+            updated: 2,
+            ..Mission::default()
+        };
+        save_mission(&project, "chat-a", &older).unwrap();
+        save_mission(&project, "chat-b", &newer).unwrap();
+        let listed = list_missions(&project);
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].0, "chat-b");
+        assert_eq!(listed[0].1.goal, "newer");
+        assert_eq!(listed[1].0, "chat-a");
+        let _ = fs::remove_dir_all(missions_dir(&project));
     }
 
     #[test]

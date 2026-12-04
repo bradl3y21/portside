@@ -90,6 +90,24 @@ gate and requests the independent review. This is what makes a mission survive
 a restart or a closed laptop, not just one long turn. It only starts when the
 model server is ready and the current chat has a non-empty goal.
 
+## Mission queue
+
+Settings → Mission → **Mission queue** lists every unfinished mission across the
+project list. **run queue** resumes them one at a time:
+
+- it opens each project/chat and sends the same resume prompt used by boot/chat
+  open;
+- it waits for the turn to finish, then moves to the next mission;
+- the chat you started from is left idle;
+- **stop after current** stops scheduling new missions but lets the active turn
+  finish;
+- a mission that is still unfinished after its turn is counted as skipped and
+  is left visible for the next queue run.
+
+The queue is UI-driven: it uses the open app and the same model server, so it
+does not run after the app is closed. Team chats are skipped because durable
+team runs have their own resume path.
+
 ## Notifications
 
 Settings → Mission → **notify when done** (default on) flashes the taskbar and

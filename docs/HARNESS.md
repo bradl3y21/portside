@@ -41,6 +41,24 @@ This is progressive disclosure: a 50-skill library costs a short line per skill,
 not 50 full bodies. Duplicate names are resolved first by `.portside`, then
 `.claude`, then `.agents`. A leading UTF-8 BOM is tolerated.
 
+## 1a. Context-bounded requests
+
+The app reads the running server's real context (`/props`
+`default_generation_settings.n_ctx`, or `max_context` from `/health`) and uses
+the smaller of that and the configured context. Before every streaming request,
+`chat::stream_turn` fits the message list to `ctx - max_tokens - 2048`:
+
+- the system prompt, the task request and the newest assistant/tool round are
+  always kept;
+- older rounds are dropped from the middle;
+- any single message is capped at 12k characters (head + tail with a truncation
+  marker);
+- an assistant tool call and its tool results stay grouped, so chat templates
+  never see an orphan tool result.
+
+This is the last line of defence for long team runs. Without it a 65k server can
+receive a 106k prompt after enough tool rounds and crash.
+
 ## 2. Ranked repo map and fast check
 
 ### Ranked repo map
@@ -51,13 +69,17 @@ not 50 full bodies. Duplicate names are resolved first by `.portside`, then
 {"query": "login token refresh", "limit": 40}
 ```
 
-Files are ranked by path matches (weighted heavily), body term hits, and then
-path order. The result shows each file's size and hit count. The model reads
-the top files; it does not receive a repository dump.
+Files are ranked by path matches (weighted heavily), body term hits, and an
+import-graph **PageRank** boost. The graph is built from lightweight regex
+edges for Rust (`mod`, `use crate/self/super`), JS/TS relative imports,
+Python relative/absolute imports and C/C++ `#include`. LSP workspace symbols
+add a semantic boost when a language server is available. The result shows each
+file's size and combined hit count; the model reads the top files and does not
+receive a repository dump.
 
-This is the **v1 ranker**: term-based path/body scoring, not yet tree-sitter
-symbol extraction plus PageRank. The tool contract is stable, so a symbol-level
-ranker can replace the scoring later without changing the model interface.
+This is the **v2 ranker**. It stays tree-sitter-free so the binary and the map
+remain fast; a full symbol graph can replace the regex edges later without
+changing the tool contract.
 
 ### Fast check
 
@@ -158,8 +180,8 @@ Live checks in the copy on 2026-12-02 and 2026-12-03:
 
 - No full LSP client yet. The fast `check` command is the feedback loop; LSP
   diagnostics are the next step.
-- The v1 repo map ranks files, not symbols. tree-sitter + PageRank is the next
-  step.
+- The repo map ranks files by term hits, import-graph PageRank and optional LSP
+  symbols. It is not a full tree-sitter symbol graph yet.
 - Features are model-maintained. The harness enforces the list, but a model can
   mark a feature `passes` with weak evidence; the independent reviewer is the
   check on that.

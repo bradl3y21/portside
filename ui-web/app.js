@@ -43,6 +43,10 @@
     hfQuery: "",
     hfRepo: "",
     moveChat: null,
+    missions: [],
+    missionQueueRunning: false,
+    reaProviders: [],
+    reaEvidence: [],
     hfInfo: null,
     hfFiles: [],
     hfDownloading: false,
@@ -125,6 +129,11 @@
       if (!state.teamChat) teamGoal?.focus();
     }
     if (page === "models") refreshHfStatus();
+    if (page === "settings") {
+      refreshMissions();
+      refreshReaProviders();
+      refreshReaEvidence();
+    }
   }
 
   for (const tab of tabs) tab.addEventListener("click", () => activate(tab.dataset.page));
@@ -1163,8 +1172,15 @@
       row.className = "file-row" + (member.id === teamMemberId ? " is-active" : "");
       const age = member.age ? ` · ${member.age}s` : "";
       const model = member.model ? ` · ${member.model}:${member.port || ""}` : "";
-      row.textContent = `${member.status} · ${member.agent} · ${member.description}${age}${model}`;
-      row.title = `${member.prompt || member.description}${model}`;
+      const tokens = member.total_tokens
+        ? ` · ${member.total_tokens} tok${member.rounds ? `/${member.rounds}r` : ""}`
+        : "";
+      row.textContent = `${member.status} · ${member.agent} · ${member.description}${age}${model}${tokens}`;
+      row.title = `${member.prompt || member.description}${model}${
+        member.total_tokens
+          ? `\nin ${member.prompt_tokens || 0} · out ${member.completion_tokens || 0}`
+          : ""
+      }`;
       row.addEventListener("click", () => selectTeamMember(member.id));
       teamList.append(row);
     }
@@ -1209,7 +1225,10 @@
       status.className = "meta";
       const age = member.age ? ` · ${member.age}s` : "";
       const model = member.model ? ` · ${member.model}:${member.port || ""}` : "";
-      status.textContent = `${member.status}${age}${model}`;
+      const tokens = member.total_tokens
+        ? ` · ${member.total_tokens} tok${member.rounds ? `/${member.rounds}r` : ""}`
+        : "";
+      status.textContent = `${member.status}${age}${model}${tokens}`;
       card.append(role, status);
       const detail = String(member.report || "").trim().split("\n")[0];
       if (detail) {
@@ -3272,6 +3291,7 @@
     const badges = [];
     for (const [label, value] of [
       ["license", card.license],
+      ["gated", info.gated === true ? "yes" : info.gated === "auto" || info.gated === "manual" ? info.gated : ""],
       ["base", card.base_model],
       ["languages", card.language],
       ["quantized by", card.quantized_by],
@@ -3301,7 +3321,125 @@
     meta.textContent = bits.join("  ·  ");
 
     main.append(title, id, stats, badgeBox, meta);
+    const images = (info.images || []).slice(0, 4);
+    if (images.length) {
+      const gallery = document.createElement("div");
+      gallery.className = "hf-gallery";
+      for (const url of images) {
+        const img = document.createElement("img");
+        img.className = "hf-card-image";
+        img.loading = "lazy";
+        img.referrerPolicy = "no-referrer";
+        img.alt = "";
+        img.src = url;
+        img.addEventListener("error", () => img.remove());
+        gallery.append(img);
+      }
+      main.append(gallery);
+    }
+    if (info.readme) {
+      const details = document.createElement("details");
+      details.className = "hf-readme";
+      const summary = document.createElement("summary");
+      summary.textContent = "model card";
+      const body = document.createElement("div");
+      body.className = "hf-readme-body";
+      body.append(hfMarkdown(info.readme));
+      details.append(summary, body);
+      main.append(details);
+    }
     box.append(image, main);
+  }
+
+  function hfInline(target, text) {
+    const parts = String(text).split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+    for (const part of parts) {
+      if (!part) continue;
+      if (part.startsWith("**") && part.endsWith("**")) {
+        const bold = document.createElement("strong");
+        bold.textContent = part.slice(2, -2);
+        target.append(bold);
+      } else if (part.startsWith("`") && part.endsWith("`")) {
+        const code = document.createElement("code");
+        code.textContent = part.slice(1, -1);
+        target.append(code);
+      } else {
+        target.append(document.createTextNode(part));
+      }
+    }
+  }
+
+  function hfMarkdown(text) {
+    const frag = document.createDocumentFragment();
+    const lines = String(text || "").split(/\r?\n/);
+    let code = null;
+    let list = null;
+    let para = null;
+    const flushPara = () => {
+      para = null;
+    };
+    const flushCode = () => {
+      if (!code) return;
+      const pre = document.createElement("pre");
+      pre.textContent = code.join("\n");
+      frag.append(pre);
+      code = null;
+    };
+    for (const line of lines) {
+      if (line.trim().startsWith("```")) {
+        flushPara();
+        list = null;
+        if (code) flushCode();
+        else {
+          flushCode();
+          code = [];
+        }
+        continue;
+      }
+      if (code) {
+        code.push(line);
+        continue;
+      }
+      if (!line.trim()) {
+        flushPara();
+        list = null;
+        continue;
+      }
+      if (/^!\[/.test(line.trim())) continue;
+      const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+      if (heading) {
+        flushPara();
+        list = null;
+        const h = document.createElement("div");
+        h.className = `hf-md-h${heading[1].length}`;
+        h.textContent = heading[2];
+        frag.append(h);
+        continue;
+      }
+      const item = /^\s*(?:[-*+]|\d+[.)])\s+(.*)$/.exec(line);
+      if (item) {
+        flushPara();
+        if (!list) {
+          list = document.createElement("ul");
+          frag.append(list);
+        }
+        const li = document.createElement("li");
+        hfInline(li, item[1].replace(/\[([^\]]+)\]\([^)]+\)/g, "$1"));
+        list.append(li);
+        continue;
+      }
+      list = null;
+      if (!para) {
+        para = document.createElement("p");
+        frag.append(para);
+      } else {
+        para.append(" ");
+      }
+      hfInline(para, line.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1"));
+    }
+    flushPara();
+    flushCode();
+    return frag;
   }
 
   function hfMonogram(name) {
@@ -3686,6 +3824,223 @@
     { name: "models", desc: "Open the Models tab" },
     { name: "settings", desc: "Open Settings" },
   ];
+
+  function renderMissions() {
+    const box = $("#mission-queue");
+    if (!box) return;
+    box.replaceChildren();
+    if (!state.missions.length) {
+      const empty = document.createElement("div");
+      empty.className = "meta";
+      empty.textContent = "no unfinished missions";
+      box.append(empty);
+    }
+    for (const item of state.missions) {
+      const row = document.createElement("div");
+      row.className = "mission-queue-row";
+      const title = document.createElement("div");
+      title.className = "mission-queue-title";
+      title.textContent = item.title || item.chat;
+      const meta = document.createElement("div");
+      meta.className = "mission-queue-meta";
+      meta.textContent = `${item.project_name} · ${item.pending_steps} step(s) · ${
+        item.pending_features
+      } feature(s) · ${item.goal}`;
+      row.append(title, meta);
+      box.append(row);
+    }
+    const run = $("#mission-run");
+    const stop = $("#mission-stop");
+    const refresh = $("#mission-refresh");
+    if (run) run.disabled = state.missionQueueRunning || !state.missions.length;
+    if (stop) stop.disabled = !state.missionQueueRunning;
+    if (refresh) refresh.disabled = state.missionQueueRunning;
+  }
+
+  function refreshMissions() {
+    return ipc("missions")
+      .then((d) => {
+        state.missions = d.missions || [];
+        renderMissions();
+      })
+      .catch(showError);
+  }
+
+  function sleep(ms) {
+    return new Promise((resolve) => window.setTimeout(resolve, ms));
+  }
+
+  async function waitForQueueTurn() {
+    const started = Date.now();
+    let sawGenerating = false;
+    while (state.missionQueueRunning) {
+      if (state.generating) sawGenerating = true;
+      else if (sawGenerating) return true;
+      else if (Date.now() - started > 15_000) return false;
+      if (Date.now() - started > 6 * 60 * 60 * 1000) return false;
+      await sleep(500);
+    }
+    return false;
+  }
+
+  async function runMissionQueue() {
+    if (state.missionQueueRunning) return;
+    if (state.generating) {
+      setStatus("mission queue needs an idle turn", "stop the current turn first");
+      return;
+    }
+    await refreshMissions();
+    if (!state.missions.length) {
+      setStatus("mission queue empty", "no unfinished missions");
+      return;
+    }
+    if (!state.ready) {
+      setStatus("mission queue needs a server", "start a model server first");
+      return;
+    }
+    const queue = state.missions.slice();
+    state.missionQueueRunning = true;
+    renderMissions();
+    let ran = 0;
+    let skipped = 0;
+    for (let index = 0; index < queue.length; index++) {
+      if (!state.missionQueueRunning) break;
+      const item = queue[index];
+      setStatus(
+        `mission queue ${index + 1}/${queue.length}`,
+        item.title || item.goal
+      );
+      try {
+        applyProject(await ipc("open_project", { id: item.project }));
+        applyChatState(await ipc("open_chat", { id: item.chat }));
+        sendPrompt(
+          item.resume ||
+            `Mission mode: resume the unfinished mission. Goal: ${item.goal}.`
+        );
+        const finished = await waitForQueueTurn();
+        if (finished) ran += 1;
+        else skipped += 1;
+      } catch (error) {
+        skipped += 1;
+        setStatus("mission queue error", error.message || String(error));
+      }
+      await refreshMissions();
+    }
+    state.missionQueueRunning = false;
+    renderMissions();
+    setStatus(
+      "mission queue finished",
+      `${ran} ran, ${skipped} skipped`
+    );
+  }
+
+  function stopMissionQueue() {
+    if (!state.missionQueueRunning) return;
+    state.missionQueueRunning = false;
+    setStatus(
+      "mission queue stopping",
+      "the current mission will finish; no new mission will start"
+    );
+    renderMissions();
+  }
+
+  function renderReaProviders() {
+    const box = $("#rea-providers");
+    if (!box) return;
+    box.replaceChildren();
+    if (!state.reaProviders.length) {
+      const empty = document.createElement("div");
+      empty.className = "meta";
+      empty.textContent = "no provider detection yet";
+      box.append(empty);
+      return;
+    }
+    for (const provider of state.reaProviders) {
+      const row = document.createElement("div");
+      row.className = "rea-row";
+      const main = document.createElement("div");
+      main.className = "rea-row-main";
+      const name = document.createElement("div");
+      name.className = `rea-name ${provider.found ? "rea-found" : "rea-missing"}`;
+      name.textContent = `${provider.name} · ${provider.found ? "found" : "not found"}`;
+      const meta = document.createElement("div");
+      meta.className = "rea-meta";
+      meta.textContent = provider.path || (provider.commands || []).join(", ");
+      main.append(name, meta);
+      row.append(main);
+      box.append(row);
+    }
+  }
+
+  function refreshReaProviders() {
+    return ipc("rea_providers")
+      .then((d) => {
+        state.reaProviders = d.providers || [];
+        renderReaProviders();
+      })
+      .catch(showError);
+  }
+
+  function renderReaEvidence() {
+    const box = $("#rea-evidence");
+    if (!box) return;
+    box.replaceChildren();
+    if (!state.reaEvidence.length) {
+      const empty = document.createElement("div");
+      empty.className = "meta";
+      empty.textContent = "no REA evidence in this project yet";
+      box.append(empty);
+      return;
+    }
+    for (const entry of state.reaEvidence) {
+      const row = document.createElement("div");
+      row.className = "rea-row";
+      const main = document.createElement("div");
+      main.className = "rea-row-main";
+      const name = document.createElement("div");
+      name.className = "rea-name";
+      name.textContent = `${entry.id} · ${entry.tool || "evidence"}`;
+      const meta = document.createElement("div");
+      meta.className = "rea-meta";
+      meta.textContent = `${entry.bytes} B · ${entry.target || "(target)"} · ${
+        entry.summary || ""
+      }`;
+      main.append(name, meta);
+      const inspect = document.createElement("button");
+      inspect.className = "ghost";
+      inspect.textContent = "inspect";
+      inspect.addEventListener("click", () => {
+        draft.value = `Call mcp__rea__inspect_analysis_view with {"source":{"kind":"retained-evidence","evidence_id":"${entry.id}"}} and summarize coverage, limitations and explicit unknowns.`;
+        activate("chat");
+        draft.focus();
+        setStatus("REA evidence prompt ready", entry.id);
+      });
+      row.append(main, inspect);
+      box.append(row);
+    }
+  }
+
+  function refreshReaEvidence() {
+    return ipc("rea_evidence")
+      .then((d) => {
+        state.reaEvidence = d.evidence || [];
+        renderReaEvidence();
+      })
+      .catch(showError);
+  }
+
+  function pickReaTarget(kind) {
+    ipc("pick_rea_target", { kind })
+      .then((d) => {
+        if (d.cancelled || !d.path) return;
+        const input = document.querySelector('[data-field="rea_target"]');
+        if (!input) return;
+        input.value = d.path;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+      })
+      .catch(showError);
+  }
 
   let commandsOpen = false;
   let commandIndex = 0;
@@ -4430,6 +4785,14 @@
       if (teamEdge) teamEdge.checked = !!event.target.checked;
     });
 
+  $("#mission-refresh")?.addEventListener("click", refreshMissions);
+  $("#mission-run")?.addEventListener("click", runMissionQueue);
+  $("#mission-stop")?.addEventListener("click", stopMissionQueue);
+  $("#rea-providers-refresh")?.addEventListener("click", refreshReaProviders);
+  $("#rea-evidence-refresh")?.addEventListener("click", refreshReaEvidence);
+  $("#rea-pick-file")?.addEventListener("click", () => pickReaTarget("file"));
+  $("#rea-pick-folder")?.addEventListener("click", () => pickReaTarget("folder"));
+
   let toastTimer = 0;
   function hideToast() {
     window.clearTimeout(toastTimer);
@@ -4454,18 +4817,22 @@
   }
 
   // --------------------------------------------------------------- chat actions
+  function applyChatState(d) {
+    state.chatId = d.chat_id || "";
+    setGenerating(false);
+    renderTranscript(d.entries || []);
+    setSession(d.session);
+    setMeter(d.meter);
+    setLastCompaction(d.last_compaction);
+    setStatus(undefined, d.detail);
+    setChats(state.chats);
+    activate(state.teamChat ? "team" : "chat");
+  }
+
   function openChat(id) {
     ipc("open_chat", { id })
       .then((d) => {
-        state.chatId = d.chat_id || "";
-        setGenerating(false);
-        renderTranscript(d.entries);
-        setSession(d.session);
-        setMeter(d.meter);
-        setLastCompaction(d.last_compaction);
-        setStatus(undefined, d.detail);
-        setChats(state.chats);
-        activate(state.teamChat ? "team" : "chat");
+        applyChatState(d);
         if (d.resume_mission) {
           window.setTimeout(() => sendPrompt(d.resume_mission), 500);
         }

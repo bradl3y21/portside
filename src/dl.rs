@@ -66,6 +66,9 @@ where
         .build();
 
     let mut req = agent.get(&url);
+    if let Some(header) = hf::auth_header() {
+        req = req.set("Authorization", &header);
+    }
     if start > 0 {
         req = req.set("Range", &format!("bytes={start}-"));
     }

@@ -174,12 +174,16 @@ and a streaming chat pane. Five tabs: **Chat**, **Team**, **Voice**, **Models** 
   GGUF repos, inspect the model card (author emblem, license, base model,
   languages, tags, downloads/likes), choose a quant or a complete split set,
   and download into the models folder with progress and cancel. A completed
-  download is refreshed and selected automatically.
+  download is refreshed and selected automatically. The card also renders the
+  repo README and repo-hosted images. A Hugging Face token in Settings unlocks
+  gated/private repos and authenticated downloads.
 - **Settings** holds context, expert cache, port, pack path, hot-expert list and
   the vision projector as editable fields; they are used on the next Start and
   do not restart a running server. It also sets the per-task writer and
-  read-only time/token limits, the default **Edge0 plan** choice, and whether the
-  handoff may auto-start Edge0 on the configured Edge0 port.
+  read-only time/token limits, the default **Edge0 plan** choice, whether the
+  handoff may auto-start Edge0, the Hugging Face token, and the REA target,
+  provider detection and evidence panel. The Mission section has a queue that
+  resumes unfinished missions across projects one chat at a time.
 - **Split panel** (the `panel` chip, `Ctrl+Alt+B`, `Ctrl+Alt+F`, `Ctrl+Alt+N`)
   opens a resizable right pane with **Browser**, **Files** and **Network** tabs.
   The browser is an embedded WebView2 with multiple tabs, agent `browser_*`
@@ -190,7 +194,8 @@ and a streaming chat pane. Five tabs: **Chat**, **Team**, **Voice**, **Models** 
   the **Team** tab: start form, live chat transcript, member board, composer and
   stop. Typing while a team runs steers it. A `patch_conflict` card shows the
   writer worktree, its base commit and the per-file writer diff; **ask model**
-  writes markers and prepares a resolution prompt for the chat model. See
+  writes markers and prepares a resolution prompt for the chat model. Subagent
+  cards show cumulative prompt/completion tokens and rounds while they run. See
   `docs/TEAMS.md`.
 - **Chat windows** (the ↗ button on a chat row) open a chat-only window with
   its own process: transcript, composer, tool cards, approvals and stop. The ◫
@@ -277,7 +282,10 @@ composer. The model gets read tools (`list_files`, `read_file`,
 `search_files`) and gated tools (`apply_patch`, `apply_patches`,
 `create_file`, `run_command`). Paths are workspace-relative; `..`, absolute
 paths, symlink escapes and common secret files are refused. Results are
-capped: 160 lines / 24 KB per read, 40 search matches, 400 files.
+capped: 160 lines / 24 KB per read, 40 search matches, 400 files. `repo_map`
+ranks a task query by path/body hits plus an import-graph PageRank (Rust,
+JS/TS, Python and C/C++ edges); LSP workspace symbols add a boost when a
+language server is running.
 
 `/plan` toggles a read-only planning phase: the model gets only the read tools,
 produces a concrete plan with files and acceptance tests, and cannot edit or

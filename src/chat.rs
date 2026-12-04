@@ -4,7 +4,7 @@
 //! front end and the future GUI share one implementation.
 
 use std::io::{BufRead, BufReader, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1739,6 +1739,165 @@ fn tool_call_json_error(text: &str) -> bool {
         || (text.contains("parse error") && text.contains("control character"))
 }
 
+/// The real model context in tokens, set by the app or CLI when it knows the
+/// server. Zero leaves requests uncapped (unit tests and mechanical calls).
+static PROMPT_CTX: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_prompt_ctx(tokens: u32) {
+    PROMPT_CTX.store(tokens, Ordering::Relaxed);
+}
+
+fn prompt_budget(max_tokens: Option<u32>) -> Option<usize> {
+    let ctx = PROMPT_CTX.load(Ordering::Relaxed) as usize;
+    if ctx == 0 {
+        return None;
+    }
+    // Leave room for the answer, the tool catalog, the template and tokenizer
+    // drift. A 106k prompt against a 65k server is what killed a long team run.
+    let reserve = max_tokens.unwrap_or(4096) as usize + 2048 + 4096;
+    Some(ctx.saturating_sub(reserve).max(4096))
+}
+
+fn message_chars(message: &Msg) -> usize {
+    let mut chars = message.content.chars().count();
+    if let Some(calls) = &message.tool_calls {
+        chars += calls.to_string().len();
+    }
+    // A base64 image is not one token per three characters. Vision costs a
+    // small fixed budget per image.
+    chars + message.images.len() * 2_000
+}
+
+fn message_cost(message: &Msg) -> usize {
+    message_chars(message) / 3 + 8
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let head = max_chars / 2;
+    let tail = max_chars - head;
+    let start: String = text.chars().take(head).collect();
+    let end: String = text
+        .chars()
+        .rev()
+        .take(tail)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("{start}\n…[truncated]…\n{end}")
+}
+
+/// Keep an assistant tool call and its results together. A lone tool result is
+/// invalid for most chat templates.
+fn message_groups(messages: &[Msg]) -> Vec<Vec<Msg>> {
+    let mut groups = Vec::new();
+    let mut index = 0;
+    while index < messages.len() {
+        if messages[index].role == "assistant" && messages[index].tool_calls.is_some() {
+            let mut group = vec![messages[index].clone()];
+            index += 1;
+            while index < messages.len() && messages[index].role == "tool" {
+                group.push(messages[index].clone());
+                index += 1;
+            }
+            groups.push(group);
+        } else {
+            groups.push(vec![messages[index].clone()]);
+            index += 1;
+        }
+    }
+    groups
+}
+
+/// Bound a request to the model's real context. The task request, the system
+/// prompt and the newest tool round are kept; older rounds are dropped and
+/// oversized messages are truncated. This is the last line of defence before a
+/// long run can overshoot the server window.
+pub fn fit_messages(messages: &[Msg], budget: usize) -> Vec<Msg> {
+    if messages.is_empty() || budget == 0 {
+        return messages.to_vec();
+    }
+    let mut capped = messages.to_vec();
+    for message in &mut capped {
+        message.content = truncate_chars(&message.content, 12_000);
+        if !message.reasoning.is_empty() {
+            message.reasoning = truncate_chars(&message.reasoning, 2_000);
+        }
+    }
+    let groups = message_groups(&capped);
+    let group_cost = |group: &Vec<Msg>| group.iter().map(message_cost).sum::<usize>();
+    let total: usize = groups.iter().map(group_cost).sum();
+    if total <= budget {
+        return capped;
+    }
+
+    let mut keep = vec![false; groups.len()];
+    let mut used = 0usize;
+    if let Some(first) = groups.first() {
+        if first.first().map(|m| m.role == "system").unwrap_or(false) {
+            keep[0] = true;
+            used += group_cost(first);
+        }
+    }
+    if let Some(index) = groups
+        .iter()
+        .position(|group| group.first().map(|m| m.role != "system").unwrap_or(false))
+    {
+        if !keep[index] {
+            keep[index] = true;
+            used += group_cost(&groups[index]);
+        }
+    }
+    let last = groups.len() - 1;
+    if !keep[last] {
+        keep[last] = true;
+        used += group_cost(&groups[last]);
+    }
+    for index in (0..groups.len()).rev() {
+        if keep[index] {
+            continue;
+        }
+        let cost = group_cost(&groups[index]);
+        if used + cost <= budget {
+            keep[index] = true;
+            used += cost;
+        }
+    }
+    let mut out = Vec::new();
+    for (index, group) in groups.iter().enumerate() {
+        if keep[index] {
+            out.extend(group.clone());
+        }
+    }
+    // The mandatory system/request/newest groups can still exceed a tiny
+    // budget. Shrink every message except the last, then drop from the front.
+    if out.iter().map(message_cost).sum::<usize>() > budget {
+        let per = (budget.saturating_mul(3) / out.len().max(1)).clamp(240, 6_000);
+        let last_index = out.len().saturating_sub(1);
+        for (index, message) in out.iter_mut().enumerate() {
+            if index == last_index {
+                break;
+            }
+            message.content = truncate_chars(&message.content, per);
+        }
+        while out.iter().map(message_cost).sum::<usize>() > budget && out.len() > 3 {
+            let remove = if out.first().map(|m| m.role == "system").unwrap_or(false) {
+                1
+            } else {
+                0
+            };
+            if remove >= out.len().saturating_sub(2) {
+                break;
+            }
+            out.remove(remove);
+        }
+    }
+    out
+}
+
 /// Stream one assistant turn, optionally advertising tools. Text is delivered to
 /// `on_delta` as it arrives; tool calls are accumulated and returned.
 ///
@@ -1778,7 +1937,10 @@ where
         ))
         .build();
 
-    let mut req_messages = messages.to_vec();
+    let mut req_messages = match prompt_budget(max_tokens) {
+        Some(budget) => fit_messages(messages, budget),
+        None => messages.to_vec(),
+    };
     let mut retried_tool_json = false;
     let t0 = Instant::now();
     let resp = loop {
@@ -1805,10 +1967,11 @@ where
                     // one-line JSON reminder.
                     retried_tool_json = true;
                     req_messages.push(Msg::user(
-                        "Tool-call JSON reminder: your previous tool call could not be parsed. \
-                         Retry the same step with valid JSON. Every string must stay on one line; \
-                         escape line breaks as \\n. Do not add extra fields. If you call team, send \
-                         only {\"goal\":\"<one line goal>\",\"preset\":\"web\"} and no members.",
+                        "Tool-call JSON reminder: your previous tool call could not be parsed, \
+                         usually because a long write was cut off. Retry the same step with valid \
+                         JSON and much smaller arguments. For write/edit, send at most 2,000 \
+                         characters of new content, then use edit to append. Every string must \
+                         stay on one line; escape line breaks as \\n. Do not add extra fields.",
                     ));
                     continue;
                 }
@@ -1820,7 +1983,7 @@ where
 
     let mut turn = Turn::default();
     turn.stats.approx_prompt_tokens =
-        messages.iter().map(|m| m.content.len() / 4).sum::<usize>() as u32;
+        req_messages.iter().map(|m| m.content.len() / 4).sum::<usize>() as u32;
     let mut first: Option<Instant> = None;
     let mut calls: std::collections::BTreeMap<usize, ToolCall> = Default::default();
 
@@ -2063,6 +2226,38 @@ mod tests {
             patch["function"]["parameters"]["required"][1],
             "edits"
         );
+    }
+
+    #[test]
+    fn fit_messages_bounds_a_long_tool_conversation() {
+        let mut msgs = vec![Msg::system("system prompt"), Msg::user("task request")];
+        for round in 0..30 {
+            msgs.push(Msg::assistant_tool_calls(
+                format!("round {round} {}", "x".repeat(30_000)),
+                serde_json::json!([{
+                    "id": format!("c{round}"),
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"}
+                }]),
+            ));
+            msgs.push(Msg::tool_result(
+                format!("c{round}"),
+                format!("result {round} {}", "y".repeat(30_000)),
+            ));
+        }
+        let budget = 12_000;
+        let fitted = fit_messages(&msgs, budget);
+        assert_eq!(fitted.first().unwrap().role, "system");
+        assert!(fitted.iter().any(|m| m.content == "task request"));
+        assert_eq!(fitted.last().unwrap().role, "tool");
+        assert!(fitted.iter().map(message_cost).sum::<usize>() <= budget);
+        for (index, message) in fitted.iter().enumerate() {
+            if message.role == "tool" {
+                assert!(index > 0);
+                assert_eq!(fitted[index - 1].role, "assistant");
+                assert!(fitted[index - 1].tool_calls.is_some());
+            }
+        }
     }
 
     #[test]

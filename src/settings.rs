@@ -26,6 +26,9 @@ pub struct Settings {
     /// "auto" or an explicit profile id: edge0, coder, small, default.
     #[serde(default = "default_profile")]
     pub profile: String,
+    /// Hugging Face access token for gated/private repos. Empty is anonymous.
+    #[serde(default)]
+    pub hf_token: String,
 
     // Edge0 fields. Separate from the llama.cpp ones so switching engines does
     // not carry a 131072-token context into a 122B GGUF launch (or the reverse).

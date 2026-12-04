@@ -612,6 +612,11 @@ pub fn run(opts: &PrintOptions) -> Result<(), String> {
     apply_permissions(opts, &mut permissions);
 
     let settings = crate::settings::load().unwrap_or_default();
+    let configured_ctx = settings.ctx.trim().parse().unwrap_or(32_768);
+    let ctx = crate::server::context_size(opts.port)
+        .map(|actual| actual.min(configured_ctx))
+        .unwrap_or(configured_ctx);
+    crate::chat::set_prompt_ctx(ctx);
     let web_on = opts.web.unwrap_or(settings.web);
     let workspace = Workspace::open(&cwd_display).ok();
     let docs_available = crate::docs::DocsIndex::has_packs();

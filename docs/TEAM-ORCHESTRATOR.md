@@ -188,6 +188,7 @@ fallback plan from the preset:
 
 | Preset | Tasks |
 | --- | --- |
+| `project` | planner -> research -> implementer -> verify -> reviewer; a bad plan uses a generic research/implement/review fallback, never web-page tasks |
 | `web` | architect (research) -> implementer -> frontend -> gate -> reviewer |
 | `app` | architect -> implementer -> backend -> tester -> gate -> reviewer |
 | `review` | architect -> reviewer |
@@ -196,7 +197,9 @@ A planner agent may refine the plan into a larger task graph: 4-24 tasks (up to
 32 accepted), and replans add 1-12 tasks at a time. The host validates unique
 ids, known dependencies, no cycles, the task ceiling and writer ownership
 (including overlap with earlier planner batches; normalized paths count as the
-same file). It falls back to the preset plan if parsing fails.
+same file). A later writer may reuse a file when it depends on the earlier
+writer, so implement -> verify -> fix chains are allowed; independent overlap is
+rejected. It falls back to the preset plan if parsing fails.
 
 After the planned tasks are done, a **supervisor** reviews the whole run against
 the goal and acceptance criteria:

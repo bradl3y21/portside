@@ -5,8 +5,9 @@
 snapshot is `C:\Users\magnu\Documents\Default Project\portside-public`. It does
 not cover The Quiet Reach, Blender, or any game asset work.
 
-Updated 2026-12-04 after adding LSP rename, formatting and code actions through
-the reviewable write path.
+Updated 2026-12-04 after the software-completion pass: mission queue, live
+subagent usage, HF auth/cards, REA setup/evidence, semantic PageRank and a
+20-task eval matrix.
 
 Portside is a local Windows client for local models: one small Rust binary and
 the WebView2 runtime Windows already has. It is a coding console with reviewable
@@ -15,15 +16,70 @@ tools, not an IDE.
 ## Current release
 
 - Public repo: `https://github.com/bradl3y21/portside`
-- Latest release: **v0.16.0** â€”
-  `https://github.com/bradl3y21/portside/releases/tag/v0.16.0`
+- Latest release: **v0.17.0** â€”
+  `https://github.com/bradl3y21/portside/releases/tag/v0.17.0`
 - Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `444d0f7`; public commit: `6f450cc`.
-- `cargo test`: **331 passed, 5 ignored, 0 failed**.
+- Source commit: `076882f`; public commit: `PENDING`.
+- `cargo test`: **341 passed, 5 ignored, 0 failed**.
 - Context engine: **v2, 23 Python tests passed**; Rust port in `src/context.rs`
   with 10 module tests.
-- Binary: **14,988,800 bytes (14.29 MiB)** of a **30 MB** budget.
-- Installer: **5,311,319 bytes**.
+- Binary: **15,151,616 bytes (14.45 MiB)** of a **30 MB** budget.
+- Installer: **5,346,307 bytes**.
+- Team durability: **passed resume/finish/gate/review**; hidden suite **11/16**
+  (5 real edge-case gaps). See `docs/DURABILITY.md`.
+
+## What changed in v0.17.0
+
+- **Live subagent usage.** Child metadata now carries cumulative prompt tokens,
+  completion tokens and rounds; the Team/Agents cards update them while a child
+  runs, and persisted records keep the final totals.
+- **Mission queue.** Settings → Mission lists every unfinished mission across
+  projects and resumes them one chat at a time, leaving the original chat idle.
+  **stop after current** stops scheduling new missions without killing the
+  active turn; team chats are skipped because their runs resume separately.
+- **Hugging Face auth and cards.** Settings stores an HF token; API calls and
+  downloads send it as a Bearer header for gated/private repos. Model cards now
+  fetch the README through `/resolve/`, render a safe subset of Markdown and show
+  up to four repo-hosted images.
+- **REA setup and evidence.** The target has file/folder pickers, Settings
+  detects common providers on `PATH` (Hopper, Ghidra, IDA, Kuna, Rizin,
+  radare2, GDB, LLDB, Node/npx), and a project evidence index lists REA evidence
+  IDs with sizes/targets. **inspect** prepares an `inspect_analysis_view` prompt
+  for the chat.
+- **Semantic repo map.** `repo_map` now adds an import-graph PageRank boost for
+  Rust, JS/TS, Python and C/C++ edges to the term ranking; LSP workspace symbols
+  still add a boost when a server is running. Regex edges keep the binary and
+  the map fast; tree-sitter remains future work.
+- **20-task eval matrix.** The team eval runner grew from 10 to 20 fixtures,
+  each with a public and unseen hidden test. The new tasks cover FIFO queues,
+  CSV/Decimal sums, order-preserving dedupe, templating, dates, route
+  normalization, bank validation, matrix transpose, word ties and port parsing.
+  Results: **18/20 team**, **18/20 hidden**, baseline **9/10** on the new ten.
+  `routes` and `port` exposed real edge-case gaps (leading `//`; whitespace-only
+  port input) and are kept as failures in `tools/team_eval_20.json`.
+- **Context-engine durability task.** A separate fixture
+  (`portside-durability/context-engine`) starts from the real v2 Python engine
+  and its 16 tests; the team adds the v3 budgeted message-fitting API while
+  keeping v2 green. A hidden suite is kept outside the repo. The app was killed
+  mid-writer after 4 tasks, restarted against the same profile, resumed with
+  `resume_count=1`, and finished **done** with **GATE PASS** and
+  **VERDICT: PASS**. The hidden suite found 5 edge-case gaps (11/16); details
+  and evidence are in `docs/DURABILITY.md`.
+- **Unique chat ids.** `store::new_id` now includes the process id and a
+  per-process counter. The old `chat-<seconds>` id could collide for two chats
+  created in the same second or across a quick restart, sharing a chat file and
+  worktree root. This also removes a parallel-test flake.
+- **Sequential writer ownership and project fallback.** A later writer may reuse
+  a file when an earlier writer is in its dependency chain (implement -> verify
+  -> fix); independent overlap is still rejected. A rejected project plan now
+  falls back to research/implement/review instead of the web-page preset.
+- **Context-bounded requests.** `stream_turn` now fits every request to the
+  server's real context before sending it: system prompt, task request and the
+  newest tool round are kept, older rounds are dropped and oversized messages
+  are truncated. The app reads `default_generation_settings.n_ctx` from
+  `/props` (or `max_context` from `/health`) and uses the smaller of that and
+  the configured context. A 65k server can no longer be sent a 106k prompt by a
+  long team run. Tool-call groups stay paired so chat templates stay valid.
 
 ## What changed in v0.16.0
 
@@ -483,7 +539,7 @@ opens the Browser / Files / Network split pane.
 
 - Binary: **14,988,800 bytes (14.29 MiB)** of a **30 MB** budget.
 - Installer: **5,311,319 bytes**.
-- `cargo test`: **331 passed, 5 ignored, 0 failed** (2026-12-04).
+- `cargo test`: **341 passed, 5 ignored, 0 failed** (2026-12-04).
 - Context engine: **v2, 23 Python tests passed**; Rust port: **10 tests**.
 
 ## Private publishing
@@ -529,7 +585,7 @@ bundle a model. Setup and troubleshooting: `docs/INSTALL.md`.
 
 The engine release is `engine-v0.1.0` in `llama-moe-tier`: the CUDA asset
 bundles the CUDA 13.5 runtime and was verified on an RTX 5080; the CPU asset is
-the fallback. The client installer release is `v0.16.0`. The public snapshot was
+the fallback. The client installer release is `v0.17.0`. The public snapshot was
 verified with a fresh clone plus `cargo check`, and the no-gh/no-git install
 path was verified with HTTP zip downloads.
 
@@ -647,7 +703,8 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
   `.portside`/`.claude`/`.agents`; skill bodies load on demand through
   `skill(name)`. See `docs/HARNESS.md`.
 - Models: the Models tab scans local GGUFs and has a Hugging Face browser with
-  GGUF search, a model card and author emblem, split-set grouping, and
+  GGUF search, a model card and author emblem, split-set grouping, README and
+  repo-image rendering, optional Hub token auth for gated/private repos, and
   resumable downloads with progress/cancel into the models folder. The CLI
   still exposes `search`, `files`, `get` and `get-set`.
 - Tools: `read`, `write`, `edit`, `shell`, `grep` (regex/case-sensitive),
@@ -659,15 +716,17 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
   no gate ran, capped at 180 s; a failure keeps the turn open.
 - Mission contract: durable goal/steps/acceptance/evidence plus numbered
   features with `passes`/`evidence`; auto-gate at the finish boundary, up to
-  eight unattended continuations, and a taskbar/beep notification. A failing
-  feature blocks the finish. See `docs/MISSION.md`.
+  thirty-two unattended continuations, a Settings mission queue across projects,
+  and a taskbar/beep notification. A failing feature blocks the finish. See
+  `docs/MISSION.md`.
 - Delegation: up to 8 `task` children at once (default 4, Settings, automatic
   server-slot detection), a fair worker queue, concurrent general worktrees,
   and background `task(background=true)` with `task_status` / `task_wait` /
   `task_cancel`. Child metadata and transcripts persist; `Ctrl+Alt+A` opens the
-  Agents panel with report/transcript, worktree Diff/Apply/Remove and cancel.
-  Finished reports inject at the next round or appear as `subagent>` when
-  idle. The review gate requires `VERDICT: PASS`. See `docs/SUBAGENTS.md`.
+  Agents panel with live cumulative prompt/completion tokens and rounds,
+  report/transcript, worktree Diff/Apply/Remove and cancel. Finished reports
+  inject at the next round or appear as `subagent>` when idle. The review gate
+  requires `VERDICT: PASS`. See `docs/SUBAGENTS.md`.
 - Teams: `/team <goal>` runs the phase-based tool path; the Team tab starts a
   durable `TeamRun` with a persisted task graph, shared board, gate and review
   supervisor, pause/resume/stop/steer and restart resume. Presets are `web`,
@@ -718,10 +777,12 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
   `lsp_definition`, `lsp_references`, `lsp_hover`, `lsp_symbols`, plus gated
   `lsp_rename`, `lsp_format` and `lsp_code_actions`; configured per project or
   auto-detected. Edits use the normal write policy, approval diff, Python syntax
-  check and undo records. `repo_map` uses workspace symbols when a server is
-  available. See `docs/LSP.md`.
+  check and undo records. `repo_map` adds an import-graph PageRank boost and
+  uses workspace symbols when a server is available. See `docs/LSP.md` and
+  `docs/HARNESS.md`.
 - Mission resume: an unfinished mission in the current chat is resumed through
-  the composer after boot or chat open. See `docs/MISSION.md`.
+  the composer after boot or chat open; the Settings queue runs unfinished
+  missions across projects one at a time. See `docs/MISSION.md`.
 - Long-run budget: 1024 absolute rounds (384 small), no-progress stop after 32;
   auto-continue up to 32 mission turns, but only after a turn with real file,
   gate, quality or process progress. Loop guards stop an A -> B -> A file
@@ -795,25 +856,20 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
     suite at 102400 context but leaves only ~670-800 MiB free on an RTX 5080.
     Closing other GPU apps or using a smaller context keeps more headroom. The
     app defaults to 32k; the 102k figure is for the eval and power users.
-12. **Hugging Face downloads are anonymous.** Public GGUF repos work, including
-    split shard sets and resume; gated/private repos need a Hub token and are
-    not wired yet. The Models card shows Hub metadata, not the README body.
+12. **Hugging Face auth is token-only.** A token in Settings unlocks public
+    gated/private repos and downloads; split shards and resume still work. The
+    Models card renders a safe README subset and up to four repo images; the
+    token is not used for Hub OAuth or login flows.
 
 ## Next, in order
 
 1. **Physical Android device pass**; the fake-adb loop passes, but real
    rendering, logcat and performance still need hardware.
-2. **Grow the eval matrix** to 20â€“50 tasks and record real-model baselines.
-3. **Deeper semantic map**: LSP symbol ranking is in; tree-sitter/PageRank and
-   symbol-aware search across files are next.
-4. **Per-child live token counts** in the Agents panel.
-5. **Mission queue**: unfinished missions resume on boot/chat open; a queue
-   that runs multiple missions while the parent chat stays idle is next.
-6. **iOS via remote Mac/CI**; local iOS on Windows is not possible.
-7. **REA provider setup and evidence UI**; the preset exposes 14 core tools and
-   a target path, but deep native analysis still needs Hopper/Ghidra/IDA.
-8. **Hugging Face auth and richer cards**: a Hub token for gated/private repos,
-   README rendering, and model-card images from the repo itself.
+2. **iOS via remote Mac/CI**; local iOS on Windows is not possible.
+3. **Later harness work**: a full tree-sitter symbol graph, per-child
+   model/profile selection, mission scheduling that survives a closed app, and
+   REA provider auto-configuration. These are larger follow-ups, not blockers
+   for the current software list.
 
 ## Rules
 
