@@ -218,6 +218,13 @@ fn apply_java(cmd: &mut Command) {
         let path = std::env::var("PATH").unwrap_or_default();
         cmd.env("PATH", format!("{};{path}", bin.display()));
     }
+    // The adapter already detects the SDK; Gradle needs the same path when
+    // the shell does not export ANDROID_HOME (the common Windows case).
+    let sdk = android_home();
+    if !sdk.trim().is_empty() {
+        cmd.env("ANDROID_HOME", &sdk);
+        cmd.env("ANDROID_SDK_ROOT", &sdk);
+    }
 }
 
 fn adb(serial: Option<&str>, args: &[&str], timeout: Duration) -> Result<CmdOut, String> {
@@ -340,7 +347,7 @@ fn tree(root: &Path, out: &mut Vec<PathBuf>) {
             tree(&path, out);
         } else if matches!(
             path.extension().and_then(|e| e.to_str()).unwrap_or(""),
-            "gradle" | "gradle.kts" | "dart" | "yaml" | "xml" | "plist"
+            "gradle" | "gradle.kts" | "kts" | "dart" | "yaml" | "xml" | "plist"
         ) || matches!(
             path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
             "pubspec.yaml" | "AndroidManifest.xml" | "Info.plist" | "settings.gradle"
@@ -384,6 +391,62 @@ fn value_after(text: &str, key: &str) -> Option<String> {
             let end = value.find(quote)?;
             Some(value[..end].to_string()).filter(|s| !s.is_empty())
         })
+}
+
+fn quoted_assignment(text: &str, key: &str) -> Option<String> {
+    let mut search = text;
+    let mut offset = 0;
+    while let Some(pos) = search.find(key) {
+        let at = offset + pos;
+        let before = text[..at].chars().next_back();
+        let after_key = &text[at + key.len()..];
+        let after_char = after_key.chars().next();
+        let boundary = before
+            .map(|c| !c.is_alphanumeric() && c != '_')
+            .unwrap_or(true)
+            && after_char
+                .map(|c| !c.is_alphanumeric() && c != '_')
+                .unwrap_or(true);
+        if boundary {
+            let rest = after_key;
+            let after = match rest.find('=') {
+                Some(index) => &rest[index + 1..],
+                None => rest,
+            };
+            let after = after.trim_start();
+            if let Some(quote) = after.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                let value = &after[quote.len_utf8()..];
+                if let Some(end) = value.find(quote) {
+                    let value = value[..end].trim();
+                    if !value.is_empty() {
+                        return Some(value.to_string());
+                    }
+                }
+            }
+        }
+        offset = at + key.len();
+        search = &text[offset..];
+    }
+    None
+}
+
+fn gradle_package(files: &[PathBuf]) -> Option<String> {
+    for file in files {
+        let Some(name) = file.file_name() else { continue };
+        let name = name.to_string_lossy();
+        if name != "build.gradle.kts" && name != "build.gradle" {
+            continue;
+        }
+        let Some(text) = read_text(file, 1_000_000) else {
+            continue;
+        };
+        for key in ["applicationId", "namespace"] {
+            if let Some(value) = quoted_assignment(&text, key) {
+                return Some(value);
+            }
+        }
+    }
+    None
 }
 
 fn find_manifest(root: &Path, files: &[PathBuf]) -> Option<PathBuf> {
@@ -558,6 +621,10 @@ pub fn info(root: &Path) -> MobileInfo {
             activity = find_activity(&text);
         }
     }
+    // Modern AGP projects declare the package in Gradle, not the manifest.
+    if package.is_none() {
+        package = gradle_package(&files);
+    }
     let variants = ["debug", "release"]
         .iter()
         .map(|v| v.to_string())
@@ -657,11 +724,12 @@ pub fn build(root: &Path, variant: &str, module: Option<&str>) -> String {
         variant.trim()
     };
     let module = module.map(str::trim).filter(|s| !s.is_empty());
+    let module_name = module.unwrap_or("app");
     let flutter = kind_is_flutter(root);
     let task = if flutter {
         "build".to_string()
     } else {
-        format!(":{}assemble{}", module.unwrap_or("app"), variant)
+        format!(":{}:assemble{}", module_name, variant)
     };
     let gradlew = ["gradlew.bat", "gradlew"]
         .iter()
@@ -708,7 +776,7 @@ pub fn test(root: &Path, kind: &str, module: Option<&str>) -> String {
         let Some(gradlew) = gradlew else {
             return "mobile_test failed: no gradlew".into();
         };
-        let task = format!(":{module}testDebugUnitTest");
+        let task = format!(":{}:testDebugUnitTest", module);
         return gradle_command(&gradlew, root, &task);
     };
     if !program.is_file() {
@@ -1058,5 +1126,21 @@ mod tests {
         let text = r#"<manifest package="com.example.app"><application><activity android:name=".MainActivity"><intent-filter><action android:name="android.intent.action.MAIN"/></intent-filter></activity></application></manifest>"#;
         assert_eq!(value_after(text, "package=").as_deref(), Some("com.example.app"));
         assert_eq!(find_activity(text).as_deref(), Some(".MainActivity"));
+    }
+
+    #[test]
+    fn gradle_package_reads_namespace_and_application_id() {
+        assert_eq!(
+            quoted_assignment("namespace = \"com.example.notes\"", "namespace").as_deref(),
+            Some("com.example.notes")
+        );
+        assert_eq!(
+            quoted_assignment("applicationId \"com.example.app\"", "applicationId").as_deref(),
+            Some("com.example.app")
+        );
+        assert_eq!(
+            quoted_assignment("applicationIdSuffix = \".debug\"", "applicationId"),
+            None
+        );
     }
 }

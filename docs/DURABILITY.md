@@ -1,8 +1,9 @@
 # Team durability: context engine v3
 
-Status: **resume and completion passed; hidden acceptance 11/16**.  
-Date: 2026-12-04. Model: Tiel-Coder-35B-A3B IQ3_XXS, **65536 context**, 4608 MiB
-expert cache, one server slot.
+Status: **resume and completion passed; hidden acceptance 16/16 after the
+follow-up fix (initial run 11/16)**.  
+Date: 2026-12-04; follow-up 2026-12-05. Model: Tiel-Coder-35B-A3B IQ3_XXS,
+**65536 context**, 4608 MiB expert cache, one server slot.
 
 ## Task
 
@@ -54,6 +55,22 @@ Base commit: `65c323b`.
 The hidden failures are a model-quality gap, not a resume or harness failure.
 The reference implementation passes all 16 hidden cases. The run still met its
 declared gate and review, which is why hidden tests exist.
+
+## Follow-up: the five gaps closed (2026-12-05)
+
+Commit `473c980` in the fixture fixes the five hidden edges:
+
+- shrink the newest mandatory messages first, so the first user task stays
+  intact;
+- preserve the `…[truncated]…` marker while shrinking and raise when even the
+  marker cannot fit;
+- validate every tool result against the assistant call, not only the
+  immediately previous message;
+- keep a true orphan tool result as its own group;
+- count each shortened message once, not once per shrink pass.
+
+`python scripts/check_context.py` now reports public **31/31**, hidden **16/16**,
+both locked tests byte-identical to the base commit, and a clean fixture tree.
 
 ## Bugs found and fixed during the run
 

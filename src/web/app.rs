@@ -4197,6 +4197,83 @@ fn git_output(root: &Path, args: &[&str]) -> Result<std::process::Output, String
     cmd.output().map_err(|e| format!("git: {e}"))
 }
 
+#[derive(Clone, Debug, Serialize)]
+struct GitChange {
+    path: String,
+    status: String,
+    staged: bool,
+    untracked: bool,
+}
+
+fn workspace_git_status(root: &Path) -> Result<Vec<GitChange>, String> {
+    let out = git_output(root, &["status", "--porcelain=v1", "-z"])?;
+    if !out.status.success() {
+        return Err(format!(
+            "git status failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut changes = Vec::new();
+    let mut parts = text.split('\0');
+    while let Some(entry) = parts.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let x = entry.chars().next().unwrap_or(' ');
+        let y = entry.chars().nth(1).unwrap_or(' ');
+        let mut path = entry[3..].to_string();
+        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            if let Some(next) = parts.next() {
+                path = next.to_string();
+            }
+        }
+        let status = if x == '?' {
+            "U"
+        } else if y == 'D' {
+            "D"
+        } else if matches!(x, 'R') || matches!(y, 'R') {
+            "R"
+        } else if matches!(x, 'A') || matches!(y, 'A') {
+            "A"
+        } else {
+            "M"
+        };
+        changes.push(GitChange {
+            path,
+            status: status.into(),
+            staged: x != ' ' && x != '?',
+            untracked: x == '?',
+        });
+    }
+    changes.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(changes)
+}
+
+fn workspace_git_diff(root: &Path, rel: &str) -> Result<(String, bool, bool), String> {
+    let old = git_output(root, &["show", &format!("HEAD:{rel}")])?;
+    let old_bytes = if old.status.success() {
+        old.stdout
+    } else {
+        Vec::new()
+    };
+    let new_bytes = fs::read(root.join(rel)).unwrap_or_default();
+    if old_bytes.iter().take(4096).any(|b| *b == 0)
+        || new_bytes.iter().take(4096).any(|b| *b == 0)
+    {
+        return Ok((String::new(), true, false));
+    }
+    let old_text = String::from_utf8_lossy(&old_bytes);
+    let new_text = String::from_utf8_lossy(&new_bytes);
+    let diff = TextDiff::from_lines(&old_text, &new_text)
+        .unified_diff()
+        .context_radius(3)
+        .header(&format!("a/{rel}"), &format!("b/{rel}"))
+        .to_string();
+    let truncated = diff.chars().count() > 200_000;
+    Ok((head_chars(&diff, 200_000), false, truncated))
+}
+
 fn git_worktree(project: &str, root: &Path) -> Result<PathBuf, String> {
     // Concurrent general children can be created within the same
     // millisecond, so the sequence makes the directory name unique.
@@ -8418,6 +8495,43 @@ fn restore_edit(ws: &Workspace, edit: &UndoEdit) -> Result<(), String> {
         let _ = std::fs::remove_file(snapshot);
     }
     Ok(())
+}
+
+fn image_mime(path: &str) -> Option<&'static str> {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|x| x.to_str())
+        .map(|x| x.to_ascii_lowercase())?;
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "svg" => "image/svg+xml",
+        "avif" => "image/avif",
+        _ => return None,
+    })
+}
+
+fn open_in_default_app(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("could not open {}: {e}", path.display()))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("could not open {}: {e}", path.display()))?;
+        Ok(())
+    }
 }
 
 fn head_chars(text: &str, cap: usize) -> String {
@@ -17883,14 +17997,137 @@ impl App {
                 let doc = ws.document(path)?;
                 let text = doc.normalized();
                 let total_lines = text.lines().count();
-                let content = head_chars(&text, 80_000);
+                let limit = args
+                    .get("limit")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(80_000)
+                    .clamp(1_000, 500_000) as usize;
+                let content = head_chars(&text, limit);
                 Ok(Reply {
                     data: json!({
                         "path": doc.rel,
                         "content": content,
                         "total_lines": total_lines,
+                        "bytes": doc.text.len(),
+                        "crlf": doc.crlf,
                         "truncated": content.len() < text.len(),
                         "hash": doc.hash,
+                    }),
+                    events: Vec::new(),
+                })
+            }
+
+            "workspace_stat" => {
+                let ws = self.workspace()?;
+                let path = args
+                    .get("path")
+                    .and_then(|x| x.as_str())
+                    .ok_or("workspace_stat needs a path")?;
+                let stat = ws.stat(path)?;
+                Ok(Reply {
+                    data: json!(stat),
+                    events: Vec::new(),
+                })
+            }
+
+            "workspace_asset" => {
+                let ws = self.workspace()?;
+                let path = args
+                    .get("path")
+                    .and_then(|x| x.as_str())
+                    .ok_or("workspace_asset needs a path")?;
+                let (rel, bytes) = ws.asset(path, 12 * 1024 * 1024)?;
+                let mime =
+                    image_mime(&rel).ok_or_else(|| format!("{rel}: not an image preview"))?;
+                use base64::Engine as _;
+                Ok(Reply {
+                    data: json!({
+                        "path": rel,
+                        "mime": mime,
+                        "size": bytes.len(),
+                        "b64": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                    }),
+                    events: Vec::new(),
+                })
+            }
+
+            "workspace_open" => {
+                let ws = self.workspace()?;
+                let path = args
+                    .get("path")
+                    .and_then(|x| x.as_str())
+                    .ok_or("workspace_open needs a path")?;
+                let full = ws.file(path)?;
+                open_in_default_app(&full)?;
+                Ok(Reply {
+                    data: json!({ "path": path, "opened": true }),
+                    events: Vec::new(),
+                })
+            }
+
+            "workspace_write" => {
+                let ws = self.workspace()?;
+                let path = args
+                    .get("path")
+                    .and_then(|x| x.as_str())
+                    .ok_or("workspace_write needs a path")?;
+                let content = args
+                    .get("content")
+                    .and_then(|x| x.as_str())
+                    .ok_or("workspace_write needs content")?;
+                let base_hash = args.get("base_hash").and_then(|x| x.as_str());
+                let force = args
+                    .get("force")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                let doc = ws.document(path)?;
+                // A human save is its own approval. An explicit project deny
+                // still blocks it; an "ask" mode does not prompt the person who
+                // just typed the change.
+                if project_config::writes_policy_for(&self.permissions, &doc.rel) == Policy::Deny {
+                    return Err(format!(
+                        "{}: writes are denied by the project policy",
+                        doc.rel
+                    ));
+                }
+                let written = ws.write_document(path, content, base_hash, force)?;
+                Ok(Reply {
+                    data: json!(written),
+                    events: Vec::new(),
+                })
+            }
+
+            "workspace_status" => {
+                let ws = self.workspace()?;
+                match workspace_git_status(ws.root()) {
+                    Ok(changes) => Ok(Reply {
+                        data: json!({ "changes": changes, "git": true }),
+                        events: Vec::new(),
+                    }),
+                    Err(error) => Ok(Reply {
+                        data: json!({ "changes": [], "git": false, "error": error }),
+                        events: Vec::new(),
+                    }),
+                }
+            }
+
+            "workspace_diff" => {
+                let ws = self.workspace()?;
+                let path = args
+                    .get("path")
+                    .and_then(|x| x.as_str())
+                    .ok_or("workspace_diff needs a path")?;
+                let rel = match ws.document(path) {
+                    Ok(doc) => doc.rel,
+                    Err(_) => ws.relative(path)?,
+                };
+                let (diff, binary, truncated) = workspace_git_diff(ws.root(), &rel)?;
+                Ok(Reply {
+                    data: json!({
+                        "path": rel,
+                        "diff": diff,
+                        "binary": binary,
+                        "truncated": truncated,
                     }),
                     events: Vec::new(),
                 })
@@ -22262,5 +22499,87 @@ mod compaction_context_tests {
         assert!(items[1].text.contains("[tool calls: read_file]"));
         assert_eq!(items[2].importance, 1);
         assert!(items[2].text.chars().count() <= 3000);
+    }
+}
+
+#[cfg(test)]
+mod code_viewer_tests {
+    use super::{image_mime, workspace_git_diff, workspace_git_status};
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn image_mime_covers_viewer_types() {
+        assert_eq!(image_mime("a.PNG"), Some("image/png"));
+        assert_eq!(image_mime("a.jpeg"), Some("image/jpeg"));
+        assert_eq!(image_mime("a.jpg"), Some("image/jpeg"));
+        assert_eq!(image_mime("a.svg"), Some("image/svg+xml"));
+        assert_eq!(image_mime("a.webp"), Some("image/webp"));
+        assert_eq!(image_mime("a.txt"), None);
+        assert_eq!(image_mime("noext"), None);
+    }
+
+    #[test]
+    fn workspace_git_status_and_diff_see_a_change() {
+        let dir = std::env::temp_dir().join(format!("portside-git-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init"]);
+        git(
+            &dir,
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=test",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        );
+        fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&dir, &["add", "a.txt"]);
+        git(
+            &dir,
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=test",
+                "commit",
+                "-m",
+                "add a",
+            ],
+        );
+        fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+
+        let changes = workspace_git_status(&dir).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].path, "a.txt");
+        assert_eq!(changes[0].status, "M");
+
+        let (diff, binary, truncated) = workspace_git_diff(&dir, "a.txt").unwrap();
+        assert!(!binary);
+        assert!(!truncated);
+        assert!(diff.contains("+two"), "{diff}");
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

@@ -10,6 +10,7 @@
 
 <div id="tabs" role="tablist" aria-label="Views">
   <button class="tab" role="tab" aria-selected="false" data-page="chat">[ Chat ]</button>
+  <button class="tab" role="tab" aria-selected="false" data-page="code">  Code  </button>
   <button class="tab" role="tab" aria-selected="false" data-page="team">  Team  </button>
   <button class="tab" role="tab" aria-selected="false" data-page="voice">  Voice  </button>
   <button class="tab" role="tab" aria-selected="false" data-page="models">Models</button>
@@ -277,6 +278,68 @@
           </div>
         </div>
       </aside>
+      </div>
+    </section>
+
+    <!-- ---------------- code -->
+    <section class="page code-page" data-page="code" hidden>
+      <div class="code-shell">
+        <aside class="code-side" id="code-side">
+          <div class="code-side-head">
+            <input id="code-filter" class="code-filter" placeholder="Filter files" spellcheck="false" autocomplete="off" aria-label="Filter workspace files">
+            <button class="panel-icon" id="code-changes" title="Show changed files only">changes</button>
+            <button class="panel-icon" id="code-refresh" title="Refresh workspace files" aria-label="Refresh workspace files">refresh</button>
+          </div>
+          <div class="code-tree" id="code-tree" role="tree"></div>
+          <div class="code-side-foot">
+            <span id="code-count">no workspace</span>
+            <button class="panel-icon" id="code-quick-open" title="Quick open (Ctrl+P)">Ctrl+P</button>
+          </div>
+        </aside>
+        <div class="code-splitter" id="code-splitter" role="separator" aria-orientation="vertical" title="Drag to resize the file list"></div>
+        <div class="code-main">
+          <div class="code-tabbar" id="code-tabbar" role="tablist" aria-label="Open files">
+            <div class="code-tabs" id="code-tabs"></div>
+            <button class="code-tab-add" id="code-tab-add" type="button" title="Open another file (Ctrl+P)" aria-label="Open another file">+</button>
+          </div>
+          <div class="code-toolbar" id="code-toolbar" hidden>
+            <span class="code-path" id="code-path"></span>
+            <span class="spacer"></span>
+            <button class="panel-icon" id="code-diff" title="Show the diff for this file" hidden>diff</button>
+            <button class="panel-icon" id="code-file" title="Show the file" hidden>file</button>
+            <button class="panel-icon" id="code-edit" title="Edit this file" disabled>edit</button>
+            <button class="panel-icon" id="code-save" title="Save (Ctrl+S)" hidden>save</button>
+            <button class="panel-icon" id="code-cancel" title="Cancel editing (Esc)" hidden>cancel</button>
+            <button class="panel-icon" id="code-wrap" title="Toggle word wrap (Alt+Z)">wrap</button>
+            <button class="panel-icon" id="code-copy" title="Copy the file path">copy path</button>
+            <button class="panel-icon" id="code-insert" title="Insert @path into the prompt">+ @</button>
+            <button class="panel-icon" id="code-external" title="Open in the default app">open</button>
+            <button class="panel-icon" id="code-reload" title="Reload this file">reload</button>
+          </div>
+          <div class="code-view" id="code-view" tabindex="0">
+            <div class="code-empty" id="code-empty">
+              <div class="code-empty-title">Code</div>
+              <div class="code-empty-text">Pick a file from the tree, or press Ctrl+P to search the workspace.</div>
+            </div>
+            <div class="code-content" id="code-content" hidden></div>
+            <div class="code-diff" id="code-diff-view" hidden></div>
+          </div>
+          <div class="code-status" id="code-status"></div>
+        </div>
+      </div>
+      <div class="code-find" id="code-find" hidden>
+        <input id="code-find-input" placeholder="Find in file" spellcheck="false" autocomplete="off" aria-label="Find in file">
+        <span class="code-find-count" id="code-find-count">0/0</span>
+        <button class="panel-icon" id="code-find-prev" title="Previous match">^</button>
+        <button class="panel-icon" id="code-find-next" title="Next match">v</button>
+        <button class="panel-icon" id="code-find-close" title="Close find">x</button>
+      </div>
+      <div class="code-quick" id="code-quick" hidden>
+        <div class="code-quick-box" role="dialog" aria-label="Quick open">
+          <input id="code-quick-input" placeholder="Search files by name or path" spellcheck="false" autocomplete="off">
+          <div class="code-quick-list" id="code-quick-list" role="listbox"></div>
+          <div class="code-quick-foot"><span>Enter open · Esc close</span><span id="code-quick-count"></span></div>
+        </div>
       </div>
     </section>
 
@@ -726,5 +789,6 @@
 <script src="cat.js"></script>
 <script src="cat-clips.js"></script>
 <script src="app.js"></script>
+<script src="code.js"></script>
 </body>
 </html>

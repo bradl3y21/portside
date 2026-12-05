@@ -5,9 +5,9 @@
 snapshot is `C:\Users\magnu\Documents\Default Project\portside-public`. It does
 not cover The Quiet Reach, Blender, or any game asset work.
 
-Updated 2026-12-04 after the software-completion pass: mission queue, live
-subagent usage, HF auth/cards, REA setup/evidence, semantic PageRank and a
-20-task eval matrix.
+Updated 2026-12-05 for **v0.18.0**: the Code tab viewer/editor, changes and
+diff review, live team ownership, mobile adapter fixes, and the closed
+context-engine hidden gaps.
 
 Portside is a local Windows client for local models: one small Rust binary and
 the WebView2 runtime Windows already has. It is a coding console with reviewable
@@ -16,17 +16,58 @@ tools, not an IDE.
 ## Current release
 
 - Public repo: `https://github.com/bradl3y21/portside`
-- Latest release: **v0.17.0** â€”
-  `https://github.com/bradl3y21/portside/releases/tag/v0.17.0`
-- Installer: `portside-public\dist\PortsideSetup.exe`
-- Source commit: `076882f`; public commit: `49e8d1e`.
-- `cargo test`: **341 passed, 5 ignored, 0 failed**.
-- Context engine: **v2, 23 Python tests passed**; Rust port in `src/context.rs`
-  with 10 module tests.
-- Binary: **15,151,616 bytes (14.45 MiB)** of a **30 MB** budget.
-- Installer: **5,346,307 bytes**.
-- Team durability: **passed resume/finish/gate/review**; hidden suite **11/16**
-  (5 real edge-case gaps). See `docs/DURABILITY.md`.
+- Latest release: **v0.18.0** —
+  `https://github.com/bradl3y21/portside/releases/tag/v0.18.0`
+- Installer: `dist\PortsideSetup.exe`, **5,547,762 bytes**,
+  SHA-256 `05BEB87804A6866F2BD780A6B89119C35382B990F2A31A736D3665677AE838E9`
+- Source: working tree; public commit/tag recorded in the release entry.
+- `cargo test`: **346 passed, 5 ignored, 0 failed**.
+- Binary: **15,291,904 bytes (14.58 MiB)** of a **30 MB** budget.
+- Context engine: public **31/31**, hidden **16/16**, locked tests unchanged
+  (fixture commit `473c980`). See `docs/DURABILITY.md`.
+- Team eval: routes rerun **PASS**; port still **FAIL** on the whitespace-only
+  hidden case (baseline also fails). See `docs/TEAM-EVAL.md`.
+
+## What changed in v0.18.0
+
+- **Code tab viewer.** A workspace tree with filters, preview/pinned tabs, a
+  fixed **+** tab button, syntax highlighting for the common languages, line
+  numbers, find, quick open, image previews, word wrap, and a status line with
+  size/hash/truncation. The viewer follows OpenCode's read-only file pane.
+- **Direct editor.** **Edit** overlays a textarea on the highlighted code.
+  **Save** (`Ctrl+S`) writes directly; **cancel** (`Esc`) discards. Dirty tabs
+  show `*`. There is no per-save approval prompt for a human edit; project
+  `deny` still blocks, secret files stay refused, and a SHA-256 `base_hash`
+  guard refuses to overwrite an agent write. CRLF is preserved. See
+  `docs/CODE-VIEWER.md`.
+- **Changes and diff review.** `git status` badges in the tree, a `changes`
+  filter, unified diffs with old/new line numbers, deleted-file diffs, and a
+  **diff** button on tool cards whose result is already a unified diff.
+- **Live agent ownership.** Running team tasks mark their files in the tree
+  (`t3`, `t4`, …) and the active file's status line says `t3 writing`; finished
+  tasks keep their badge as context.
+- **Mobile adapter fixes.** The Mobile panel now uses correct Gradle task paths
+  (`:app:assembleDebug`, `:app:testDebugUnitTest`), passes the detected Android
+  SDK to Gradle, and reads `applicationId`/`namespace` from Gradle when the
+  manifest has no `package`.
+- **Mobile confirmation.** The Android note app (`portside-notes`) was built
+  from the project with Gradle after adding the Compose compiler plugin, a
+  Gradle wrapper and `android.useAndroidX=true`. The **8.7 MB** debug APK was
+  installed and launched on an API 37 emulator, a note was created, and it
+  survived a force-stop/relaunch. The project is open in Android Studio.
+  Screenshots are in `docs/screenshots/portside-notes-android*.png`.
+- **Mobile adapter fixes.** The Mobile panel now uses correct Gradle task paths
+  (`:app:assembleDebug`, `:app:testDebugUnitTest`), passes the detected Android
+  SDK to Gradle, includes `build.gradle.kts` in its project scan, and reads
+  `applicationId`/`namespace` when the manifest has no `package`.
+- **Context-engine hidden gaps closed.** The follow-up fix at `473c980` makes
+  the v3 fitter shrink the newest mandatory messages first, keep the truncation
+  marker, keep every tool result in a group, let true orphan tools survive, and
+  count each shortened message once. Public **31/31**, hidden **16/16**.
+- **Routes rerun.** At 65536 context, `routes` now passes both the public and
+  hidden cases; `port` still fails the same whitespace-only `int("  ")` case.
+  The result is recorded in `tools/team_eval_routes_port.json` and
+  `docs/TEAM-EVAL.md`; the hidden tests were not weakened.
 
 ## What changed in v0.17.0
 

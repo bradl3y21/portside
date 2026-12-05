@@ -82,6 +82,18 @@
     filesLoading: false,
     files: [],
     previewPath: "",
+    codeTabs: [],
+    codeActive: "",
+    codeContent: null,
+    codeWrap: false,
+    codeExpanded: {},
+    codeFilter: "",
+    codeFind: { query: "", ranges: [], index: 0 },
+    codeQuickMatches: [],
+    codeQuickIndex: 0,
+    codeSideWidth: 252,
+    codeWorkspaceKey: "",
+    workspaceTruncated: false,
     downloads: false,
     handoff: false,
     commentRef: "",
@@ -101,7 +113,7 @@
   };
 
   // --------------------------------------------------------------- tabs
-  const labels = { chat: "Chat", team: "Team", voice: "Voice", models: "Models", settings: "Settings" };
+  const labels = { chat: "Chat", code: "Code", team: "Team", voice: "Voice", models: "Models", settings: "Settings" };
   const tabs = $$(".tab");
   const pages = $$(".page");
 
@@ -134,6 +146,7 @@
       refreshReaProviders();
       refreshReaEvidence();
     }
+    if (page === "code") window.__ps.codeActivate?.();
   }
 
   for (const tab of tabs) tab.addEventListener("click", () => activate(tab.dataset.page));
@@ -1056,6 +1069,7 @@
       });
       teamTaskList.append(row);
     }
+    window.__ps.codeTeamChanged?.();
   }
 
   function refreshTeamRun() {
@@ -2167,6 +2181,32 @@
     state.className = "tool-state";
     state.textContent = tool.running ? "running" : verdict || (tool.ok ? "done" : "failed");
     summary.append(name, state);
+    const openPath = window.__ps.toolFilePath?.(tool) || "";
+    if (openPath && !tool.running) {
+      const open = document.createElement("button");
+      open.className = "panel-icon tool-open";
+      open.textContent = "open";
+      open.title = `Open ${openPath} in the Code tab`;
+      open.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        window.__ps.openCodeFile?.(openPath, { pin: true });
+      });
+      summary.append(open);
+      const result = tool.result || "";
+      if (/^--- /m.test(result) || /^\+\+\+ /m.test(result) || /^diff --git /m.test(result)) {
+        const diff = document.createElement("button");
+        diff.className = "panel-icon tool-diff";
+        diff.textContent = "diff";
+        diff.title = `View the diff for ${openPath}`;
+        diff.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          window.__ps.showCodeDiff?.(openPath, result);
+        });
+        summary.append(diff);
+      }
+    }
     if (tool.running) {
       const stop = document.createElement("button");
       stop.className = "panel-icon tool-stop";
@@ -2264,8 +2304,10 @@
       }
       if (!found) entry.tools.push(data.tool);
     }
-    if (!data.tool.running && /create_file|apply_patch/.test(data.tool.name)) {
-      state.workspaceLoaded = false;
+    if (!data.tool.running && /create_file|apply_patch|write|edit/.test(data.tool.name)) {
+      const changed = window.__ps.toolFilePath?.(data.tool) || "";
+      if (changed) window.__ps.codeRefreshAfterWrite?.(changed);
+      else state.workspaceLoaded = false;
     }
     eachBubble(data.idx, (el) => el.replaceWith(bubbleEl(entry, data.idx)));
     scrollBottom(false);
@@ -2974,6 +3016,7 @@
     }
     $("#code").classList.toggle("is-on", state.code);
     state.workspaceLoaded = false;
+    window.__ps.codeWorkspaceReset?.();
     if (state.code) loadWorkspaceFiles();
     updateHint();
     closeContext();
@@ -4171,12 +4214,14 @@
     return ipc("workspace_files")
       .then((d) => {
         state.workspaceFiles = d.files || [];
+        state.workspaceTruncated = !!d.truncated;
         state.workspace = d.root || state.workspace;
         state.workspaceLoaded = true;
         state.workspaceError = false;
       })
       .catch(() => {
         state.workspaceFiles = [];
+        state.workspaceTruncated = false;
         state.workspaceLoaded = true;
         state.workspaceError = true;
       });
@@ -4720,7 +4765,8 @@
         state.settings.code = state.code;
         $("#code").classList.toggle("is-on", state.code);
         state.workspaceLoaded = false;
-    if (state.code) loadWorkspaceFiles();
+        window.__ps.codeWorkspaceReset?.();
+        if (state.code) loadWorkspaceFiles();
         updateHint();
         if (!state.code) setStatus("code mode off", "");
         else setStatus("code mode on", `workspace: ${state.workspace}`);
@@ -5666,6 +5712,7 @@
       : "offer the configured MCP servers' tools in this session";
     $("#code").classList.toggle("is-on", state.code);
     state.workspaceLoaded = false;
+    window.__ps.codeWorkspaceReset?.();
     if (state.code) loadWorkspaceFiles();
     renderTranscript(d.entries);
     renderTeamChat();
@@ -5771,6 +5818,23 @@
     else if (e.key === "3") activate("models");
     else if (e.key === "4") activate("settings");
   });
+
+  // The file viewer lives in code.js; expose only the host pieces it needs.
+  window.__ps.ui = {
+    ipc,
+    state,
+    $,
+    $$,
+    activate,
+    showError,
+    copyText,
+    refreshSend,
+    updateHint,
+    loadWorkspaceFiles,
+    fmtBytes,
+    pickProject,
+    setStatus,
+  };
 
   start();
 })();

@@ -252,6 +252,33 @@ The two failures are real generalization gaps, not harness errors:
 Both runs passed their public gate and the independent review; the hidden
 suite did its job. Do not weaken it to match these implementations.
 
+### Rerun: routes and port (2026-12-05, 65536)
+
+Command:
+
+```powershell
+python tools\team_eval.py --port 8081 --tasks routes,port --baseline `
+  --out tools\team_eval_routes_port.json
+```
+
+Tiel-Coder-35B-A3B at **65536** context; result file
+`tools/team_eval_routes_port.json`:
+
+| Task | Team | Team time | Hidden | Baseline | Baseline time |
+| --- | --- | --- | --- | --- | --- |
+| `routes` | PASS | 94.3 s | PASS | PASS | 49.3 s |
+| `port` | FAIL | 65.2 s | FAIL | FAIL | 17.0 s |
+
+The rerun closes `routes`: the team's normalization now handles the hidden
+leading-slash case as well as the public one. `port` still fails the same
+hidden whitespace-only case; both the team and the baseline guard `""` but then
+keep `int(text)`, so `"  "` raises instead of returning 8080. No test files
+changed in either run, and the hidden tests were not weakened.
+
+With this rerun the 20-task tally would be **team 19/20**, **hidden 19/20**;
+the original **18/20** remains the record of the first run. The new-ten
+baseline is unchanged at **9/10**.
+
 The bounded 65k run completed every new task without a context-overflow
 request; the largest logged prompt was 23,293 tokens. The server process was
 restarted after the run for the separate context-engine durability test.

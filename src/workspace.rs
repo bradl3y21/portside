@@ -64,6 +64,21 @@ pub struct ListFiles {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct FileStat {
+    pub path: String,
+    pub size: u64,
+    pub modified_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct WrittenFile {
+    pub path: String,
+    pub hash: String,
+    pub bytes: usize,
+    pub crlf: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct MapEntry {
     pub path: String,
     pub bytes: u64,
@@ -157,6 +172,88 @@ impl Workspace {
 
     pub fn dir(&self, raw: &str) -> Result<PathBuf, String> {
         self.directory(raw)
+    }
+
+    /// Normalize a workspace-relative path without requiring the file to
+    /// exist. Used by the diff view for deleted files. Sensitive names are
+    /// refused just like reads.
+    pub fn relative(&self, raw: &str) -> Result<String, String> {
+        let rel = normalize_rel(raw)?;
+        if is_sensitive(&rel) {
+            return Err(format!("{rel}: refused because it may contain secrets"));
+        }
+        Ok(rel)
+    }
+
+    /// Cheap metadata for the code viewer's auto-refresh. It never reads the
+    /// file body, so watching a large file stays inexpensive.
+    pub fn stat(&self, raw: &str) -> Result<FileStat, String> {
+        let rel = normalize_rel(raw)?;
+        let full = self.file(raw)?;
+        let meta = fs::metadata(&full).map_err(|e| format!("{rel}: {e}"))?;
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        Ok(FileStat {
+            path: rel,
+            size: meta.len(),
+            modified_ms,
+        })
+    }
+
+    /// Read a bounded binary asset for the code viewer (images only at the
+    /// call site). Sensitive paths and oversized files are refused.
+    pub fn asset(&self, raw: &str, max: u64) -> Result<(String, Vec<u8>), String> {
+        let rel = normalize_rel(raw)?;
+        if is_sensitive(&rel) {
+            return Err(format!("{rel}: refused because it may contain secrets"));
+        }
+        let full = self.file(raw)?;
+        let meta = fs::metadata(&full).map_err(|e| format!("{rel}: {e}"))?;
+        if meta.len() > max {
+            return Err(format!("{rel}: file is too large ({} bytes)", meta.len()));
+        }
+        let bytes = fs::read(&full).map_err(|e| format!("{rel}: {e}"))?;
+        Ok((rel, bytes))
+    }
+
+    /// Save a human edit. The caller has already checked the project's write
+    /// policy; this enforces the workspace boundary, the sensitive-file rule
+    /// and the optimistic-concurrency hash guard. Line endings follow the file
+    /// that was read, so a CRLF file stays CRLF.
+    pub fn write_document(
+        &self,
+        raw: &str,
+        content: &str,
+        base_hash: Option<&str>,
+        force: bool,
+    ) -> Result<WrittenFile, String> {
+        let doc = self.document(raw)?;
+        if !force {
+            if let Some(base) = base_hash.filter(|value| !value.is_empty()) {
+                if base != doc.hash {
+                    return Err(format!(
+                        "conflict: {} changed on disk since it was opened",
+                        doc.rel
+                    ));
+                }
+            }
+        }
+        let mut body = content.replace("\r\n", "\n");
+        if doc.crlf {
+            body = body.replace('\n', "\r\n");
+        }
+        fs::write(&doc.path, body.as_bytes()).map_err(|e| format!("{}: {e}", doc.rel))?;
+        let hash = hex::encode(Sha256::digest(body.as_bytes()));
+        Ok(WrittenFile {
+            path: doc.rel,
+            hash,
+            bytes: body.len(),
+            crlf: doc.crlf,
+        })
     }
 
     /// Validate a path for a file that does not exist yet. Missing folders are
@@ -1034,6 +1131,59 @@ mod tests {
         let doc = ws.document("crlf.txt").unwrap();
         assert!(doc.crlf);
         assert_eq!(doc.normalized(), "one\ntwo\n");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stat_and_asset_are_bounded() {
+        let (dir, ws) = fixture();
+        let stat = ws.stat("src/main.rs").unwrap();
+        assert_eq!(stat.path, "src/main.rs");
+        assert!(stat.size > 0);
+        assert!(stat.modified_ms > 0);
+
+        let (rel, bytes) = ws.asset("src/main.rs", 1024).unwrap();
+        assert_eq!(rel, "src/main.rs");
+        assert!(!bytes.is_empty());
+        assert!(ws.asset("src/main.rs", 1).is_err());
+        assert!(ws.asset(".env", 1024).is_err());
+        assert!(ws.stat("../outside").is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn write_document_guards_hash_and_preserves_crlf() {
+        let (dir, ws) = fixture();
+        let doc = ws.document("src/main.rs").unwrap();
+        let written = ws
+            .write_document("src/main.rs", "fn main() {}\n", Some(&doc.hash), false)
+            .unwrap();
+        assert_ne!(written.hash, doc.hash);
+        assert_eq!(
+            fs::read_to_string(dir.join("src/main.rs")).unwrap(),
+            "fn main() {}\n"
+        );
+        assert!(ws
+            .write_document("src/main.rs", "stale\n", Some(&doc.hash), false)
+            .is_err());
+        let forced = ws
+            .write_document("src/main.rs", "forced\n", Some(&doc.hash), true)
+            .unwrap();
+        assert!(forced.bytes > 0);
+        assert!(ws
+            .write_document(".env", "x\n", None, true)
+            .is_err());
+
+        fs::write(dir.join("crlf.txt"), "one\r\ntwo\r\n").unwrap();
+        let crlf = ws.document("crlf.txt").unwrap();
+        let out = ws
+            .write_document("crlf.txt", "one\ntwo\nthree\n", Some(&crlf.hash), false)
+            .unwrap();
+        assert!(out.crlf);
+        assert_eq!(
+            fs::read_to_string(dir.join("crlf.txt")).unwrap(),
+            "one\r\ntwo\r\nthree\r\n"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }
