@@ -20,7 +20,7 @@ tools, not an IDE.
   `https://github.com/bradl3y21/portside/releases/tag/v0.19.0`
 - Installer: `dist\PortsideSetup.exe`, **6,148,776 bytes**,
   SHA-256 `2A579FD943A40C9948AA971EC315F022F87F9487A1AB28993A6D3C73BA5850A5`
-- Public commit: `PENDING`; public tag: `v0.19.0`.
+- Public commit: `8dab912`; public tag: `v0.19.0`.
 - `cargo test`: **388 passed, 6 ignored, 0 failed**.
 - Binary: **16,896,000 bytes (16.11 MiB)** of a **30 MB** budget.
 - Context engine: public **31/31**, hidden **16/16**, locked tests unchanged
