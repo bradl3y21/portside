@@ -24,6 +24,10 @@ pub const MAX_PLAN_TASKS: usize = 32;
 /// Maximum tasks a replanner may add in one extension. The prompt asks for
 /// 1-12; the extra room tolerates an added review task or a small overshoot.
 pub const MAX_REPLAN_TASKS: usize = 16;
+/// A writer task is a vertical slice, not a sweep. More than this many owned
+/// files is rejected and must be split; the blocked 10-file "apply all
+/// security fixes" task is exactly what this prevents.
+pub const MAX_WRITER_FILES: usize = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,6 +48,12 @@ impl RunStatus {
             self,
             RunStatus::Planning | RunStatus::Running | RunStatus::Paused
         )
+    }
+
+    /// A blocked run is exactly what the Resume button exists for; it needs
+    /// one fresh attempt after a harness-side failure.
+    pub fn is_resumable(self) -> bool {
+        self.is_active() || matches!(self, RunStatus::Blocked)
     }
 }
 
@@ -215,6 +225,59 @@ impl TeamTask {
     }
 }
 
+/// Phase 1 plan contract: a writer owns a small vertical slice, and the final
+/// review must see every writer. This is enforced by the host, not trusted to
+/// the planner prompt.
+pub fn validate_plan_scope(tasks: &[TeamTask]) -> Result<(), String> {
+    for task in tasks.iter().filter(|task| task.is_writer()) {
+        if task.files.len() > MAX_WRITER_FILES {
+            return Err(format!(
+                "writer {} owns {} files; split it into tasks of at most {} files",
+                task.id,
+                task.files.len(),
+                MAX_WRITER_FILES
+            ));
+        }
+        if let Some(file) = task.files.iter().find(|file| is_test_path(file)) {
+            let named_test = task.title.to_ascii_lowercase().contains("test")
+                || task.prompt.to_ascii_lowercase().contains("test");
+            if !named_test {
+                return Err(format!(
+                    "writer {} owns test file {file}; create a dedicated test task instead",
+                    task.id
+                ));
+            }
+        }
+    }
+    let map: HashMap<&str, &TeamTask> = tasks
+        .iter()
+        .map(|task| (task.id.as_str(), task))
+        .collect();
+    if let Some(review) = tasks
+        .iter()
+        .filter(|task| task.phase == Phase::Review)
+        .max_by_key(|task| task.id.as_str())
+    {
+        for writer in tasks.iter().filter(|task| task.is_writer()) {
+            if !TeamRun::depends_on_task(&map, &review.id, &writer.id) {
+                return Err(format!(
+                    "review {} does not depend on writer {}; the final review must see every writer",
+                    review.id, writer.id
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A steering note addressed to one task instead of the whole run.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TaskSteering {
+    pub task: String,
+    pub text: String,
+    pub at: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BoardEntry {
     pub task: String,
@@ -290,6 +353,21 @@ pub fn file_sets_overlap(a: &[String], b: &[String]) -> bool {
 /// Python, Rust, JS/TS and Go conventions.
 pub fn is_test_path(path: &str) -> bool {
     let path = path.replace('\\', "/").to_ascii_lowercase();
+    // Build outputs under a tests/ directory are not test sources. Without
+    // this, `dotnet build` creating tests/bin/...dll looks like tampering.
+    if path.contains("/bin/")
+        || path.starts_with("bin/")
+        || path.contains("/obj/")
+        || path.starts_with("obj/")
+        || path.contains("/target/")
+        || path.contains("/node_modules/")
+        || path.contains("/build/")
+        || path.contains("/dist/")
+        || path.contains("/testresults/")
+        || path.contains("/coverage/")
+    {
+        return false;
+    }
     let base = path.rsplit('/').next().unwrap_or(&path);
     base.starts_with("test_")
         || base.ends_with("_test.py")
@@ -315,11 +393,14 @@ pub struct WorkspaceSnapshot {
 impl WorkspaceSnapshot {
     pub fn changed_tests(&self, after: &Self) -> Vec<String> {
         let mut changed = Vec::new();
-        for (path, hash) in &after.files {
+        // Lock the tests that already existed. A writer may create new tests
+        // (a test project is a deliverable); it may not edit, delete or weaken
+        // an existing one.
+        for (path, hash) in &self.files {
             if !is_test_path(path) {
                 continue;
             }
-            if self.files.get(path) != Some(hash) {
+            if after.files.get(path) != Some(hash) {
                 changed.push(path.clone());
             }
         }
@@ -364,7 +445,18 @@ fn collect_snapshot_files(root: &Path, prefix: &str, out: &mut HashMap<String, S
         }
         if matches!(
             name.as_str(),
-            "target" | "node_modules" | "dist" | "build" | "__pycache__" | "venv" | ".venv"
+            "target"
+                | "node_modules"
+                | "dist"
+                | "build"
+                | "bin"
+                | "obj"
+                | "__pycache__"
+                | "venv"
+                | ".venv"
+                | "coverage"
+                | "TestResults"
+                | "testresults"
         ) {
             continue;
         }
@@ -400,6 +492,11 @@ pub struct TeamRun {
     pub chat: String,
     pub goal: String,
     pub preset: String,
+    /// A review preset only inspects and reports. A FAIL blocks the run with
+    /// the findings instead of spawning a fix writer, so the verdict cannot be
+    /// turned into an unreviewed edit.
+    #[serde(default)]
+    pub review_only: bool,
     pub workspace: String,
     /// Commit captured before the first task. The clean-context reviewer gets
     /// the diff from here, not the writers' accumulated board.
@@ -476,6 +573,8 @@ pub struct TeamRun {
     #[serde(default)]
     pub steering: Vec<String>,
     #[serde(default)]
+    pub task_steering: Vec<TaskSteering>,
+    #[serde(default)]
     pub last_error: String,
     #[serde(default)]
     pub resume_count: u32,
@@ -511,6 +610,7 @@ impl TeamRun {
             chat: chat.to_string(),
             goal: goal.trim().to_string(),
             preset: preset.to_string(),
+            review_only: preset == "review",
             workspace: workspace.to_string(),
             base_commit: String::new(),
             status: RunStatus::Planning,
@@ -538,6 +638,7 @@ impl TeamRun {
             review: String::new(),
             final_summary: String::new(),
             steering: Vec::new(),
+            task_steering: Vec::new(),
             last_error: String::new(),
             resume_count: 0,
             cycles: 0,
@@ -769,7 +870,8 @@ impl TeamRun {
         self.updated = now;
     }
 
-    pub fn fail_task(&mut self, id: &str, report: &str) {        let now = store::now();
+    pub fn fail_task(&mut self, id: &str, report: &str) {
+        let now = store::now();
         let max = self.max_attempts();
         let max_failures = self.budget.max_consecutive_failures.max(1);
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
@@ -909,6 +1011,49 @@ impl TeamRun {
         self.steering.join("\n\n")
     }
 
+    pub fn push_task_steering(&mut self, task: &str, text: &str) -> bool {
+        let task = task.trim();
+        let text = text.trim();
+        if task.is_empty() || text.is_empty() {
+            return false;
+        }
+        if self
+            .task_steering
+            .iter()
+            .any(|note| note.task == task && note.text == text)
+        {
+            return false;
+        }
+        self.task_steering.push(TaskSteering {
+            task: task.to_string(),
+            text: head_chars(text, 4000),
+            at: store::now(),
+        });
+        if self.task_steering.len() > 100 {
+            let drop = self.task_steering.len() - 100;
+            self.task_steering.drain(..drop);
+        }
+        self.updated = store::now();
+        true
+    }
+
+    pub fn task_steering_text(&self, task: &str) -> String {
+        let mut notes: Vec<String> = self
+            .task_steering
+            .iter()
+            .filter(|note| note.task == task)
+            .rev()
+            .take(8)
+            .map(|note| note.text.clone())
+            .collect();
+        notes.reverse();
+        notes.join("\n\n")
+    }
+
+    pub fn clear_task_steering(&mut self, task: &str) {
+        self.task_steering.retain(|note| note.task != task);
+    }
+
     pub fn record_gate(&mut self, text: &str, passed: bool) {
         self.gate = text.trim().to_string();
         self.gate_passed = passed;
@@ -966,6 +1111,46 @@ impl TeamRun {
                 "app closed while the team was active".into()
             };
             self.resume_count = self.resume_count.saturating_add(1);
+        }
+        self.updated = store::now();
+        count
+    }
+
+    /// An explicit resume gives tasks blocked by a harness-side failure one
+    /// fresh attempt. Integrity and patch-conflict blocks stay blocked: those
+    /// need a human, not another model turn.
+    pub fn reset_retryable_blocked(&mut self, extra_attempts: u32) -> usize {
+        let max = self.max_attempts();
+        let mut count = 0;
+        for task in &mut self.tasks {
+            if task.status != TaskStatus::Blocked {
+                continue;
+            }
+            if !matches!(
+                task.failure_code().as_str(),
+                "no_patch" | "subagent_failed" | "budget" | "tool_loop" | "empty_report"
+                    | "build_failed" | "degenerate_report" | "unverified_claim"
+                    | "incomplete_report" | "plan_scope" | "research_evidence"
+            ) {
+                continue;
+            }
+            task.status = TaskStatus::Pending;
+            task.attempts = max.saturating_sub(extra_attempts.max(1));
+            task.finished = 0;
+            task.evidence.push("retry after explicit resume".into());
+            if !task.prompt.contains("A previous attempt already wrote") {
+                task.prompt.push_str(
+                    "\n\nA previous attempt already wrote the files for this task. Verify them, \
+                     fix only what is broken, and report the actual state; do not rewrite \
+                     completed work.",
+                );
+            }
+            count += 1;
+        }
+        if count > 0 {
+            self.status = RunStatus::Running;
+            self.last_error.clear();
+            self.consecutive_failures = 0;
         }
         self.updated = store::now();
         count
@@ -1197,6 +1382,7 @@ impl TeamRun {
                 tasks.len()
             ));
         }
+        validate_plan_scope(&tasks)?;
         let mut candidate = self.clone();
         let mut ids: HashSet<String> = candidate.tasks.iter().map(|task| task.id.clone()).collect();
         let mut added = Vec::new();
@@ -1363,16 +1549,6 @@ impl TeamRun {
                 }
                 if !ids.contains(dep) {
                     return Err(format!("task {} depends on unknown {dep}", task.id));
-                }
-            }
-        }
-        for task in &self.tasks {
-            if task.is_writer() {
-                if let Some(file) = task.files.iter().find(|file| is_test_path(file)) {
-                    return Err(format!(
-                        "writer {} owns test file {}; test files are read-only acceptance",
-                        task.id, file
-                    ));
                 }
             }
         }
@@ -1549,8 +1725,15 @@ pub fn planner_prompt(goal: &str) -> String {
          - depends_on may only name ids in this plan, and must not form a cycle.\n\
          - Use explore for read-only research, general for writes, review for the final verdict.\n\
          - Use rea only for read-only reverse-engineering tasks; it exposes the mcp__rea__ tools.\n\
-         - Writers must name the files they own and must not overlap another writer. Never give a \
-           writer a test file; test files are read-only acceptance.\n\
+         - Writers must name every file they create or edit and must not overlap another writer. A \
+           writer may create NEW test files when the task is explicitly to add tests; never modify, \
+           delete or weaken an existing test file. Include a dedicated test task when the goal \
+           requires tests, with the new test project paths in its files list.\n\
+         - Every implement task must produce real edits. A task that only inspects existing files \
+           is a failure; if the work is already done, say so in the research task and do not create \
+           a no-op implement task.\n\
+         - An implement/fix task must own at most 3 files and one defect. Split larger work into multiple tasks, each with its own test or gate; a writer that names more than 3 files is rejected.
+         - A research task must cite every finding as path:line. A plan-only report is a failure.
          - The final review task must depend on every writer.\n\
          - Do NOT include prompt, acceptance, owner or prose fields; the host writes them.\n\
          - Keep titles under 80 characters. If the JSON would get long, use fewer tasks.\n\
@@ -1734,6 +1917,7 @@ fn default_acceptance(phase: Phase) -> Vec<String> {
     match phase {
         Phase::Research => vec![
             "Return exact file paths and findings".into(),
+            "Cite every finding as path:line".into(),
             "Do not edit files".into(),
         ],
         Phase::Implement => vec![
@@ -1765,7 +1949,7 @@ fn synthesized_prompt(phase: Phase, title: &str, goal: &str, files: &[String]) -
     match phase {
         Phase::Research => format!(
             "Research {title} for this team goal: {goal}. Inspect the workspace and return exact \
-             paths, findings and a plan. Do not edit."
+             paths, findings and a plan. Cite every finding as path:line. Do not edit."
         ),
         Phase::Implement => format!(
             "Implement {title} for this team goal: {goal}.{owned} Run the narrowest check and \
@@ -2190,6 +2374,148 @@ pub fn dir_at(base: &Path, project: &str) -> PathBuf {
     dir
 }
 
+/// One stable owner id for this process. The runner and every GUI mutation in
+/// the same process share it, so a GUI action can write while the runner owns
+/// the lease without stealing or releasing it.
+pub fn process_owner() -> String {
+    format!("pid-{}", std::process::id())
+}
+
+/// Guard one GUI mutation. A live lease held by another process is refused; a
+/// lease held by this process is reused and not released on drop.
+pub fn guard(run: &TeamRun) -> Result<crate::team_db::WriteGuard, String> {
+    guard_at(&dir(&run.project), run)
+}
+
+pub fn guard_at(dir: &Path, run: &TeamRun) -> Result<crate::team_db::WriteGuard, String> {
+    crate::team_db::guard_write(dir, &run.id, &process_owner(), 3600)
+}
+
+#[derive(Clone, Debug)]
+pub struct EvidenceFile {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+fn safe_segment(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('-');
+        }
+    }
+    if out.is_empty() {
+        "task".into()
+    } else {
+        out
+    }
+}
+
+fn write_evidence(
+    dir: &Path,
+    run: &TeamRun,
+    name: &str,
+    kind: &str,
+    task_id: Option<&str>,
+    body: &serde_json::Value,
+) -> Result<EvidenceFile, String> {
+    let folder = dir.join("artifacts").join(safe_segment(&run.id));
+    fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let path = folder.join(format!("{}.json", safe_segment(name)));
+    let text = serde_json::to_string_pretty(body).map_err(|e| e.to_string())?;
+    let tmp = folder.join(format!("{}.json.tmp", safe_segment(name)));
+    fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    if path.exists() {
+        fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (sha256, bytes) =
+        crate::team_db::record_artifact(dir, &run.id, task_id, &path, kind)?;
+    Ok(EvidenceFile {
+        path,
+        sha256,
+        bytes,
+    })
+}
+
+/// Persist one task's report, evidence, gate and review context as a
+/// content-addressed JSON artifact. This is what makes a verdict auditable
+/// after the chat transcript is gone.
+pub fn save_task_evidence(
+    dir: &Path,
+    run: &TeamRun,
+    task: &TeamTask,
+    model: Option<&str>,
+    screenshots: &[String],
+) -> Result<EvidenceFile, String> {
+    let body = serde_json::json!({
+        "schema": "portside.team.evidence.v1",
+        "saved": store::now(),
+        "run": {
+            "id": run.id,
+            "goal": run.goal,
+            "preset": run.preset,
+            "status": run_status_name(run.status),
+            "workspace": run.workspace,
+            "gate": run.gate,
+            "gate_passed": run.gate_passed,
+            "review": run.review,
+        },
+        "model": model,
+        "task": task,
+        "screenshots": screenshots,
+    });
+    let name = format!(
+        "task-{}-a{}-{}",
+        task.id,
+        task.attempts,
+        task.finished.max(store::now())
+    );
+    write_evidence(dir, run, &name, "evidence", Some(&task.id), &body)
+}
+
+/// Persist the final run view. Called once when the runner leaves its loop so
+/// the workbench still has a complete artifact for a stopped/blocked run.
+pub fn save_run_evidence(
+    dir: &Path,
+    run: &TeamRun,
+    changed: &str,
+    screenshots: &[String],
+) -> Result<EvidenceFile, String> {
+    let tasks: Vec<serde_json::Value> = run
+        .tasks
+        .iter()
+        .map(|task| {
+            serde_json::json!({
+                "id": task.id,
+                "title": task.title,
+                "phase": phase_name(task.phase),
+                "owner": task.owner,
+                "status": task_status_name(task.status),
+                "attempts": task.attempts,
+                "failure": task.failure_code(),
+                "evidence": task.evidence,
+                "report": task.report,
+                "started": task.started,
+                "finished": task.finished,
+            })
+        })
+        .collect();
+    let body = serde_json::json!({
+        "schema": "portside.team.run.v1",
+        "saved": store::now(),
+        "run": run,
+        "tasks": tasks,
+        "changed": changed,
+        "screenshots": screenshots,
+    });
+    let name = format!("run-{}-{}", run_status_name(run.status), run.updated);
+    write_evidence(dir, run, &name, "run", None, &body)
+}
+
 pub fn save(run: &TeamRun) -> Result<(), String> {
     save_at(&dir(&run.project), run)
 }
@@ -2213,6 +2539,16 @@ pub fn active(project: &str) -> Vec<TeamRun> {
     list(project)
         .into_iter()
         .filter(|run| run.status.is_active())
+        .collect()
+}
+
+/// Runs the Resume button may pick up, including a blocked run. The active
+/// filter alone excluded exactly the runs that need resuming when the user is
+/// not sitting on the run's chat.
+pub fn resumable(project: &str) -> Vec<TeamRun> {
+    list(project)
+        .into_iter()
+        .filter(|run| run.status.is_resumable())
         .collect()
 }
 
@@ -2306,6 +2642,7 @@ fn move_chat_runs_at(
     for id in &ids {
         let _ = fs::remove_file(source.join(format!("{id}.json")));
         let _ = fs::remove_file(source.join(format!("{id}.json.bak")));
+        let _ = crate::team_db::delete_run(source, id);
         for ledger in ["feature_list.json", "progress.json"] {
             let _ = fs::remove_file(
                 source
@@ -2322,12 +2659,24 @@ fn move_chat_runs_at(
 #[allow(dead_code)]
 pub fn recover(project: &str) -> Vec<TeamRun> {
     let mut out = Vec::new();
+    let dir = dir(project);
+    let owner = process_owner();
+    let now = store::now();
     for mut run in list(project) {
         if !run.status.is_active() {
             continue;
         }
+        // Another live process owns this run. Do not clear its lease or mark
+        // its tasks interrupted; it is still working.
+        if let Some((holder, expires)) = crate::team_db::lease_holder(&dir, &run.id) {
+            if holder != owner && expires > now {
+                continue;
+            }
+        }
         run.recover();
-        let _ = save(&run);
+        if let Ok(_guard) = guard_at(&dir, &run) {
+            let _ = save(&run);
+        }
         out.push(run);
     }
     out
@@ -2500,12 +2849,25 @@ fn save_at(dir: &Path, run: &TeamRun) -> Result<(), String> {
         )
     })?;
     write_ledger_at(dir, run);
+    // Phase 0 shadow store: the JSON remains the compatibility export, but the
+    // normalized rows and append-only event log are queryable. A DB failure
+    // must not lose the run that was just written.
+    if let Err(e) = crate::team_db::record(dir, run) {
+        eprintln!("team.db: {e}");
+    }
     Ok(())
 }
 
 fn load_at(dir: &Path, id: &str) -> Option<TeamRun> {
     if !valid_id(id) {
         return None;
+    }
+    // Phase 0: the database is authoritative when present; the JSON and its
+    // backup remain the recovery path for a pre-team.db project.
+    if crate::team_db::path(dir).is_file() {
+        if let Ok(Some(run)) = crate::team_db::load_run(dir, id) {
+            return Some(run);
+        }
     }
     let path = dir.join(format!("{id}.json"));
     if let Ok(body) = fs::read_to_string(&path) {
@@ -2522,7 +2884,7 @@ fn list_at(dir: &Path) -> Vec<TeamRun> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut merged: HashMap<String, TeamRun> = HashMap::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if !name.ends_with(".json") || name.ends_with(".tmp") || name.ends_with(".bak") {
@@ -2532,9 +2894,29 @@ fn list_at(dir: &Path) -> Vec<TeamRun> {
             continue;
         };
         if let Ok(run) = serde_json::from_str::<TeamRun>(body.trim_start_matches('\u{feff}')) {
-            out.push(run);
+            merged.insert(run.id.clone(), run);
         }
     }
+    // On the first list of a pre-team.db project, import the JSON runs so the
+    // UI/eval layer can query the normalized rows.
+    if !crate::team_db::path(dir).is_file() {
+        let _ = crate::team_db::import_dir(dir);
+    }
+    // The database can hold runs whose JSON export was removed or is being
+    // written by another process. Prefer the newer copy when both exist.
+    if crate::team_db::path(dir).is_file() {
+        if let Ok(runs) = crate::team_db::list_runs(dir) {
+            for run in runs {
+                match merged.get(&run.id) {
+                    Some(old) if old.updated >= run.updated => {}
+                    _ => {
+                        merged.insert(run.id.clone(), run);
+                    }
+                }
+            }
+        }
+    }
+    let mut out: Vec<TeamRun> = merged.into_values().collect();
     out.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.id.cmp(&b.id)));
     out
 }
@@ -2704,13 +3086,12 @@ mod tests {
     }
 
     #[test]
-    fn a_writer_cannot_own_a_test_file() {
+    fn a_writer_can_own_a_new_test_file() {
         let mut run = sample("build an app", "web");
         if let Some(task) = run.task_mut("implement") {
-            task.files = vec!["test_app.py".into()];
+            task.files = vec!["tests/test_app.py".into()];
         }
-        let err = run.validate().unwrap_err();
-        assert!(err.contains("test file"), "{err}");
+        assert!(run.validate().is_ok());
     }
 
     #[test]
@@ -2789,6 +3170,44 @@ mod tests {
             vec!["test_app.py".to_string()]
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_test_files_are_allowed_but_existing_tests_are_locked() {
+        let dir = temp("new-tests");
+        fs::write(dir.join("test_old.py"), "old").unwrap();
+        let before = workspace_snapshot(&dir);
+        fs::write(dir.join("test_new.py"), "new").unwrap();
+        let after_new = workspace_snapshot(&dir);
+        assert!(
+            before.changed_tests(&after_new).is_empty(),
+            "creating a new test must not count as tampering"
+        );
+        fs::write(dir.join("test_old.py"), "changed").unwrap();
+        let after_changed = workspace_snapshot(&dir);
+        assert_eq!(
+            before.changed_tests(&after_changed),
+            vec!["test_old.py".to_string()]
+        );
+        fs::remove_file(dir.join("test_old.py")).unwrap();
+        let after_deleted = workspace_snapshot(&dir);
+        assert_eq!(
+            before.changed_tests(&after_deleted),
+            vec!["test_old.py".to_string()]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_outputs_under_tests_are_not_test_sources() {
+        assert!(is_test_path("windows/tests/App/AppTests.cs"));
+        assert!(is_test_path("tests/test_app.py"));
+        assert!(!is_test_path(
+            "windows/tests/App/bin/Debug/net8.0/App.dll"
+        ));
+        assert!(!is_test_path(
+            "windows/tests/App/obj/project.assets.json"
+        ));
     }
 
     #[test]
@@ -3150,6 +3569,50 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_run_is_resumable() {
+        assert!(RunStatus::Blocked.is_resumable());
+        assert!(RunStatus::Paused.is_resumable());
+        assert!(!RunStatus::Done.is_resumable());
+    }
+
+    #[test]
+    fn explicit_resume_retries_a_no_patch_block() {
+        let mut run = sample("app", "review");
+        run.mark_running("research");
+        run.fail_task("research", "the writer made no changes");
+        let max = run.max_attempts();
+        {
+            let task = run.task_mut("research").unwrap();
+            task.evidence.push("failure: no_patch".into());
+            task.attempts = max;
+            task.status = TaskStatus::Blocked;
+        }
+        run.status = RunStatus::Blocked;
+        assert_eq!(run.reset_retryable_blocked(1), 1);
+        let task = run.task("research").unwrap();
+        assert_eq!(task.status, TaskStatus::Pending);
+        assert!(task.attempts < run.max_attempts());
+        assert!(task.prompt.contains("previous attempt already wrote"));
+        assert_eq!(run.status, RunStatus::Running);
+    }
+
+    #[test]
+    fn explicit_resume_keeps_a_test_integrity_block() {
+        let mut run = sample("app", "review");
+        {
+            let task = run.task_mut("research").unwrap();
+            task.evidence.push("failure: test_integrity".into());
+            task.status = TaskStatus::Blocked;
+        }
+        run.status = RunStatus::Blocked;
+        assert_eq!(run.reset_retryable_blocked(1), 0);
+        assert_eq!(
+            run.task("research").unwrap().status,
+            TaskStatus::Blocked
+        );
+    }
+
+    #[test]
     fn a_dependency_cycle_is_rejected() {
         let mut run = sample("app", "web");
         run.tasks[0].depends_on = vec!["review".into()];
@@ -3235,5 +3698,89 @@ mod tests {
         assert!(board.contains("index.html"));
         let deps = run.dependency_context(&run.tasks[1]);
         assert!(deps.contains("a plan"));
+    }
+
+    #[test]
+    fn plan_scope_rejects_a_mega_writer() {
+        let tasks = vec![writer_task("t1", &["a.rs", "b.rs", "c.rs", "d.rs"])];
+        let error = validate_plan_scope(&tasks).unwrap_err();
+        assert!(error.contains("t1"), "{error}");
+        assert!(error.contains("4 files"), "{error}");
+    }
+
+    #[test]
+    fn plan_scope_accepts_three_writer_files() {
+        let tasks = vec![writer_task("t1", &["a.rs", "b.rs", "c.rs"])];
+        assert!(validate_plan_scope(&tasks).is_ok());
+    }
+
+    #[test]
+    fn plan_scope_requires_the_review_to_depend_on_every_writer() {
+        let writer = writer_task("t1", &["a.rs"]);
+        let mut review = writer_task("r1", &[]);
+        review.phase = Phase::Review;
+        assert!(validate_plan_scope(&[writer.clone(), review.clone()]).is_err());
+        review.depends_on = vec!["t1".into()];
+        assert!(validate_plan_scope(&[writer, review]).is_ok());
+    }
+
+    #[test]
+    fn targeted_steering_is_scoped_and_cleared() {
+        let mut run = sample("steer", "web");
+        let task = run.tasks.first().unwrap().id.clone();
+        assert!(run.push_task_steering(&task, "prefer the smaller fix"));
+        assert_eq!(run.task_steering_text(&task), "prefer the smaller fix");
+        assert!(run.task_steering_text("other-task").is_empty());
+        run.clear_task_steering(&task);
+        assert!(run.task_steering_text(&task).is_empty());
+    }
+
+    #[test]
+    fn a_task_evidence_bundle_is_written_and_recorded() {
+        let base = temp("evidence");
+        let dir = dir_at(&base, "p-team");
+        let run = sample("evidence", "project");
+        save_at(&dir, &run).unwrap();
+        let task = run.tasks.first().unwrap();
+        let file = save_task_evidence(&dir, &run, task, Some("coder"), &[]).unwrap();
+        assert!(file.path.is_file(), "{}", file.path.display());
+        assert_eq!(file.sha256.len(), 64);
+        let wb = crate::team_db::workbench(&dir, &run.id).unwrap();
+        assert!(
+            wb.artifacts.iter().any(|row| row.sha256 == file.sha256),
+            "artifacts={:?}",
+            wb.artifacts
+        );
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_same_process_guard_does_not_release_the_runner_lease() {
+        let base = temp("guard");
+        let dir = dir_at(&base, "p-team");
+        let run = sample("guard", "project");
+        save_at(&dir, &run).unwrap();
+        let holder = crate::team_db::try_lease(&dir, &run.id, &process_owner(), 60).unwrap();
+        {
+            let guard = guard_at(&dir, &run).unwrap();
+            assert!(!guard.releases_on_drop());
+        }
+        // The runner lease is still live after the mutation guard drops.
+        assert!(crate::team_db::try_lease(&dir, &run.id, "other-process", 60).is_err());
+        drop(holder);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn apply_plan_rejects_a_mega_writer() {
+        let mut run = sample("split the work", "project");
+        let error = run
+            .apply_plan(vec![writer_task(
+                "t1",
+                &["a.rs", "b.rs", "c.rs", "d.rs"],
+            )])
+            .unwrap_err();
+        assert!(error.contains("4 files"), "{error}");
+        assert!(run.task("t1").is_none());
     }
 }

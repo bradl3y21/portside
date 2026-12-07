@@ -2,6 +2,8 @@
 
 Status: **harness scenarios + a headless eval runner implemented**, 2026-12-04.
 The matrix now has 20 fixtures; real-model runs use `tools/team_eval.py`.
+A separate deterministic 32-case gate suite and baseline were added on
+2026-12-06 — see `docs/TEAM-EVAL-BASELINE.md`.
 
 ## Two levels
 
@@ -282,3 +284,19 @@ baseline is unchanged at **9/10**.
 The bounded 65k run completed every new task without a context-overflow
 request; the largest logged prompt was 23,293 tokens. The server process was
 restarted after the run for the separate context-engine durability test.
+
+## Deterministic harness suite (2026-12-06)
+
+`llm-client team-eval [output-dir]` runs 32 seeded host-gate cases × 3 trials
+without starting a model or a team. It covers the failure modes that the
+redesign calls out: budget-only and empty reports, no-op writers, ten-file
+plans, test-owned files, weak/URL research, visual PASS without screenshots,
+secrets, multi-part plans, replanner extensions, locked-test regressions,
+review verdicts, cost rows, evidence bundles and event order.
+
+Baseline: **32/32**, `pass@1` and `pass@3` **100%**, fake-done **0%**, evidence
+**100%**, 6,460 seeded tokens, 1.72 s. Full table:
+`docs/TEAM-EVAL-BASELINE.md`; raw JSON: `tools/team_eval_harness.json`.
+
+This is the fast regression gate. The real-model 20-task matrix above remains
+the model-quality measurement and is not run by `cargo test`.

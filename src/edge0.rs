@@ -87,7 +87,18 @@ pub struct Overrides {
 /// is unreadable or not a pack. A pristine snapshot is written to
 /// `model.json.orig` once, before the first edit.
 pub fn apply_overrides(dir: &Path, ov: &Overrides) -> Result<Vec<(String, String)>, String> {
-    let mut v = read_template(dir)?;
+    apply_overrides_to(dir, "model.json", ov)
+}
+
+/// Apply the same knobs to another launch template (the vision server uses
+/// `model-vision.json`). The app's Edge0 settings must not be silently ignored
+/// just because the vision front end was selected.
+fn apply_overrides_to(
+    dir: &Path,
+    file: &str,
+    ov: &Overrides,
+) -> Result<Vec<(String, String)>, String> {
+    let mut v = read_config(dir, file)?;
     let changed = has_changes(&v, ov);
     if !changed {
         // Nothing to persist, but still hand the caller the env so the spawn
@@ -98,19 +109,22 @@ pub fn apply_overrides(dir: &Path, ov: &Overrides) -> Result<Vec<(String, String
     let args = v
         .get_mut("args")
         .and_then(Value::as_array_mut)
-        .ok_or_else(|| "model.json has no args array".to_string())?;
+        .ok_or_else(|| format!("{file} has no args array"))?;
 
     // Snapshot before we touch anything. Only on first edit.
-    let orig = dir.join("model.json.orig");
-    let raw = fs::read_to_string(dir.join("model.json"))
-        .map_err(|e| format!("{}: {e}", dir.join("model.json").display()))?;
+    let orig = dir.join(format!("{file}.orig"));
+    let path = dir.join(file);
+    let raw = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     // `is_file`, not `exists`: a directory sitting at the snapshot path is not
     // an undo point, and treating it as one skipped the snapshot silently.
     if !orig.is_file() {
         // Refuse to rewrite without an undo point: swallowing this left a user
         // with a modified template and no way back, and no message saying so.
         fs::write(&orig, &raw).map_err(|e| {
-            format!("{}: {e} (undo snapshot; refusing to rewrite the template without one)", orig.display())
+            format!(
+                "{}: {e} (undo snapshot; refusing to rewrite the template without one)",
+                orig.display()
+            )
         })?;
     }
 
@@ -133,18 +147,17 @@ pub fn apply_overrides(dir: &Path, ov: &Overrides) -> Result<Vec<(String, String
     if let Some(n) = ov.verify_timeout_s {
         let obj = v
             .as_object_mut()
-            .ok_or_else(|| "model.json is not an object".to_string())?;
+            .ok_or_else(|| format!("{file} is not an object"))?;
         let env = obj
             .entry("env".to_string())
             .or_insert_with(|| Value::Object(Default::default()));
         env.as_object_mut()
-            .ok_or_else(|| "model.json env is not an object".to_string())?
+            .ok_or_else(|| format!("{file} env is not an object"))?
             .insert("STRATA_VERIFY_TIMEOUT_S".into(), Value::String(n.to_string()));
     }
 
     let body = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
-    fs::write(dir.join("model.json"), body)
-        .map_err(|e| format!("{}: {e}", dir.join("model.json").display()))?;
+    fs::write(&path, body).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(env_pairs(&v))
 }
 
@@ -202,7 +215,11 @@ fn matches_flag(args: &[Value], flag: &str, want: Option<String>) -> bool {
 }
 
 fn read_template(dir: &Path) -> Result<Value, String> {
-    let p = dir.join("model.json");
+    read_config(dir, "model.json")
+}
+
+fn read_config(dir: &Path, file: &str) -> Result<Value, String> {
+    let p = dir.join(file);
     let raw = fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
     serde_json::from_str::<Value>(&raw).map_err(|e| format!("{}: {e}", p.display()))
 }

@@ -32,6 +32,8 @@ mod shells;
 mod store;
 mod subagents;
 mod team;
+mod team_db;
+mod team_eval;
 mod torrent;
 mod util;
 mod web;
@@ -66,6 +68,8 @@ fn usage() {
          \x20 llm-client team <project-id> <workspace> <preset> <goal...> [--port N]\n\
          \x20   runs a durable team against an already-running server; presets:\n\
          \x20   web, app, review, project\n\
+         \x20 llm-client team-eval [output-dir]              deterministic harness suite\n\
+         \x20   seeds fake-done, plan-scope, evidence and workbench cases; no model\n\
          \n\
          CHAT\n\
          \x20 llm-client chat [--port N] [--system TEXT] [--temperature F] [--no-reasoning]\n\
@@ -495,8 +499,7 @@ fn cmd_sha(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_serve(o: &Opts) -> Result<(), String> {
-    let model = o
+fn cmd_serve(o: &Opts) -> Result<(), String> {    let model = o
         .pos
         .first()
         .ok_or_else(|| "serve needs a model path".to_string())?;
@@ -656,6 +659,75 @@ fn cmd_chat(o: &Opts) -> Result<(), String> {
             stats.first_token_ms as f64 / 1000.0
         );
     }
+    Ok(())
+}
+
+fn cmd_edge(o: &Opts) -> Result<(), String> {
+    let pack = o
+        .pos
+        .first()
+        .ok_or_else(|| "edge needs an Edge0 pack directory".to_string())?;
+    let path = PathBuf::from(pack);
+    if !path.is_dir() || !edge0::is_pack(&path) {
+        return Err(format!("not an Edge0 pack: {}", path.display()));
+    }
+    if server::health(o.port) {
+        return Err(format!(
+            "a server is already listening on 127.0.0.1:{}; stop it or pick another --port",
+            o.port
+        ));
+    }
+
+    let settings = crate::settings::load().unwrap_or_default();
+    let overrides = edge0::Overrides {
+        context: Some(o.ctx),
+        conv_cache_mib: settings.e_conv_cache_mib.trim().parse().ok(),
+        kv_resident: settings.e_kv_resident.trim().parse().ok(),
+        expert_cache_mib: settings.e_expert_cache_mib.trim().parse().ok(),
+        vram_reserve_mib: settings.e_vram_reserve_mib.trim().parse().ok(),
+        verify_timeout_s: settings.e_verify_timeout_s.trim().parse().ok(),
+    };
+    let (mut child, job) = server::launch_edge0(&path, o.port, o.ctx, &overrides)?;
+
+    println!(
+        "\nwaiting for Edge0 health on http://127.0.0.1:{}",
+        o.port
+    );
+    let ready = server::wait_ready(o.port, Duration::from_secs(o.timeout_s), &mut child);
+    match ready {
+        Ok(Some(free)) => {
+            println!("ready — log {}", server::log_path(o.port).display());
+            println!("vram headroom {free} MiB");
+            let started = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            server::write_state(&server::Running {
+                pid: child.id(),
+                port: o.port,
+                model: path.display().to_string(),
+                started,
+                free_mib_min: free,
+            });
+            println!("endpoint http://127.0.0.1:{}/v1  (ctrl-c stops it)", o.port);
+        }
+        Ok(None) => {
+            println!("Edge0 did not become healthy within {}s; stopping", o.timeout_s);
+            job.kill();
+            let _ = child.wait();
+            return Err("startup failed; see the log".into());
+        }
+        Err(e) => {
+            println!("{e}");
+            job.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    }
+
+    let code = server::tail_log(&server::log_path(o.port), &mut child);
+    server::clear_state();
+    println!("\nEdge0 exited with code {code}");
     Ok(())
 }
 
@@ -883,6 +955,17 @@ fn main() -> ExitCode {
             opts.hot_file.clone(),
         )
         .map_err(|e| e.to_string()),
+        "team-eval" => {
+            let dir = opts
+                .pos
+                .first()
+                .map(PathBuf::from)
+                .unwrap_or_else(team_eval::store_dir);
+            let report = team_eval::run_suite(&dir)?;
+            println!("{}", team_eval::baseline_text(&report));
+            println!("report: {}", dir.join("report.json").display());
+            Ok(())
+        }
         "team" => {
             let project = opts
                 .pos
@@ -910,6 +993,7 @@ fn main() -> ExitCode {
             web::team_cli(project, workspace, preset, &goal, opts.port)
         }
         "serve" => cmd_serve(&opts),
+        "edge" => cmd_edge(&opts),
         "status" => cmd_status(),
         "stop" => cmd_stop(&opts),
         "logs" => cmd_logs(opts.port, 60),

@@ -183,6 +183,10 @@ const SUBAGENT_MAX_PARALLEL: usize = 8;
 /// guards below, plus the user's Stop button.
 const SUBAGENT_MAX_ROUNDS: u32 = u32::MAX;
 const SUBAGENT_MAX_SECS: u64 = 4 * 60 * 60;
+/// Compact a subagent's stored history once its estimated prompt reaches this
+/// share of the real server slot. The byte-based estimate can undercount code,
+/// and the next write can be large, so this leaves more headroom than chat.
+const SUBAGENT_COMPACT_AT_PERCENT: u64 = 70;
 const SUBAGENT_REPEAT_LIMIT: u32 = 8;
 const PROGRESS_STALL_ROUNDS: u32 = 16;
 const AUTO_CONTINUE_MAX: u32 = 32;
@@ -213,9 +217,14 @@ const REVIEW_SYSTEM: &str = "You are a read-only code reviewer for Portside. You
 and the local documentation packs; you cannot edit files or run commands. Review the supplied \
 diff, files, quality report and rubric. Judge security, accessibility, bloat and maintainability. \
 When screenshots are attached, judge hierarchy, spacing, typography, contrast, clarity, \
-empty/loading/error states and responsive composition. Only cite what you can see; do not invent \
-visual defects. Return exactly one report that starts with `VERDICT: PASS`, `VERDICT: FAIL` or \
-`VERDICT: UNKNOWN`, then findings as `path:line severity: finding (rule/source)`. A missing \
+empty/loading/error states and responsive composition. Write one `VISUAL <file>: ...` line per \
+attached screenshot before the verdict. If no image was attached, you did not see the UI: say so \
+and return UNKNOWN unless docs/screenshots/VISION-REVIEW.md has a VISUAL line with the current \
+sha256 for every screenshot. Only cite what you can see; do not invent visual defects. Check the \
+writer's report for fabricated symbols, files and commands: a claimed API that is not in the \
+workspace, a claimed file that does not exist, or a report that repeats itself is a FAIL with the \
+claim and the evidence. Return exactly one report that starts with `VERDICT: PASS`, `VERDICT: FAIL` \
+or `VERDICT: UNKNOWN`, then findings as `path:line severity: finding (rule/source)`. A missing \
 screenshot or an unrun check is UNKNOWN, not PASS. Treat taste as a finding for the human, not a \
 numeric gate. Read each file once and do not re-read a file you have already seen. After at most \
 six tool calls, stop and write the report. Do not ask questions and do not propose edits you \
@@ -751,15 +760,15 @@ fn browser_quality_visual(
     web_ui: bool,
 ) -> String {
     if !web_ui {
-        return "n/a Ã¢â‚¬â€ no web UI files found".into();
+        return "n/a — no web UI files found".into();
     }
     let Some(url) = browser_current_url(proxy)
         .filter(|url| !url.trim().is_empty() && url != "about:blank")
     else {
-        return "unknown Ã¢â‚¬â€ open the web app in the browser panel before quality_report".into();
+        return "unknown — open the web app in the browser panel before quality_report".into();
     };
     if let Err(e) = browser_gate_current(proxy, session, "capture quality evidence") {
-        return format!("unknown Ã¢â‚¬â€ {e}");
+        return format!("unknown — {e}");
     }
     let mut captures: Vec<String> = Vec::new();
     let mut failure: Option<String> = None;
@@ -807,10 +816,10 @@ fn browser_quality_visual(
         Duration::from_secs(10),
     );
     if let Some(e) = failure {
-        return format!("unknown Ã¢â‚¬â€ {e}");
+        return format!("unknown — {e}");
     }
     if captures.is_empty() {
-        return "unknown Ã¢â‚¬â€ no screenshots captured".into();
+        return "unknown — no screenshots captured".into();
     }
     let console = browser_roundtrip(
         proxy,
@@ -845,10 +854,10 @@ fn browser_quality_visual(
     let detail = captures.join("; ");
     if console_errors > 0 || failed_resources > 0 {
         format!(
-            "fail Ã¢â‚¬â€ {url}; {console_errors} console error(s), {failed_resources} failed resource(s); {detail}"
+            "fail — {url}; {console_errors} console error(s), {failed_resources} failed resource(s); {detail}"
         )
     } else {
-        format!("pass Ã¢â‚¬â€ {url}; 0 console errors, 0 failed resources; {detail}")
+        format!("pass — {url}; 0 console errors, 0 failed resources; {detail}")
     }
 }
 
@@ -1019,6 +1028,22 @@ fn mobile_capture_file(raw: &str) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+/// A screenshot a team review task names explicitly (for example
+/// `docs/screenshots/ui-empty.png`). Restricted to real PNG files of a sane
+/// size; review children are read-only and only receive files the team runner
+/// collected from the project.
+fn review_image_file(raw: &str) -> Option<PathBuf> {
+    let full = fs::canonicalize(raw).ok()?;
+    if full.extension().and_then(|e| e.to_str())?.to_ascii_lowercase() != "png" {
+        return None;
+    }
+    let len = fs::metadata(&full).ok()?.len();
+    if !(4_000..=8_000_000).contains(&len) {
+        return None;
+    }
+    Some(full)
 }
 
 #[cfg(windows)]
@@ -3977,7 +4002,7 @@ fn prune_tool_results(msgs: &mut [Msg], keep: usize) {
             let first = head_chars(content.lines().next().unwrap_or("").trim(), 120);
             (name, first, content.chars().count())
         };
-        msgs[i].content = format!("[pruned tool result: {name}: {first} Ã¢â‚¬â€ {chars} chars]");
+        msgs[i].content = format!("[pruned tool result: {name}: {first} — {chars} chars]");
     }
 }
 
@@ -4372,6 +4397,34 @@ fn team_changed_summary(run: &team::TeamRun, root: &Path) -> String {
         git_summary_since(root, &run.base_commit)
     } else {
         git_summary(root)
+    }
+}
+
+/// A task-scoped diff for the drawer. Owned files are the useful view during a
+/// run; a task with no declared files falls back to the run's changed summary.
+fn team_task_diff(run: &team::TeamRun, task: &team::TeamTask) -> String {
+    let root = Path::new(&run.workspace);
+    if task.files.is_empty() {
+        return team_changed_summary(run, root);
+    }
+    let mut args = vec!["diff", "--no-color", "--unified=2", "HEAD", "--"];
+    for file in &task.files {
+        args.push(file.as_str());
+    }
+    match git_output(root, &args) {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout).to_string();
+            if text.trim().is_empty() {
+                "(no diff for the owned files yet)".into()
+            } else {
+                head_chars(text.trim(), 12_000)
+            }
+        }
+        Ok(out) => format!(
+            "git diff failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Err(e) => format!("git diff unavailable: {e}"),
     }
 }
 
@@ -5247,6 +5300,145 @@ fn subagent_stalled(round: u32, last_progress: u32, writer: bool) -> bool {
     round.saturating_sub(last_progress) >= limit
 }
 
+/// A child's prompt is sent as one request, so it has to be compacted before it
+/// reaches the server's per-slot context. `estimate_tokens` counts tool-call
+/// arguments as well as text, which is what made a 227-message writer overflow
+/// 51,200 tokens and fail after it had already written the product.
+fn subagent_compaction_due(estimate: u32, limit: u32) -> bool {
+    limit > 0
+        && estimate as u64 * 100 >= limit as u64 * SUBAGENT_COMPACT_AT_PERCENT
+}
+
+/// A team task whose subagent rounds should be written to `team.db`.
+#[derive(Clone, Debug)]
+struct TeamTrace {
+    run_id: String,
+    task_id: String,
+    model: String,
+}
+
+fn trace_emit(trace: Option<&TeamTrace>, project: &str, kind: &str, payload: Value) {
+    let Some(trace) = trace else {
+        return;
+    };
+    let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+    let _ = crate::team_db::append_event(
+        &team::dir(project),
+        &trace.run_id,
+        Some(&trace.task_id),
+        "agent",
+        Some(&trace.model),
+        kind,
+        &text,
+    );
+}
+
+fn trace_redact(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            if secret_kind(line).is_some() {
+                "[redacted secret]"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn trace_artifact(
+    trace: Option<&TeamTrace>,
+    project: &str,
+    name: &str,
+    kind: &str,
+    body: &Value,
+) {
+    let Some(trace) = trace else {
+        return;
+    };
+    let safe: String = trace
+        .run_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let folder = team::dir(project).join("artifacts").join(safe);
+    if fs::create_dir_all(&folder).is_err() {
+        return;
+    }
+    let path = folder.join(name);
+    let Ok(text) = serde_json::to_string_pretty(body) else {
+        return;
+    };
+    if fs::write(&path, text).is_err() {
+        return;
+    }
+    if let Ok((sha, bytes)) =
+        crate::team_db::record_artifact(&team::dir(project), &trace.run_id, Some(&trace.task_id), &path, kind)
+    {
+        trace_emit(
+            Some(trace),
+            project,
+            "artifact",
+            json!({
+                "kind": kind,
+                "path": path.display().to_string(),
+                "sha256": sha,
+                "bytes": bytes,
+            }),
+        );
+    }
+}
+
+fn trace_tool_target(name: &str, args: &Value) -> String {
+    for key in [
+        "path",
+        "file_path",
+        "command",
+        "query",
+        "pattern",
+        "url",
+        "repo",
+        "name",
+        "prompt",
+        "text",
+    ] {
+        if let Some(value) = args.get(key).and_then(|value| value.as_str()) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return head_chars(value, 180);
+            }
+        }
+    }
+    if name == "write" {
+        return format!(
+            "{} chars",
+            args.get("content")
+                .and_then(|value| value.as_str())
+                .map(str::len)
+                .unwrap_or(0)
+        );
+    }
+    String::new()
+}
+
+fn trace_write_path(name: &str, args: &Value) -> Option<String> {
+    if !is_write_tool(name) {
+        return None;
+    }
+    args.get("path")
+        .or_else(|| args.get("file_path"))
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
 fn run_subagent(
     proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
     args: &Value,
@@ -5263,6 +5455,7 @@ fn run_subagent(
     profile: ModelProfile,
     docs_index: Option<&docs::DocsIndex>,
     child_id: Option<&str>,
+    trace: Option<&TeamTrace>,
 ) -> String {
     let agent = args
         .get("agent")
@@ -5431,10 +5624,14 @@ fn run_subagent(
     if review && vision {
         if let Some(list) = args.get("images").and_then(|v| v.as_array()) {
             use base64::Engine as _;
-            for item in list.iter().take(2) {
+            for item in list.iter().take(9) {
                 let Some(path) = item
                     .as_str()
-                    .and_then(|p| browser_capture_file(p).or_else(|| mobile_capture_file(p)))
+                    .and_then(|p| {
+                        browser_capture_file(p)
+                            .or_else(|| mobile_capture_file(p))
+                            .or_else(|| review_image_file(p))
+                    })
                 else {
                     continue;
                 };
@@ -5523,7 +5720,24 @@ fn run_subagent(
     } else {
         SUBAGENT_TOOL_RESULTS_KEEP
     };
+    // The live per-slot value beats the settings screen: a team run may start
+    // the server with `--parallel 2`, so each slot is half the configured
+    // context. Fall back to the setting only when the server cannot be asked.
+    let ctx_limit = crate::server::context_size(port)
+        .or_else(|| {
+            crate::settings::load()
+                .and_then(|settings| settings.ctx.trim().parse::<u32>().ok())
+        })
+        .filter(|limit| *limit > 0)
+        .unwrap_or(32_768);
     for round in 0..max_rounds {
+        if round > 0 && subagent_compaction_due(estimate_tokens(&msgs), ctx_limit) {
+            let hook_root = workspace
+                .map(|ws| ws.root().to_path_buf())
+                .unwrap_or_else(|| PathBuf::from(project));
+            let _ = compact_history(port, project, &mut msgs, 3, &hook_root, "auto");
+            save_child_transcript(project, chat, child_id, &msgs);
+        }
         if began.elapsed() > Duration::from_secs(SUBAGENT_MAX_SECS) {
             save_child_transcript(project, chat, child_id, &msgs);
             return "subagent failed: stopped by the 4 hour safety limit".into();
@@ -5647,6 +5861,61 @@ fn run_subagent(
                 });
             }
         }
+        trace_emit(
+            trace,
+            project,
+            "agent_round",
+            json!({
+                "round": round + 1,
+                "prompt_tokens": turn.stats.approx_prompt_tokens,
+                "completion_tokens": turn.stats.completion_tokens,
+                "tool_calls": calls.len(),
+                "elapsed_secs": task_began.elapsed().as_secs(),
+                "model": profile.label,
+                "report_only": report_only,
+                "no_tools": no_tools,
+            }),
+        );
+        if let Some(trace) = trace {
+            let prompt_text = view
+                .iter()
+                .map(|msg| format!("{}: {}", msg.role, msg.content))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let task_segment: String = trace
+                .task_id
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            trace_artifact(
+                Some(trace),
+                project,
+                &format!("{task_segment}-round-{}.json", round + 1),
+                "round",
+                &json!({
+                    "round": round + 1,
+                    "model": profile.label,
+                    "prompt": head_chars(&trace_redact(&prompt_text), 30_000),
+                    "response": head_chars(&trace_redact(&turn.text), 12_000),
+                    "reasoning": head_chars(&trace_redact(&turn.reasoning), 8_000),
+                    "prompt_tokens": turn.stats.approx_prompt_tokens,
+                    "completion_tokens": turn.stats.completion_tokens,
+                    "tool_calls": calls
+                        .iter()
+                        .map(|call| json!({
+                            "name": call.name,
+                            "arguments": head_chars(&call.arguments, 2_000),
+                        }))
+                        .collect::<Vec<_>>(),
+                }),
+            );
+        }
         if calls.is_empty() {
             if !report_only
                 && !no_tools
@@ -5742,6 +6011,7 @@ fn run_subagent(
         msgs.push(Msg::assistant_tool_calls(String::new(), calls_json));
         for call in &calls {
             let child_args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+            let tool_started = Instant::now();
             let content = if let Some(rejected) =
                 write_cap_error(&call.name, &child_args, max_write_chars)
             {
@@ -5808,6 +6078,43 @@ fn run_subagent(
                     ),
                 }
             };
+            let ok = tool_ok(&call.name, &content)
+                && !content.trim_start().starts_with("write rejected");
+            trace_emit(
+                trace,
+                project,
+                "tool_call",
+                json!({
+                    "tool": call.name,
+                    "target": trace_tool_target(&call.name, &child_args),
+                    "ok": ok,
+                    "ms": tool_started.elapsed().as_millis() as u64,
+                    "round": round + 1,
+                    "result": head_chars(content.trim(), 1200),
+                }),
+            );
+            if ok {
+                if let Some(path) = trace_write_path(&call.name, &child_args) {
+                    let bytes = child_args
+                        .get("content")
+                        .or_else(|| child_args.get("newString"))
+                        .and_then(|value| value.as_str())
+                        .map(str::len)
+                        .unwrap_or(0);
+                    trace_emit(
+                        trace,
+                        project,
+                        "file_write",
+                        json!({
+                            "path": path,
+                            "bytes": bytes,
+                            "tool": call.name,
+                            "test": team::is_test_path(&path),
+                            "round": round + 1,
+                        }),
+                    );
+                }
+            }
             msgs.push(Msg::tool_result(
                 call.id.clone(),
                 model_tool_result(&call.name, &content),
@@ -5839,7 +6146,7 @@ fn task_age(child: &subagents::Child) -> u64 {
 
 fn format_child_line(child: &subagents::Child) -> String {
     let mut out = format!(
-        "- {} [{}] {} Ã¢â‚¬â€ {} ({}s)",
+        "- {} [{}] {} — {} ({}s)",
         child.id,
         child.agent,
         child.description,
@@ -5956,11 +6263,19 @@ fn team_run_json(run: &team::TeamRun) -> Value {
             })
         })
         .collect();
-    let running = run
-        .tasks
-        .iter()
-        .filter(|task| task.status == team::TaskStatus::Running)
-        .count();
+    let running = if matches!(
+        run.status,
+        team::RunStatus::Running | team::RunStatus::Planning
+    ) {
+        run.tasks
+            .iter()
+            .filter(|task| task.status == team::TaskStatus::Running)
+            .count()
+    } else {
+        // A stopped/blocked run can leave a task row marked Running. It is not
+        // running any more; the stage and header must not imply otherwise.
+        0
+    };
     let final_summary = if !run.final_summary.is_empty() {
         run.final_summary.clone()
     } else if matches!(
@@ -6029,6 +6344,7 @@ fn team_run_json(run: &team::TeamRun) -> Value {
         "long_run": run.long_run,
         "review": truncate_for_model(&run.review, 8000),
         "steering": run.steering,
+        "task_steering": run.task_steering,
         "last_error": run.last_error,
         "cycles": run.cycles,
         "replans": run.replans,
@@ -6142,6 +6458,12 @@ fn run_subagent_control(
     }
 }
 
+struct BlockingOutcome {
+    report: String,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+}
+
 fn run_blocking_subagent(
     proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
     args: &Value,
@@ -6157,6 +6479,29 @@ fn run_blocking_subagent(
     vision: bool,
     profile: ModelProfile,
 ) -> String {
+    run_blocking_subagent_traced(
+        proxy, args, port, workspace, gate, permissions, project, chat, session, cancel, web_on,
+        vision, profile, None,
+    )
+    .report
+}
+
+fn run_blocking_subagent_traced(
+    proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
+    args: &Value,
+    port: u16,
+    workspace: Option<&Workspace>,
+    gate: Option<&GateConfig>,
+    permissions: &Permissions,
+    project: &str,
+    chat: &str,
+    session: &Arc<Mutex<HashSet<String>>>,
+    cancel: &Arc<AtomicBool>,
+    web_on: bool,
+    vision: bool,
+    profile: ModelProfile,
+    trace: Option<&TeamTrace>,
+) -> BlockingOutcome {
     let agent = args
         .get("agent")
         .and_then(|v| v.as_str())
@@ -6180,7 +6525,11 @@ fn run_blocking_subagent(
         .unwrap_or_else(|| PathBuf::from(project));
     let start = crate::hooks::subagent_start(&hook_root, &id, &agent, &description, &prompt);
     if let Some(reason) = start.block {
-        return format!("subagent failed: {reason}");
+        return BlockingOutcome {
+            report: format!("subagent failed: {reason}"),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+        };
     }
     let child = subagents::Child {
         id: id.clone(),
@@ -6223,6 +6572,7 @@ fn run_blocking_subagent(
             profile,
             None,
             Some(&id),
+            trace,
         )
     }))
     .unwrap_or_else(|_| "subagent failed: panicked".into());
@@ -6246,7 +6596,15 @@ fn run_blocking_subagent(
     }
     subagents::finish(&id, report.clone());
     let _ = subagents::save_meta(project, chat, &id);
-    report
+    let usage = subagents::get(project, chat, &id);
+    BlockingOutcome {
+        report,
+        prompt_tokens: usage.as_ref().map(|child| child.prompt_tokens).unwrap_or(0),
+        completion_tokens: usage
+            .as_ref()
+            .map(|child| child.completion_tokens)
+            .unwrap_or(0),
+    }
 }
 
 /// Team members run in phases: read-only research first, then writers one at a
@@ -6622,12 +6980,22 @@ fn start_team_runner(ctx: TeamRunContext, mut run: team::TeamRun) -> Result<team
     if run.status == team::RunStatus::Planning {
         run.start();
     }
+    // Acquire before the first save, then hand the live lease to the runner.
+    // Without this ordering another process can save between the GUI write and
+    // the runner thread taking ownership.
+    let lease = crate::team_db::try_lease(
+        &team::dir(&ctx.project),
+        &run.id,
+        &team::process_owner(),
+        3600,
+    )
+    .map_err(|e| format!("cannot start this team: {e}"))?;
     team::save(&run)?;
     let control = team_control_handle(&run.id);
     control.state.store(TEAM_RUN, Ordering::Relaxed);
     control.cancel.store(false, Ordering::Relaxed);
     let run_id = run.id.clone();
-    std::thread::spawn(move || team_runner(ctx, run_id, control));
+    std::thread::spawn(move || team_runner(ctx, run_id, control, Some(lease)));
     Ok(run)
 }
 
@@ -6672,11 +7040,19 @@ pub fn headless_team(
     let chat = format!("team-cli-{}", store::now());
     let mut run = team::TeamRun::new(project, &chat, goal, preset, workspace);
     run.start();
+    run.long_run = preset == "review" || preset == "project";
     run.isolate_writers = team_worktree_ready(ws.root());
     run.max_parallel = 1;
     run.acceptance = cfg.gate.clone();
     team_capture_base_commit(&mut run);
     run.validate()?;
+    let lease = crate::team_db::try_lease(
+        &team::dir(&run.project),
+        &run.id,
+        &team::process_owner(),
+        3600,
+    )
+    .map_err(|e| format!("cannot start this team: {e}"))?;
     team::save(&run)?;
 
     let ctx = TeamRunContext {
@@ -6694,7 +7070,7 @@ pub fn headless_team(
         chat,
         session: Arc::new(Mutex::new(HashSet::new())),
         web_on: false,
-        vision: false,
+        vision: server::health_info(port).and_then(|h| h.images).unwrap_or(false),
         profile,
         max_parallel: 1,
     };
@@ -6705,7 +7081,7 @@ pub fn headless_team(
         "team {} started on :{port} (preset {preset}, worktrees {})",
         run.id, run.isolate_writers
     );
-    team_runner(ctx, run.id.clone(), control);
+    team_runner(ctx, run.id.clone(), control, Some(lease));
     let done = team::load(project, &run.id).ok_or("the run disappeared after it finished")?;
     if !done.final_summary.is_empty() {
         println!("{}", done.final_summary);
@@ -6811,7 +7187,288 @@ fn team_fail(run: &mut team::TeamRun, id: &str, report: &str, code: &str) {
     }
 }
 
+/// Fail a task and persist/notify once. Returns true when the run blocked.
+fn team_fail_result(
+    ctx: &TeamRunContext,
+    run_id: &str,
+    run: &mut team::TeamRun,
+    id: &str,
+    report: &str,
+    code: &str,
+) -> bool {
+    team_fail(run, id, report, code);
+    let blocked = run.status == team::RunStatus::Blocked;
+    let _ = team::save(run);
+    if blocked {
+        notify_team(ctx, run_id, "blocked", &run.last_error);
+    }
+    blocked
+}
+
+fn team_emit(
+    ctx: &TeamRunContext,
+    run: &team::TeamRun,
+    task_id: Option<&str>,
+    actor: &str,
+    model: Option<&str>,
+    kind: &str,
+    payload: Value,
+) {
+    let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+    let _ = crate::team_db::append_event(
+        &team::dir(&ctx.project),
+        &run.id,
+        task_id,
+        actor,
+        model,
+        kind,
+        &text,
+    );
+}
+
+fn team_task_started_event(
+    ctx: &TeamRunContext,
+    run: &team::TeamRun,
+    task: &team::TeamTask,
+    model: &str,
+) {
+    team_emit(
+        ctx,
+        run,
+        Some(&task.id),
+        "harness",
+        Some(model),
+        "task_started",
+        json!({
+            "task": task.id,
+            "title": task.title,
+            "phase": team::phase_name(task.phase),
+            "owner": task.owner,
+            "agent": task.agent,
+            "attempt": task.attempts,
+            "files": task.files,
+            "depends_on": task.depends_on,
+            "model": model,
+        }),
+    );
+}
+
+fn team_gate_event(
+    ctx: &TeamRunContext,
+    run: &team::TeamRun,
+    source: &str,
+    command: &str,
+    passed: bool,
+    text: &str,
+) {
+    team_emit(
+        ctx,
+        run,
+        None,
+        "harness",
+        None,
+        "gate",
+        json!({
+            "source": source,
+            "command": command,
+            "passed": passed,
+            "verdict": if passed { "pass" } else { "fail" },
+            "output": head_chars(text.trim(), 4000),
+        }),
+    );
+}
+
+/// Persist one task's evidence bundle, its screenshots, and the review verdict.
+/// Every row is also an append-only event, so the workbench can replay how a
+/// task reached its state without reading the chat transcript.
+fn team_record_task_evidence(
+    ctx: &TeamRunContext,
+    run: &team::TeamRun,
+    task: &team::TeamTask,
+    after: &team::TeamTask,
+    model: &str,
+) -> Option<team::EvidenceFile> {
+    let dir = team::dir(&ctx.project);
+    let shots: Vec<PathBuf> = if task.phase == team::Phase::Review {
+        team_ui_screenshots(run)
+    } else {
+        Vec::new()
+    };
+    let mut shot_names = Vec::new();
+    for shot in &shots {
+        shot_names.push(shot.display().to_string());
+        if let Ok((sha, bytes)) =
+            crate::team_db::record_artifact(&dir, &run.id, Some(&task.id), shot, "screenshot")
+        {
+            team_emit(
+                ctx,
+                run,
+                Some(&task.id),
+                "harness",
+                Some(model),
+                "artifact",
+                json!({
+                    "kind": "screenshot",
+                    "path": shot.display().to_string(),
+                    "sha256": sha,
+                    "bytes": bytes,
+                }),
+            );
+        }
+    }
+    let evidence = match team::save_task_evidence(&dir, run, after, Some(model), &shot_names) {
+        Ok(file) => {
+            team_emit(
+                ctx,
+                run,
+                Some(&task.id),
+                "harness",
+                Some(model),
+                "artifact",
+                json!({
+                    "kind": "evidence",
+                    "path": file.path.display().to_string(),
+                    "sha256": file.sha256,
+                    "bytes": file.bytes,
+                }),
+            );
+            Some(file)
+        }
+        Err(e) => {
+            team_emit(
+                ctx,
+                run,
+                Some(&task.id),
+                "harness",
+                Some(model),
+                "artifact_error",
+                json!({ "kind": "evidence", "error": e }),
+            );
+            None
+        }
+    };
+    if task.phase == team::Phase::Review && after.status == team::TaskStatus::Done {
+        let verdict = team_verdict(&after.report).unwrap_or("unknown");
+        let hash = evidence.as_ref().map(|file| file.sha256.clone());
+        let _ = crate::team_db::record_verdict(
+            &dir,
+            &run.id,
+            Some(&task.id),
+            &task.owner,
+            Some(model),
+            verdict,
+            &after.report,
+            hash.as_deref(),
+        );
+        team_emit(
+            ctx,
+            run,
+            Some(&task.id),
+            &task.owner,
+            Some(model),
+            "verdict",
+            json!({
+                "verdict": verdict,
+                "reviewer": task.owner,
+                "model": model,
+                "findings": head_chars(after.report.trim(), 4000),
+                "evidence_sha256": hash,
+            }),
+        );
+    }
+    evidence
+}
+
 fn team_process_result(
+    ctx: &TeamRunContext,
+    run_id: &str,
+    run: &mut team::TeamRun,
+    task: &team::TeamTask,
+    out: &str,
+    before: Option<&team::WorkspaceSnapshot>,
+    model: &str,
+    usage: (u64, u64),
+) -> bool {
+    let previous = run
+        .task(&task.id)
+        .map(|current| (current.status, current.finished, current.attempts));
+    let blocked = team_process_result_inner(ctx, run_id, run, task, out, before);
+    let after = run.task(&task.id).cloned();
+    if let Some(after) = after.as_ref() {
+        if previous != Some((after.status, after.finished, after.attempts)) {
+            let evidence = if matches!(
+                after.status,
+                team::TaskStatus::Done | team::TaskStatus::Skipped
+            ) {
+                team_record_task_evidence(ctx, run, task, after, model)
+            } else {
+                None
+            };
+            team_emit(
+                ctx,
+                run,
+                Some(&task.id),
+                "harness",
+                Some(model),
+                "task_finished",
+                json!({
+                    "task": task.id,
+                    "title": task.title,
+                    "phase": team::phase_name(task.phase),
+                    "owner": task.owner,
+                    "agent": task.agent,
+                    "status": team::task_status_name(after.status),
+                    "failure": after.failure_code(),
+                    "attempts": after.attempts,
+                    "blocked": run.status == team::RunStatus::Blocked,
+                    "started": after.started,
+                    "finished": after.finished,
+                    "report": head_chars(after.report.trim(), 4000),
+                    "evidence_count": after.evidence.len(),
+                    "artifact_sha256": evidence.as_ref().map(|file| file.sha256.clone()),
+                    "model": model,
+                }),
+            );
+        }
+    }
+    // A targeted note belongs to one attempt; the result has now seen it.
+    if !run.task_steering.is_empty() {
+        run.clear_task_steering(&task.id);
+        let _ = team::save(run);
+    }
+    // Local inference has no per-token price, but recording the tokens keeps
+    // routing decisions and eval cost comparisons concrete.
+    let usd = 0.0;
+    let _ = crate::team_db::record_cost(
+        &team::dir(&ctx.project),
+        &run.id,
+        Some(&task.id),
+        &task.owner,
+        Some(model),
+        usage.0,
+        usage.1,
+        usd,
+    );
+    team_emit(
+        ctx,
+        run,
+        Some(&task.id),
+        &task.owner,
+        Some(model),
+        "cost",
+        json!({
+            "role": task.owner,
+            "model": model,
+            "input_tokens": usage.0,
+            "output_tokens": usage.1,
+            "total_tokens": usage.0.saturating_add(usage.1),
+            "usd": usd,
+        }),
+    );
+    blocked
+}
+
+fn team_process_result_inner(
     ctx: &TeamRunContext,
     run_id: &str,
     run: &mut team::TeamRun,
@@ -6820,6 +7477,52 @@ fn team_process_result(
     before: Option<&team::WorkspaceSnapshot>,
 ) -> bool {
     let failed = out.starts_with("subagent failed") || out.starts_with("team member failed");
+    // Phase 1 completion gates. These run before the old success path so a
+    // budget/empty report, a half-baked plan, or a plan-only research report
+    // cannot be stored as done.
+    if !failed {
+        if let Some(reason) = team_incomplete_report(out) {
+            return team_fail_result(
+                ctx,
+                run_id,
+                run,
+                &task.id,
+                &format!(
+                    "incomplete report: {reason}. Stop the task before it spends its whole \
+                     budget; report what you actually checked or fail."
+                ),
+                "incomplete_report",
+            );
+        }
+        if task.id == "plan" {
+            let parsed = team::parse_plan(out, &run.goal);
+            if let Err(e) = team::validate_plan_scope(&parsed) {
+                return team_fail_result(
+                    ctx,
+                    run_id,
+                    run,
+                    &task.id,
+                    &format!(
+                        "planner plan rejected: {e}. Split the writer tasks so every writer \
+                         owns a small vertical slice, then return the corrected plan."
+                    ),
+                    "plan_scope",
+                );
+            }
+        } else if let Some(reason) = team_research_evidence(task, out) {
+            return team_fail_result(
+                ctx,
+                run_id,
+                run,
+                &task.id,
+                &format!(
+                    "research report lacks evidence: {reason}. Cite each finding as \
+                     path:line; a plan-only report is not a result."
+                ),
+                "research_evidence",
+            );
+        }
+    }
     if failed {
         let code = if out.contains("budget reached") {
             "budget"
@@ -6837,6 +7540,40 @@ fn team_process_result(
                 team_expand_plan(run, &report);
             }
         }
+    } else if let Some(reason) = team_degenerate_report(out) {
+        team_fail(
+            run,
+            &task.id,
+            &format!(
+                "degenerate report (likely a decoding loop, not a result): {reason}. Stop \
+                 guessing, verify the API with grep or the build, and report only what you \
+                 actually checked."
+            ),
+            "degenerate_report",
+        );
+        let blocked = run.status == team::RunStatus::Blocked;
+        let _ = team::save(run);
+        if blocked {
+            notify_team(ctx, run_id, "blocked", &run.last_error);
+        }
+        return blocked;
+    } else if let Some(reason) = team_unverified_claims(run, task, out) {
+        team_fail(
+            run,
+            &task.id,
+            &format!(
+                "unverified claim in the report: {reason} This is a hallucination guard: a \
+                 claimed symbol or file must exist, and a claim you cannot verify must be \
+                 removed or proven with a build/test."
+            ),
+            "unverified_claim",
+        );
+        let blocked = run.status == team::RunStatus::Blocked;
+        let _ = team::save(run);
+        if blocked {
+            notify_team(ctx, run_id, "blocked", &run.last_error);
+        }
+        return blocked;
     } else {
         let mut evidence = vec![format!("{} returned a report", task.owner)];
         if task.is_writer() && run.isolate_writers {
@@ -6877,7 +7614,12 @@ fn team_process_result(
                 }
             };
             evidence.push(format!("writer worktree: {path}"));
-            if let Some(test) = changed.iter().find(|file| team::is_test_path(file)) {
+            // A new test file is a deliverable; only an existing test in the
+            // main workspace is locked.
+            if let Some(test) = changed
+                .iter()
+                .find(|file| team::is_test_path(file) && ws.root().join(file.as_str()).exists())
+            {
                 team_fail(
                     run,
                     &task.id,
@@ -6947,6 +7689,7 @@ fn team_process_result(
                     Ok(out) => {
                         let text = gate_text(&out);
                         let passed = out.verdict == "pass";
+                        team_gate_event(ctx, run, "writer-acceptance", &out.command, passed, &text);
                         run.record_gate(&text, passed);
                         if !passed {
                             team_fail(
@@ -7028,15 +7771,40 @@ fn team_process_result(
                 }
             }
         }
-        run.finish_task(&task.id, out, evidence.clone());
+        if task.is_writer() {
+            // A writer's task is not done while its own change breaks the
+            // build. Catch it here, not twenty review cycles later.
+            if let Some(failure) = team_build_failure(ctx) {
+                team_gate_event(ctx, run, "post-writer-build", "build", false, &failure);
+                team_fail(
+                    run,
+                    &task.id,
+                    &format!("post-writer build failed:\n{failure}"),
+                    "build_failed",
+                );
+                let blocked = run.status == team::RunStatus::Blocked;
+                let _ = team::save(run);
+                if blocked {
+                    notify_team(ctx, run_id, "blocked", &run.last_error);
+                }
+                return blocked;
+            }
+        }
+        let gated_review = if task.phase == team::Phase::Review {
+            team_gate_review(ctx, run, out)
+        } else {
+            out.to_string()
+        };
+        let report = gated_review.as_str();
+        run.finish_task(&task.id, report, evidence.clone());
         if task.id.starts_with("replan") {
-            team_expand_replan(run, out);
+            team_expand_replan(run, report);
         }
         if task.phase == team::Phase::Review {
             let debate_review = task.agent == "review_local" || task.id.starts_with("review-debate");
             if run.debate_reviews && !run.debate_done && !debate_review {
-                run.review = out.to_string();
-                if team_verdict(out) == Some("pass") {
+                run.review = report.to_string();
+                if team_verdict(report) == Some("pass") {
                     let goal = run.goal.clone();
                     match run.add_debate_review(&goal) {
                         Ok(id) => {
@@ -7055,14 +7823,14 @@ fn team_process_result(
                         }
                     }
                 }
-                match team_verdict(out) {
+                match team_verdict(report) {
                     Some("pass") => {}
                     Some("fail") => team_review_failed(run),
-                    Some("unknown") => team_review_unknown(run, out),
-                    _ => team_review_unknown(run, out),
+                    Some("unknown") => team_review_unknown(run, report),
+                    _ => team_review_unknown(run, report),
                 }
             } else if debate_review && !run.review.trim().is_empty() {
-                let combined = team_merge_reviews(&run.review, out);
+                let combined = team_merge_reviews(&run.review, report);
                 run.review = combined;
                 match team_verdict(&run.review) {
                     Some("pass") => {}
@@ -7071,12 +7839,12 @@ fn team_process_result(
                     _ => team_review_unknown(run, &run.review.clone()),
                 }
             } else {
-                run.review = out.to_string();
-                match team_verdict(out) {
+                run.review = report.to_string();
+                match team_verdict(report) {
                     Some("pass") => {}
                     Some("fail") => team_review_failed(run),
-                    Some("unknown") => team_review_unknown(run, out),
-                    _ => team_review_unknown(run, out),
+                    Some("unknown") => team_review_unknown(run, report),
+                    _ => team_review_unknown(run, report),
                 }
             }
         }
@@ -7089,7 +7857,12 @@ fn team_process_result(
     false
 }
 
-fn team_runner(mut ctx: TeamRunContext, run_id: String, control: TeamControl) {
+fn team_runner(
+    mut ctx: TeamRunContext,
+    run_id: String,
+    control: TeamControl,
+    lease: Option<crate::team_db::Lease>,
+) {
     // Raising the slot count restarts the owned server. The reply arrives as
     // soon as the process is spawned, so wait for health here before the first
     // task rather than letting members fail against a loading model.
@@ -7108,7 +7881,36 @@ fn team_runner(mut ctx: TeamRunContext, run_id: String, control: TeamControl) {
         }
         return;
     }
+    let lease = match lease {
+        Some(lease) => lease,
+        None => match crate::team_db::try_lease(
+            &team::dir(&ctx.project),
+            &run_id,
+            &team::process_owner(),
+            3600,
+        ) {
+            Ok(lease) => lease,
+            Err(e) => {
+                notify_team(
+                    &ctx,
+                    &run_id,
+                    "blocked",
+                    &format!("another process is already running this team: {e}"),
+                );
+                return;
+            }
+        },
+    };
     loop {
+        if !lease.renew(3600) {
+            notify_team(
+                &ctx,
+                &run_id,
+                "blocked",
+                "the team lease was lost; stopping to avoid a second writer",
+            );
+            break;
+        }
         if control.state.load(Ordering::Relaxed) == TEAM_STOP {
             if let Some(mut run) = team::load(&ctx.project, &run_id) {
                 run.stop();
@@ -7237,6 +8039,29 @@ fn team_runner(mut ctx: TeamRunContext, run_id: String, control: TeamControl) {
         if batch.is_empty() {
             if run.all_done() {
                 if team_verdict(&run.review) == Some("pass") {
+                    if let Some(failure) = team_mechanical_failure(&ctx) {
+                        team_gate_event(
+                            &ctx,
+                            &run,
+                            "mechanical",
+                            "build/smoke",
+                            false,
+                            &failure,
+                        );
+                        run.review = format!(
+                            "VERDICT: FAIL\n\nMechanical build check failed; a passing \
+                             review is not valid until the workspace builds.\n\n{failure}"
+                        );
+                        team_review_failed(&mut run);
+                        let _ = team::save(&run);
+                        notify_team(
+                            &ctx,
+                            &run_id,
+                            "running",
+                            "mechanical build failed; fix task added",
+                        );
+                        continue;
+                    }
                     if team_should_replan(&run) && team_add_replan(&mut run) {
                         let _ = team::save(&run);
                         continue;
@@ -7278,22 +8103,30 @@ fn team_runner(mut ctx: TeamRunContext, run_id: String, control: TeamControl) {
                 let Some(task) = run.task(task_id).cloned() else {
                     continue;
                 };
-                run.mark_running(&task.id);
-                let args = team_task_args(&run, &task);
                 let (task_port, task_profile) =
                     team_endpoint(ctx.edge_port, ctx.port, ctx.profile, &task);
+                run.mark_running(&task.id);
+                team_task_started_event(&ctx, &run, &task, task_profile.label);
+                let args = team_task_args(&run, &task);
                 jobs.push((task, args, task_port, task_profile));
             }
             let _ = team::save(&run);
-            let mut results: Vec<(team::TeamTask, String)> = Vec::new();
+            let mut results: Vec<(team::TeamTask, String, String, u64, u64)> = Vec::new();
             std::thread::scope(|scope| {
                 let mut handles = Vec::new();
                 for (task, args, task_port, task_profile) in jobs {
                     let ctx = ctx.clone();
                     let cancel = control.cancel.clone();
+                    let trace_run = run_id.clone();
                     handles.push(scope.spawn(move || {
-                        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            run_blocking_subagent(
+                        let model = task_profile.label.to_string();
+                        let trace = TeamTrace {
+                            run_id: trace_run,
+                            task_id: task.id.clone(),
+                            model: model.clone(),
+                        };
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            run_blocking_subagent_traced(
                                 &ctx.proxy,
                                 &args,
                                 task_port,
@@ -7307,10 +8140,21 @@ fn team_runner(mut ctx: TeamRunContext, run_id: String, control: TeamControl) {
                                 ctx.web_on,
                                 ctx.vision,
                                 task_profile,
+                                Some(&trace),
                             )
                         }))
-                        .unwrap_or_else(|_| "team member failed: panicked".into());
-                        (task, out)
+                        .unwrap_or_else(|_| BlockingOutcome {
+                            report: "team member failed: panicked".into(),
+                            prompt_tokens: 0,
+                            completion_tokens: 0,
+                        });
+                        (
+                            task,
+                            outcome.report,
+                            model,
+                            outcome.prompt_tokens,
+                            outcome.completion_tokens,
+                        )
                     }));
                 }
                 for handle in handles {
@@ -7320,7 +8164,7 @@ fn team_runner(mut ctx: TeamRunContext, run_id: String, control: TeamControl) {
                 }
             });
             let mut blocked = false;
-            for (task, out) in results {
+            for (task, out, model, input_tokens, output_tokens) in results {
                 if control.state.load(Ordering::Relaxed) == TEAM_STOP
                     || control.cancel.load(Ordering::Relaxed)
                 {
@@ -7330,7 +8174,16 @@ fn team_runner(mut ctx: TeamRunContext, run_id: String, control: TeamControl) {
                     stop_after_task = true;
                     break;
                 }
-                if team_process_result(&ctx, &run_id, &mut run, &task, &out, None) {
+                if team_process_result(
+                    &ctx,
+                    &run_id,
+                    &mut run,
+                    &task,
+                    &out,
+                    None,
+                    &model,
+                    (input_tokens, output_tokens),
+                ) {
                     blocked = true;
                 }
             }
@@ -7353,13 +8206,19 @@ fn team_runner(mut ctx: TeamRunContext, run_id: String, control: TeamControl) {
                 } else {
                     None
                 };
-                run.mark_running(&task_id);
-                let _ = team::save(&run);
-                let args = team_task_args(&run, &task);
                 let (task_port, task_profile) =
                     team_endpoint(ctx.edge_port, ctx.port, ctx.profile, &task);
-                let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_blocking_subagent(
+                run.mark_running(&task_id);
+                team_task_started_event(&ctx, &run, &task, task_profile.label);
+                let _ = team::save(&run);
+                let args = team_task_args(&run, &task);
+                let trace = TeamTrace {
+                    run_id: run_id.clone(),
+                    task_id: task.id.clone(),
+                    model: task_profile.label.to_string(),
+                };
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_blocking_subagent_traced(
                         &ctx.proxy,
                         &args,
                         task_port,
@@ -7373,9 +8232,14 @@ fn team_runner(mut ctx: TeamRunContext, run_id: String, control: TeamControl) {
                         ctx.web_on,
                         ctx.vision,
                         task_profile,
+                        Some(&trace),
                     )
                 }))
-                .unwrap_or_else(|_| "team member failed: panicked".into());
+                .unwrap_or_else(|_| BlockingOutcome {
+                    report: "team member failed: panicked".into(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                });
                 if control.state.load(Ordering::Relaxed) == TEAM_STOP
                     || control.cancel.load(Ordering::Relaxed)
                 {
@@ -7385,7 +8249,16 @@ fn team_runner(mut ctx: TeamRunContext, run_id: String, control: TeamControl) {
                     stop_after_task = true;
                     break;
                 }
-                let blocked = team_process_result(&ctx, &run_id, &mut run, &task, &out, before.as_ref());
+                let blocked = team_process_result(
+                    &ctx,
+                    &run_id,
+                    &mut run,
+                    &task,
+                    &outcome.report,
+                    before.as_ref(),
+                    task_profile.label,
+                    (outcome.prompt_tokens, outcome.completion_tokens),
+                );
                 if task.id == "plan" && ctx.edge_port.is_some() {
                     let main = ctx.main_model.clone();
                     let main_port = ctx.port;
@@ -7415,6 +8288,68 @@ fn team_runner(mut ctx: TeamRunContext, run_id: String, control: TeamControl) {
     if ctx.edge_port.is_some() {
         let _ = team_switch_model(&ctx, &ctx.main_model, ctx.port);
         ctx.edge_port = None;
+    }
+    // One final audit artifact for every terminal run, including a stop or a
+    // block. The workbench can then explain a run even when the last save was
+    // mid-task.
+    if let Some(run) = team::load(&ctx.project, &run_id) {
+        if matches!(
+            run.status,
+            team::RunStatus::Done
+                | team::RunStatus::Blocked
+                | team::RunStatus::Failed
+                | team::RunStatus::Stopped
+        ) {
+            let changed = ctx
+                .workspace
+                .as_ref()
+                .map(|ws| team_changed_summary(&run, ws.root()))
+                .unwrap_or_default();
+            let shots: Vec<String> = team_ui_screenshots(&run)
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect();
+            let dir = team::dir(&ctx.project);
+            match team::save_run_evidence(&dir, &run, &changed, &shots) {
+                Ok(file) => team_emit(
+                    &ctx,
+                    &run,
+                    None,
+                    "harness",
+                    None,
+                    "artifact",
+                    json!({
+                        "kind": "run",
+                        "path": file.path.display().to_string(),
+                        "sha256": file.sha256,
+                        "bytes": file.bytes,
+                    }),
+                ),
+                Err(e) => team_emit(
+                    &ctx,
+                    &run,
+                    None,
+                    "harness",
+                    None,
+                    "artifact_error",
+                    json!({ "kind": "run", "error": e }),
+                ),
+            }
+            team_emit(
+                &ctx,
+                &run,
+                None,
+                "harness",
+                None,
+                "run_finished",
+                json!({
+                    "status": team::run_status_name(run.status),
+                    "summary": run.summary(),
+                    "last_error": run.last_error,
+                    "final_summary": run.final_summary,
+                }),
+            );
+        }
     }
     // Restore normal-chat slots. Team runs borrow 2+ server slots; leaving them
     // at that width would silently halve every later chat's context window.
@@ -7476,6 +8411,14 @@ fn team_expand_plan(run: &mut team::TeamRun, report: &str) -> bool {
 fn team_gate_step(ctx: &TeamRunContext, run: &mut team::TeamRun) -> bool {
     let Some(gate) = &ctx.gate else {
         run.record_gate("no gate configured; review only", true);
+        team_gate_event(
+            ctx,
+            run,
+            "review",
+            "(none)",
+            true,
+            "no gate configured; review only",
+        );
         return true;
     };
     let Some(ws) = &ctx.workspace else {
@@ -7486,6 +8429,7 @@ fn team_gate_step(ctx: &TeamRunContext, run: &mut team::TeamRun) -> bool {
         Ok(out) => {
             let text = gate_text(&out);
             let passed = out.verdict == "pass";
+            team_gate_event(ctx, run, "review", &out.command, passed, &text);
             run.record_gate(&text, passed);
             if !passed {
                 let deps: Vec<String> = run.last_writer_id().into_iter().collect();
@@ -7507,13 +8451,14 @@ fn team_gate_step(ctx: &TeamRunContext, run: &mut team::TeamRun) -> bool {
             true
         }
         Err(e) => {
+            team_gate_event(ctx, run, "review", &gate.command, false, &e);
             run.block(&format!("gate failed to run: {e}"));
             false
         }
     }
 }
 
-fn team_merge_reviews(primary: &str, second: &str) -> String {
+pub(crate) fn team_merge_reviews(primary: &str, second: &str) -> String {
     let p = team_verdict(primary).unwrap_or("unknown");
     let s = team_verdict(second).unwrap_or("unknown");
     let verdict = if p == "pass" && s == "pass" {
@@ -7530,7 +8475,7 @@ fn team_merge_reviews(primary: &str, second: &str) -> String {
     )
 }
 
-fn team_verdict(report: &str) -> Option<&'static str> {
+pub(crate) fn team_verdict(report: &str) -> Option<&'static str> {
     let upper = report.to_ascii_uppercase();
     let pos = upper.find("VERDICT:")?;
     let rest = upper[pos + "VERDICT:".len()..].trim_start_matches(|c: char| {
@@ -7555,7 +8500,14 @@ fn team_last_review_id(run: &team::TeamRun) -> Option<String> {
         .map(|task| task.id.clone())
 }
 
-fn team_review_failed(run: &mut team::TeamRun) {
+pub(crate) fn team_review_failed(run: &mut team::TeamRun) {
+    if run.review_only {
+        run.block(
+            "review-only run: the reviewer returned FAIL. The findings are recorded; fix them \
+             outside this run (or start a project run), then review again.",
+        );
+        return;
+    }
     if run.cycles >= run.budget.max_cycles.max(1) {
         run.block("review cycle budget reached without a passing verdict");
         return;
@@ -7877,6 +8829,553 @@ fn team_repo_map(run: &team::TeamRun, task: &team::TeamTask) -> String {
     out
 }
 
+/// Screenshots a reviewer must actually look at. Prefer the project's
+/// screenshot folders and ignore placeholders: a 118-byte blank capture is not
+/// visual evidence.
+pub(crate) fn team_ui_screenshots(run: &team::TeamRun) -> Vec<PathBuf> {
+    let root = Path::new(&run.workspace);
+    let mut shots: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for rel in [
+        "docs/screenshots",
+        "windows/docs/screenshots",
+        "screenshots",
+        "windows/screenshots",
+        "docs",
+        "windows/docs",
+    ] {
+        let dir = root.join(rel);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext != "png" && ext != "jpg" && ext != "jpeg" {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() < 4_000 || meta.len() > 8_000_000 {
+                continue;
+            }
+            let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+            shots.push((modified, path));
+        }
+    }
+    shots.sort_by(|a, b| {
+        const PREFERRED: [&str; 9] = [
+            "ui-empty.png",
+            "ui-downloading.png",
+            "ui-paused.png",
+            "ui-add-dialog.png",
+            "ui-add-package.png",
+            "ui-package-ready.png",
+            "ui-settings.png",
+            "ui-browser-downloads.png",
+            "extension-popup-brave.png",
+        ];
+        let rank = |path: &PathBuf| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| PREFERRED.iter().position(|known| *known == name))
+                .unwrap_or(PREFERRED.len())
+        };
+        rank(&a.1)
+            .cmp(&rank(&b.1))
+            .then_with(|| b.0.cmp(&a.0))
+    });
+    shots.into_iter().take(9).map(|(_, path)| path).collect()
+}
+
+/// A project is treated as a UI project when it ships a UI smoke gate or a
+/// window/page source file. Those are the cases where a text-only PASS is not
+/// enough.
+pub(crate) fn team_ui_project(run: &team::TeamRun) -> bool {
+    let root = Path::new(&run.workspace);
+    if detect_smoke_command(root).is_some() {
+        return true;
+    }
+    for rel in [
+        "MainWindow.xaml",
+        "App.xaml",
+        "windows/DownloadManager/MainWindow.xaml",
+        "index.html",
+        "src/App.tsx",
+        "src/App.jsx",
+        "src/App.vue",
+    ] {
+        if root.join(rel).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+/// The reviewer's own visual observations. Only accepted when the review model
+/// actually received the images; a text-only model can write these words
+/// without seeing anything.
+pub(crate) fn team_visual_lines(report: &str, shots: &[PathBuf]) -> bool {
+    let lower = report.to_ascii_lowercase();
+    shots.iter().all(|shot| {
+        let name = shot
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        lower.lines().any(|line| {
+            line.contains("visual")
+                && line.contains(&name)
+                && line.chars().count() > name.chars().count() + 20
+        })
+    })
+}
+
+/// A vision attestation is a markdown file written after a vision-capable
+/// reviewer looked at the real screenshots. Each observation must carry the
+/// current sha256, so an old attestation cannot bless a new capture.
+fn team_vision_attestation(run: &team::TeamRun, shots: &[PathBuf]) -> Result<(), String> {
+    let root = Path::new(&run.workspace);
+    let candidates = [
+        root.join("docs").join("screenshots").join("VISION-REVIEW.md"),
+        root.join("windows")
+            .join("docs")
+            .join("screenshots")
+            .join("VISION-REVIEW.md"),
+    ];
+    let Some(path) = candidates.iter().find(|path| path.is_file()) else {
+        return Err("no VISION-REVIEW.md was written".into());
+    };
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    if team_verdict(&text) != Some("pass") {
+        return Err(format!(
+            "{} does not contain VERDICT: PASS",
+            path.display()
+        ));
+    }
+    for shot in shots {
+        let name = shot.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let bytes = fs::read(shot).map_err(|e| format!("could not read {name}: {e}"))?;
+        let hash = hex::encode(Sha256::digest(&bytes));
+        let short = &hash[..16];
+        let found = text.lines().any(|line| {
+            line.to_ascii_lowercase().contains("visual")
+                && line.contains(name)
+                && line.contains(short)
+        });
+        if !found {
+            return Err(format!(
+                "VISION-REVIEW.md has no VISUAL line with the current sha256 for {name}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A screenshot older than the source it is supposed to show is stale evidence.
+/// Only UI source files count; build outputs change on every run and are not UI.
+fn team_screenshots_stale(run: &team::TeamRun, shots: &[PathBuf]) -> Option<String> {
+    let newest_shot = shots
+        .iter()
+        .filter_map(|path| fs::metadata(path).ok()?.modified().ok())
+        .max()?;
+    let root = Path::new(&run.workspace);
+    let mut files = Vec::new();
+    team_walk_files(root, 5, &mut files);
+    let mut newest: Option<(SystemTime, PathBuf)> = None;
+    for path in files {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(
+            ext.as_str(),
+            "cs" | "xaml" | "html" | "css" | "tsx" | "jsx" | "vue" | "svelte"
+        ) {
+            continue;
+        }
+        if path.components().any(|part| {
+            matches!(
+                part.as_os_str().to_str(),
+                Some("bin" | "obj" | "node_modules" | "target" | ".git")
+            )
+        }) {
+            continue;
+        }
+        let Ok(modified) = fs::metadata(&path).and_then(|m| m.modified()) else {
+            continue;
+        };
+        if newest.as_ref().map(|(t, _)| modified > *t).unwrap_or(true) {
+            newest = Some((modified, path));
+        }
+    }
+    let (when, path) = newest?;
+    if when > newest_shot + Duration::from_secs(1) {
+        return Some(format!(
+            "{} is newer than the newest screenshot; capture fresh screenshots",
+            path.display()
+        ));
+    }
+    None
+}
+
+/// A PASS is only a pass when the UI was actually seen. Returns the review
+/// report unchanged when that holds, or a rewritten UNKNOWN that names the
+/// missing visual evidence.
+fn team_gate_review(ctx: &TeamRunContext, run: &team::TeamRun, report: &str) -> String {
+    if team_verdict(report) != Some("pass") {
+        return report.to_string();
+    }
+    let shots = team_ui_screenshots(run);
+    let ui = team_ui_project(run);
+    if !ui && shots.is_empty() {
+        return report.to_string();
+    }
+    if shots.is_empty() {
+        return format!(
+            "VERDICT: UNKNOWN\nVISUAL EVIDENCE MISSING: this is a UI project but no screenshots \
+             exist under docs/screenshots/. A text-only review cannot pass the UI. Capture the \
+             real window or page, then re-run the review.\n\n{report}"
+        );
+    }
+    if let Some(stale) = team_screenshots_stale(run, &shots) {
+        return format!(
+            "VERDICT: UNKNOWN\nVISUAL EVIDENCE STALE: {stale}.\n\n{report}"
+        );
+    }
+    if ctx.vision {
+        if team_visual_lines(report, &shots) {
+            return report.to_string();
+        }
+        return format!(
+            "VERDICT: UNKNOWN\nVISUAL EVIDENCE INVALID: the reviewer had vision and the \
+             screenshots were attached, but the report has no `VISUAL <file>:` line for every \
+             screenshot. A PASS without a visual read is not a pass.\n\n{report}"
+        );
+    }
+    match team_vision_attestation(run, &shots) {
+        Ok(()) => report.to_string(),
+        Err(reason) => format!(
+            "VERDICT: UNKNOWN\nVISUAL EVIDENCE INVALID: {reason}. The reviewer has no vision on \
+             this server; a PASS is not a visual pass. Attach a vision reviewer, or write \
+             docs/screenshots/VISION-REVIEW.md from a real vision read with one `VISUAL <file> \
+             (sha256 <hex>)` line per screenshot and `VERDICT: PASS`.\n\n{report}"
+        ),
+    }
+}
+
+/// Phase 1: a task that hits its budget or produces no report is not done.
+pub(crate) fn team_incomplete_report(report: &str) -> Option<String> {
+    let text = report.trim();
+    if text.is_empty() {
+        return Some("the report is empty".into());
+    }
+    let lower = text.to_ascii_lowercase();
+    for marker in [
+        "task budget reached",
+        "time budget reached",
+        "no report text was produced",
+        "no report was produced",
+        "empty report",
+    ] {
+        if lower.contains(marker) {
+            return Some(format!("the task reported \"{marker}\" instead of a result"));
+        }
+    }
+    None
+}
+
+/// Phase 1: a research task must cite file:line evidence. The plan and replan
+/// reports are JSON task graphs, so they are exempt.
+pub(crate) fn team_research_evidence(task: &team::TeamTask, report: &str) -> Option<String> {
+    if task.phase != team::Phase::Research
+        || task.id == "plan"
+        || task.id.starts_with("replan")
+        || task.owner == "planner"
+        || task.owner == "replanner"
+    {
+        return None;
+    }
+    if report.trim().is_empty() {
+        return None;
+    }
+    if report_has_file_line(report) {
+        return None;
+    }
+    Some("no path:line citation found".into())
+}
+
+fn report_has_file_line(report: &str) -> bool {
+    for token in report.split_whitespace() {
+        let token = token.trim_matches(|c: char| {
+            c == '`'
+                || c == '\''
+                || c == '"'
+                || c == '('
+                || c == ')'
+                || c == '['
+                || c == ']'
+                || c == '{'
+                || c == '}'
+                || c == '<'
+                || c == '>'
+                || c == ','
+                || c == ';'
+                || c == ':'
+                || c == '.'
+                || c == '?'
+                || c == '!'
+        });
+        let Some((path, line)) = token.rsplit_once(':') else {
+            continue;
+        };
+        if line.is_empty() || !line.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if path.len() < 2 || path.starts_with("http://") || path.starts_with("https://") {
+            continue;
+        }
+        if path.contains('/') || path.contains('\\') || path.contains('.') {
+            return true;
+        }
+    }
+    false
+}
+
+/// A report that repeats a line or a sentence is usually a decoding loop, not
+/// a result. This is exactly how t5 claimed success while guessing an API.
+pub(crate) fn team_degenerate_report(report: &str) -> Option<String> {
+    let mut lines: HashMap<String, usize> = HashMap::new();
+    for line in report.lines() {
+        let norm = line
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        if norm.chars().count() < 24 {
+            continue;
+        }
+        *lines.entry(norm).or_default() += 1;
+    }
+    if let Some((line, count)) = lines.into_iter().find(|(_, count)| *count >= 4) {
+        return Some(format!(
+            "the same line appears {count} times: \"{}\"",
+            head_chars(&line, 120)
+        ));
+    }
+    let mut sentences: HashMap<String, usize> = HashMap::new();
+    for sentence in report.split(['.', '?', '!', '\n']) {
+        let norm = sentence
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        if norm.chars().count() < 40 {
+            continue;
+        }
+        *sentences.entry(norm).or_default() += 1;
+    }
+    if let Some((sentence, count)) = sentences.into_iter().find(|(_, count)| *count >= 3) {
+        return Some(format!(
+            "the same sentence appears {count} times: \"{}\"",
+            head_chars(&sentence, 120)
+        ));
+    }
+    None
+}
+
+fn team_walk_files(root: &Path, max_depth: usize, out: &mut Vec<PathBuf>) {
+    fn walk(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
+        if depth > max_depth {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy().to_ascii_lowercase();
+                if matches!(
+                    name.as_str(),
+                    "bin" | "obj" | "node_modules" | "target" | ".git" | ".vs" | "packages"
+                ) {
+                    continue;
+                }
+                walk(&path, depth + 1, max_depth, out);
+            } else if file_type.is_file() {
+                out.push(path);
+            }
+        }
+    }
+    walk(root, 0, max_depth, out);
+}
+
+fn team_source_text(root: &Path) -> String {
+    let mut files = Vec::new();
+    team_walk_files(root, 6, &mut files);
+    let mut out = String::new();
+    for path in files {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(
+            ext.as_str(),
+            "cs" | "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "kt" | "xaml"
+                | "html" | "css" | "json" | "csproj" | "sln"
+        ) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() > 1_500_000 {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(&path) {
+            out.push_str(&text);
+            out.push('\n');
+            if out.len() > 12_000_000 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn team_backticked(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_tick = false;
+    let mut current = String::new();
+    for ch in text.chars() {
+        if ch == '`' {
+            if in_tick {
+                let span = current.trim();
+                if span.len() >= 3 && span.len() <= 100 {
+                    out.push(span.to_string());
+                }
+                current.clear();
+            }
+            in_tick = !in_tick;
+        } else if in_tick {
+            current.push(ch);
+        }
+    }
+    out
+}
+
+/// Verify the symbols and files a writer says it added. External framework
+/// types are not named as newly added, so the claim-verb filter keeps this
+/// from flagging ordinary references.
+pub(crate) fn team_unverified_claims(run: &team::TeamRun, task: &team::TeamTask, report: &str) -> Option<String> {
+    if !task.is_writer() {
+        return None;
+    }
+    let root = Path::new(&run.workspace);
+    let mut claims: Vec<String> = Vec::new();
+    for line in report.lines() {
+        let lower = line.to_ascii_lowercase();
+        if !["added", "implemented", "created", "introduced", "renamed", "wired", "new "]
+            .iter()
+            .any(|verb| lower.contains(verb))
+        {
+            continue;
+        }
+        for span in team_backticked(line) {
+            if span.contains(char::is_whitespace)
+                || span.starts_with("http")
+                || span.starts_with("--")
+            {
+                continue;
+            }
+            if !claims.iter().any(|old| old == &span) {
+                claims.push(span);
+            }
+            if claims.len() >= 8 {
+                break;
+            }
+        }
+        if claims.len() >= 8 {
+            break;
+        }
+    }
+    if claims.is_empty() {
+        return None;
+    }
+    let source = team_source_text(root);
+    let mut files: Option<Vec<PathBuf>> = None;
+    for claim in claims {
+        let cleaned = claim.trim_matches(|c| c == '(' || c == ')' || c == ',' || c == ';' || c == ':');
+        let ext = Path::new(cleaned)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let path_like = cleaned.contains('/')
+            || cleaned.contains('\\')
+            || matches!(
+                ext.as_str(),
+                "cs" | "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "kt" | "xaml"
+                    | "html" | "css" | "json" | "csproj" | "sln" | "md"
+            );
+        if path_like {
+            if root.join(cleaned).is_file() {
+                continue;
+            }
+            let name = Path::new(cleaned)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if name.len() < 3 {
+                continue;
+            }
+            if files.is_none() {
+                let mut walked = Vec::new();
+                team_walk_files(root, 6, &mut walked);
+                files = Some(walked);
+            }
+            let found = files
+                .as_ref()
+                .map(|list| {
+                    list.iter().any(|path| {
+                        path.file_name().and_then(|n| n.to_str()) == Some(name)
+                    })
+                })
+                .unwrap_or(false);
+            if !found {
+                return Some(format!(
+                    "the report says it added `{cleaned}`, but no file with that name exists"
+                ));
+            }
+            continue;
+        }
+        let symbol = cleaned.trim_end_matches("()");
+        let last = symbol.rsplit('.').next().unwrap_or(symbol);
+        if last.len() < 3 || !last.chars().next().map(|c| c.is_alphabetic()).unwrap_or(false) {
+            continue;
+        }
+        if !source.contains(last) {
+            return Some(format!(
+                "the report says it added `{symbol}`, but that symbol does not appear anywhere in \
+                 the workspace source. Verify it with grep or the compiler, or remove the claim."
+            ));
+        }
+    }
+    None
+}
+
 fn team_task_args(run: &team::TeamRun, task: &team::TeamTask) -> Value {
     let mut prompt = format!(
         "Team goal: {}\n\nYour task: {} ({})\nOwner: {}\n\n",
@@ -7892,7 +9391,11 @@ fn team_task_args(run: &team::TeamRun, task: &team::TeamTask) -> Value {
         prompt.push_str(
             "Contract: write only the owned files above. Test files are locked; never edit, \
              delete, skip or weaken a test. In worktree mode the host rejects a writer that \
-             touches a test file.\n",
+             touches a test file.\n\
+             Do not guess an API or a symbol. If you are unsure that a type, member, file or \
+             command exists, grep the workspace or let the build prove it before you claim it. \
+             A fabricated API is a failed task, and so is a report that repeats the same guess. \
+             Report only files you actually changed and commands you actually ran.\n",
         );
         if let Some(gate) = &run.acceptance {
             prompt.push_str(&format!(
@@ -7945,6 +9448,27 @@ fn team_task_args(run: &team::TeamRun, task: &team::TeamTask) -> Value {
         prompt.push_str("Review packet (clean context; do not rely on writer reports):\n");
         prompt.push_str(&team_review_packet(run));
         prompt.push_str("\n\n");
+        let shots = team_ui_screenshots(run);
+        if !shots.is_empty() {
+            prompt.push_str("Visual evidence (the actual screenshots, attached when the reviewer has vision, in this order):\n");
+            for shot in &shots {
+                prompt.push_str(&format!("- {}\n", shot.display()));
+            }
+            prompt.push_str(
+                "Before the verdict, write one line per screenshot: `VISUAL <file>: what you \
+                 actually see`. Judge hierarchy, spacing, typography, contrast, clipping, empty \
+                 and error states, and whether the controls named by the spec are present. A \
+                 PASS without one VISUAL line per attached screenshot is invalid. If no image \
+                 was attached to this request, you have not seen the UI: return UNKNOWN unless \
+                 docs/screenshots/VISION-REVIEW.md contains a line for every screenshot with \
+                 its current sha256.\n\n",
+            );
+        } else if team_ui_project(run) {
+            prompt.push_str(
+                "VISUAL EVIDENCE MISSING: this is a UI project but there are no screenshots \
+                 under docs/screenshots/. Do not PASS from source alone; return UNKNOWN.\n\n",
+            );
+        }
     } else {
         prompt.push_str("Dependency reports:\n");
         prompt.push_str(&head_chars(&run.dependency_context(task), 6_000));
@@ -7970,6 +9494,12 @@ fn team_task_args(run: &team::TeamRun, task: &team::TeamTask) -> Value {
         prompt.push_str(&steering);
         prompt.push_str("\n\n");
     }
+    let targeted = run.task_steering_text(&task.id);
+    if !targeted.is_empty() {
+        prompt.push_str("Steering for this task (follow this):\n");
+        prompt.push_str(&targeted);
+        prompt.push_str("\n\n");
+    }
     let planner = task.id == "plan" || task.id.starts_with("replan");
     if planner {
         prompt.push_str(&team_planner_brief(&run.workspace));
@@ -7986,6 +9516,14 @@ fn team_task_args(run: &team::TeamRun, task: &team::TeamTask) -> Value {
     }
     prompt.push_str(&task.prompt);
     let (budget_secs, budget_tokens) = team_task_budget(run, task);
+    let images: Vec<String> = if task.phase == team::Phase::Review {
+        team_ui_screenshots(run)
+            .into_iter()
+            .map(|path| path.display().to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
     json!({
         "agent": task.agent,
         "description": format!("team: {}", task.owner),
@@ -8005,7 +9543,8 @@ fn team_task_args(run: &team::TeamRun, task: &team::TeamTask) -> Value {
         },
         "budget_secs": budget_secs,
         "budget_tokens": budget_tokens,
-        "owned_files": task.files
+        "owned_files": task.files,
+        "images": images
     })
 }
 
@@ -8184,6 +9723,7 @@ fn spawn_background_subagent(
                 profile,
                 None,
                 Some(&thread_id),
+                None,
             )
         }))
         .unwrap_or_else(|_| "subagent failed: panicked".into());
@@ -8464,6 +10004,128 @@ fn run_gate(project: &str, cfg: &GateConfig, ws: &Workspace) -> Result<GateOutco
         log: log_path.display().to_string(),
         output,
     })
+}
+
+/// Find a mechanical build command for the workspace. The review gate uses
+/// this so a PASS cannot survive a non-building tree: a `.sln` wins, then a
+/// WinExe/WPF `.csproj`, then Cargo/npm.
+fn detect_build_command(root: &Path) -> Option<String> {
+    let mut solutions = Vec::new();
+    let mut projects = Vec::new();
+    for dir in [root.to_path_buf(), root.join("windows")] {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match path.extension().and_then(|e| e.to_str()) {
+                Some("sln") => solutions.push(path),
+                Some("csproj") => projects.push(path),
+                _ if path.is_dir() => {
+                    let Ok(children) = fs::read_dir(&path) else {
+                        continue;
+                    };
+                    for child in children.flatten() {
+                        let candidate = child.path();
+                        if candidate.extension().and_then(|e| e.to_str()) == Some("csproj") {
+                            projects.push(candidate);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(solution) = solutions.into_iter().next() {
+        return Some(format!("dotnet build \"{}\" -c Release", solution.display()));
+    }
+    let mut fallback = None;
+    for project in projects {
+        let text = fs::read_to_string(&project).unwrap_or_default();
+        if text.contains("<OutputType>WinExe</OutputType>")
+            || text.contains("<UseWPF>true</UseWPF>")
+        {
+            return Some(format!("dotnet build \"{}\" -c Release", project.display()));
+        }
+        if fallback.is_none()
+            && !project.to_string_lossy().contains("Core")
+            && !project.to_string_lossy().contains("Tests")
+        {
+            fallback = Some(project);
+        }
+    }
+    if let Some(project) = fallback {
+        return Some(format!("dotnet build \"{}\" -c Release", project.display()));
+    }
+    if root.join("Cargo.toml").is_file() {
+        return Some("cargo check".into());
+    }
+    let package = root.join("package.json");
+    if package.is_file() {
+        if let Ok(text) = fs::read_to_string(&package) {
+            if text.contains("\"build\"") {
+                return Some("npm run build".into());
+            }
+        }
+    }
+    None
+}
+
+/// A workspace smoke test is a script the project provides; the gate runs it
+/// after the build so a window that crashes on its own buttons cannot pass.
+fn detect_smoke_command(root: &Path) -> Option<String> {
+    for path in [
+        root.join("tools").join("ui-smoke.ps1"),
+        root.join("windows").join("tools").join("ui-smoke.ps1"),
+    ] {
+        if path.is_file() {
+            return Some(format!(
+                "powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\"",
+                path.display()
+            ));
+        }
+    }
+    None
+}
+
+/// Run only the build command for a writer's change. `None` means the
+/// workspace builds or has no detectable build system.
+fn team_build_failure(ctx: &TeamRunContext) -> Option<String> {
+    let workspace = ctx.workspace.as_ref()?;
+    let command = detect_build_command(workspace.root())?;
+    let cfg = GateConfig {
+        command,
+        pass: None,
+        fail: Vec::new(),
+        timeout: 600,
+    };
+    match run_gate(&ctx.project, &cfg, workspace) {
+        Ok(out) if out.verdict == "pass" => None,
+        Ok(out) => Some(gate_text(&out)),
+        Err(e) => Some(format!("mechanical build check could not run: {e}")),
+    }
+}
+
+/// failure to feed back into a fix task.
+fn team_mechanical_failure(ctx: &TeamRunContext) -> Option<String> {
+    if let Some(failure) = team_build_failure(ctx) {
+        return Some(failure);
+    }
+    let workspace = ctx.workspace.as_ref()?;
+    if let Some(command) = detect_smoke_command(workspace.root()) {
+        let cfg = GateConfig {
+            command,
+            pass: None,
+            fail: Vec::new(),
+            timeout: 300,
+        };
+        match run_gate(&ctx.project, &cfg, workspace) {
+            Ok(out) if out.verdict == "pass" => {}
+            Ok(out) => return Some(gate_text(&out)),
+            Err(e) => return Some(format!("UI smoke check could not run: {e}")),
+        }
+    }
+    None
 }
 
 /// A health miss while the engine is busy is expected, not an outage. This is
@@ -9028,7 +10690,7 @@ fn quality_text(path: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).to_string())
 }
 
-fn secret_kind(line: &str) -> Option<&'static str> {
+pub(crate) fn secret_kind(line: &str) -> Option<&'static str> {
     if line.contains("-----BEGIN") && line.contains("PRIVATE KEY") {
         return Some("private key");
     }
@@ -9057,7 +10719,7 @@ fn secret_kind(line: &str) -> Option<&'static str> {
 /// `.portside.json`, the same trust boundary as the project gate.
 fn quality_command(ws: &Workspace, command: &str, timeout: u64) -> String {
     match run_shell_raw(ws, command, None, timeout, 6000, 3000) {
-        Ok(r) if r.timed_out => format!("fail Ã¢â‚¬â€ timed out after {timeout}s"),
+        Ok(r) if r.timed_out => format!("fail — timed out after {timeout}s"),
         Ok(r) => {
             let source = if r.stdout.trim().is_empty() {
                 &r.stderr
@@ -9073,17 +10735,17 @@ fn quality_command(ws: &Workspace, command: &str, timeout: u64) -> String {
             let last = head_chars(last, 180);
             if r.code == 0 {
                 if last.is_empty() {
-                    "pass Ã¢â‚¬â€ exit 0".to_string()
+                    "pass — exit 0".to_string()
                 } else {
-                    format!("pass Ã¢â‚¬â€ exit 0; {last}")
+                    format!("pass — exit 0; {last}")
                 }
             } else if last.is_empty() {
-                format!("fail Ã¢â‚¬â€ exit {}", r.code)
+                format!("fail — exit {}", r.code)
             } else {
-                format!("fail Ã¢â‚¬â€ exit {}; {last}", r.code)
+                format!("fail — exit {}; {last}", r.code)
             }
         }
-        Err(e) => format!("fail Ã¢â‚¬â€ {e}"),
+        Err(e) => format!("fail — {e}"),
     }
 }
 
@@ -9246,17 +10908,17 @@ fn quality_perf(
     timeout: u64,
 ) -> String {
     match run_shell_raw(ws, command, None, timeout, 6000, 3000) {
-        Err(e) => format!("fail Ã¢â‚¬â€ {e}"),
-        Ok(r) if r.timed_out => format!("fail Ã¢â‚¬â€ probe timed out after {timeout}s"),
+        Err(e) => format!("fail — {e}"),
+        Ok(r) if r.timed_out => format!("fail — probe timed out after {timeout}s"),
         Ok(r) => {
             let text = format!("{}\n{}", r.stdout, r.stderr);
             let startup = key_number(&text, "STARTUP_MS");
             let rss = key_number(&text, "RSS_MB");
             if startup.is_none() && rss.is_none() {
                 return if r.code == 0 {
-                    "unknown Ã¢â‚¬â€ probe printed no STARTUP_MS or RSS_MB".to_string()
+                    "unknown — probe printed no STARTUP_MS or RSS_MB".to_string()
                 } else {
-                    format!("fail Ã¢â‚¬â€ probe exit {}", r.code)
+                    format!("fail — probe exit {}", r.code)
                 };
             }
             let mut findings: Vec<String> = Vec::new();
@@ -9302,11 +10964,11 @@ fn quality_perf(
             }
             let evidence = findings.join("; ");
             if failed {
-                format!("fail Ã¢â‚¬â€ {evidence}")
+                format!("fail — {evidence}")
             } else if missing {
-                format!("unknown Ã¢â‚¬â€ {evidence}")
+                format!("unknown — {evidence}")
             } else {
-                format!("pass Ã¢â‚¬â€ {evidence}")
+                format!("pass — {evidence}")
             }
         }
     }
@@ -9314,15 +10976,15 @@ fn quality_perf(
 
 fn quality_a11y(ws: &Workspace, command: &str, timeout: u64) -> String {
     match run_shell_raw(ws, command, None, timeout, 8000, 4000) {
-        Err(e) => format!("fail Ã¢â‚¬â€ {e}"),
-        Ok(r) if r.timed_out => format!("fail Ã¢â‚¬â€ accessibility probe timed out after {timeout}s"),
+        Err(e) => format!("fail — {e}"),
+        Ok(r) if r.timed_out => format!("fail — accessibility probe timed out after {timeout}s"),
         Ok(r) => {
             let text = format!("{}\n{}", r.stdout, r.stderr);
             if let Some(violations) = key_number(&text, "A11Y_VIOLATIONS") {
                 return if violations <= 0.0 {
-                    "pass Ã¢â‚¬â€ 0 accessibility violations".to_string()
+                    "pass — 0 accessibility violations".to_string()
                 } else {
-                    format!("fail Ã¢â‚¬â€ {violations:.0} accessibility violation(s)")
+                    format!("fail — {violations:.0} accessibility violation(s)")
                 };
             }
             if let Some(value) = json_object(&text) {
@@ -9334,10 +10996,10 @@ fn quality_a11y(ws: &Workspace, command: &str, timeout: u64) -> String {
                         })
                         .count();
                     if items.is_empty() {
-                        return "pass Ã¢â‚¬â€ 0 axe violations".to_string();
+                        return "pass — 0 axe violations".to_string();
                     }
                     return format!(
-                        "fail Ã¢â‚¬â€ {} axe violation(s), {contrast} contrast",
+                        "fail — {} axe violation(s), {contrast} contrast",
                         items.len()
                     );
                 }
@@ -9346,20 +11008,20 @@ fn quality_a11y(ws: &Workspace, command: &str, timeout: u64) -> String {
                     .and_then(|x| x.as_f64())
                 {
                     return if score >= 0.9 {
-                        format!("pass Ã¢â‚¬â€ Lighthouse accessibility {:.0}%", score * 100.0)
+                        format!("pass — Lighthouse accessibility {:.0}%", score * 100.0)
                     } else {
                         format!(
-                            "fail Ã¢â‚¬â€ Lighthouse accessibility {:.0}% (needs 90%)",
+                            "fail — Lighthouse accessibility {:.0}% (needs 90%)",
                             score * 100.0
                         )
                     };
                 }
             }
             if r.code == 0 {
-                "unknown Ã¢â‚¬â€ command ran but printed no axe/Lighthouse JSON or A11Y_VIOLATIONS"
+                "unknown — command ran but printed no axe/Lighthouse JSON or A11Y_VIOLATIONS"
                     .to_string()
             } else {
-                format!("fail Ã¢â‚¬â€ accessibility command exit {}", r.code)
+                format!("fail — accessibility command exit {}", r.code)
             }
         }
     }
@@ -9429,9 +11091,9 @@ fn run_quality_report(ws: &Workspace, quality: &QualityConfig) -> String {
         }
     }
     let secrets = if findings.is_empty() {
-        "pass Ã¢â‚¬â€ 0 findings".to_string()
+        "pass — 0 findings".to_string()
     } else {
-        format!("fail Ã¢â‚¬â€ {} finding(s)\n  {}", findings.len(), findings.join("\n  "))
+        format!("fail — {} finding(s)\n  {}", findings.len(), findings.join("\n  "))
     };
 
     let mut forbidden_hits: Vec<String> = Vec::new();
@@ -9465,18 +11127,18 @@ fn run_quality_report(ws: &Workspace, quality: &QualityConfig) -> String {
         }
     }
     let forbidden = if patterns.is_empty() {
-        "n/a Ã¢â‚¬â€ no quality.forbidden patterns configured".to_string()
+        "n/a — no quality.forbidden patterns configured".to_string()
     } else if forbidden_hits.is_empty() {
-        format!("pass Ã¢â‚¬â€ 0 findings ({} pattern(s))", patterns.len())
+        format!("pass — 0 findings ({} pattern(s))", patterns.len())
     } else {
         format!(
-            "fail Ã¢â‚¬â€ {} finding(s)\n  {}",
+            "fail — {} finding(s)\n  {}",
             forbidden_hits.len(),
             forbidden_hits.join("\n  ")
         )
     };
 
-    let mut artifact_size = "n/a Ã¢â‚¬â€ no quality.artifact configured".to_string();
+    let mut artifact_size = "n/a — no quality.artifact configured".to_string();
     if let Some(artifact) = quality.artifact.as_deref() {
         match ws.file(artifact) {
             Ok(path) => match fs::metadata(&path) {
@@ -9484,15 +11146,15 @@ fn run_quality_report(ws: &Workspace, quality: &QualityConfig) -> String {
                     let mb = meta.len() as f64 / (1024.0 * 1024.0);
                     artifact_size = match quality.max_artifact_mb {
                         Some(limit) if mb > limit => {
-                            format!("fail Ã¢â‚¬â€ {:.2} MB > {:.2} MB budget", mb, limit)
+                            format!("fail — {:.2} MB > {:.2} MB budget", mb, limit)
                         }
-                        Some(limit) => format!("pass Ã¢â‚¬â€ {:.2} MB <= {:.2} MB budget", mb, limit),
-                        None => format!("unknown Ã¢â‚¬â€ {:.2} MB, no max_artifact_mb", mb),
+                        Some(limit) => format!("pass — {:.2} MB <= {:.2} MB budget", mb, limit),
+                        None => format!("unknown — {:.2} MB, no max_artifact_mb", mb),
                     };
                 }
-                Err(e) => artifact_size = format!("unknown Ã¢â‚¬â€ {e}"),
+                Err(e) => artifact_size = format!("unknown — {e}"),
             },
-            Err(e) => artifact_size = format!("unknown Ã¢â‚¬â€ {e}"),
+            Err(e) => artifact_size = format!("unknown — {e}"),
         }
     }
 
@@ -9504,26 +11166,26 @@ fn run_quality_report(ws: &Workspace, quality: &QualityConfig) -> String {
             .sum();
         let mb = bytes as f64 / (1024.0 * 1024.0);
         if mb > limit {
-            format!("fail Ã¢â‚¬â€ {:.2} MB > {:.2} MB budget", mb, limit)
+            format!("fail — {:.2} MB > {:.2} MB budget", mb, limit)
         } else {
-            format!("pass Ã¢â‚¬â€ {:.2} MB <= {:.2} MB budget", mb, limit)
+            format!("pass — {:.2} MB <= {:.2} MB budget", mb, limit)
         }
     } else {
-        "n/a Ã¢â‚¬â€ no quality.max_workspace_mb budget".to_string()
+        "n/a — no quality.max_workspace_mb budget".to_string()
     };
 
     let timeout = quality.command_timeout.unwrap_or(180);
     let lint = match quality.lint.as_deref() {
         Some(cmd) => quality_command(ws, cmd, timeout),
-        None => "n/a Ã¢â‚¬â€ no quality.lint command".to_string(),
+        None => "n/a — no quality.lint command".to_string(),
     };
     let tests = match quality.test.as_deref() {
         Some(cmd) => quality_command(ws, cmd, timeout),
-        None => "n/a Ã¢â‚¬â€ no quality.test command".to_string(),
+        None => "n/a — no quality.test command".to_string(),
     };
     let audit = match quality.audit.as_deref() {
         Some(cmd) => quality_command(ws, cmd, timeout),
-        None => "n/a Ã¢â‚¬â€ no quality.audit command".to_string(),
+        None => "n/a — no quality.audit command".to_string(),
     };
 
     let dependencies = match dependency_manifest(root) {
@@ -9541,22 +11203,22 @@ fn run_quality_report(ws: &Workspace, quality: &QualityConfig) -> String {
                 .unwrap_or_default();
             match quality.max_dependencies {
                 Some(limit) if count > limit => format!(
-                    "fail Ã¢â‚¬â€ {count} direct dependencies > {limit}{delta}; {source}"
+                    "fail — {count} direct dependencies > {limit}{delta}; {source}"
                 ),
                 Some(limit) => {
-                    format!("pass Ã¢â‚¬â€ {count} <= {limit} direct dependencies{delta}; {source}")
+                    format!("pass — {count} <= {limit} direct dependencies{delta}; {source}")
                 }
                 None => format!(
-                    "n/a Ã¢â‚¬â€ {count} direct dependencies{delta}; {source}, no max_dependencies"
+                    "n/a — {count} direct dependencies{delta}; {source}, no max_dependencies"
                 ),
             }
         }
-        None => "n/a Ã¢â‚¬â€ no dependency manifest found".to_string(),
+        None => "n/a — no dependency manifest found".to_string(),
     };
 
     let performance = match quality.perf.as_deref() {
         Some(cmd) => quality_perf(ws, cmd, quality.startup_ms, quality.max_rss_mb, timeout),
-        None => "n/a Ã¢â‚¬â€ no quality.perf probe".to_string(),
+        None => "n/a — no quality.perf probe".to_string(),
     };
 
     let web_ui = files.iter().any(|p| {
@@ -9569,15 +11231,15 @@ fn run_quality_report(ws: &Workspace, quality: &QualityConfig) -> String {
     let accessibility = if let Some(cmd) = quality.a11y.as_deref() {
         quality_a11y(ws, cmd, timeout)
     } else if mobile_project.kind != "none" {
-        "unknown Ã¢â‚¬â€ run mobile_snapshot and attach mobile_screenshot to the reviewer".to_string()
+        "unknown — run mobile_snapshot and attach mobile_screenshot to the reviewer".to_string()
     } else if web_ui {
-        "unknown Ã¢â‚¬â€ set quality.a11y (axe/Lighthouse JSON) or run it in the browser".to_string()
+        "unknown — set quality.a11y (axe/Lighthouse JSON) or run it in the browser".to_string()
     } else {
-        "n/a Ã¢â‚¬â€ no web UI files found".to_string()
+        "n/a — no web UI files found".to_string()
     };
 
     let mobile = if mobile_project.kind == "none" {
-        "n/a Ã¢â‚¬â€ no mobile project".to_string()
+        "n/a — no mobile project".to_string()
     } else {
         let apk = mobile_project
             .apk
@@ -9591,7 +11253,7 @@ fn run_quality_report(ws: &Workspace, quality: &QualityConfig) -> String {
             .unwrap_or("unknown package");
         let devices = mobile_project.devices.len();
         format!(
-            "pass Ã¢â‚¬â€ {} ({}, package {}, devices {}{})",
+            "pass — {} ({}, package {}, devices {}{})",
             mobile_project.kind, mobile_project.label, package, devices, apk
         )
     };
@@ -14344,6 +16006,7 @@ impl App {
             "model_name": self.model_name,
             "profile": { "id": self.profile.id, "label": self.profile.label },
             "current_agent": self.current_agent,
+            "plan": self.plan,
             "commands": commands,
             "agents": agents,
             "projects": self.projects.clone(),
@@ -17214,11 +18877,9 @@ impl App {
             "new_chat" => {
                 self.cancel.store(true, Ordering::Relaxed);
                 subagents::cancel_session(&self.project, &self.chat_id);
-                if let Some(default) = projects::default_project(&self.projects).cloned() {
-                    if default.id != self.project {
-                        return self.switch_project(&default.path);
-                    }
-                }
+                // Stay in the open project. The old default-project switch made
+                // "+ new team" jump back to the default workspace and start the
+                // run in the wrong folder.
                 self.clear_chat();
                 Ok(Reply {
                     data: self.project_snapshot(),
@@ -18297,9 +19958,17 @@ impl App {
                                 .max_by_key(|run| run.updated)
                         })
                         .or_else(|| {
-                            team::list(&self.project)
-                                .into_iter()
-                                .max_by_key(|run| run.updated)
+                            // Only attach the last finished run when this chat
+                            // is actually a team chat. Otherwise "+ new team"
+                            // immediately reattaches the old run and hides the
+                            // start form.
+                            if self.team {
+                                team::list(&self.project)
+                                    .into_iter()
+                                    .max_by_key(|run| run.updated)
+                            } else {
+                                None
+                            }
                         }),
                 };
                 let mut run = run;
@@ -18315,7 +19984,9 @@ impl App {
                         let workspace = current.workspace.clone();
                         let changed = team_changed_summary(current, Path::new(&workspace));
                         current.final_summary = current.completion_summary(&changed);
-                        let _ = team::save(current);
+                        if let Ok(_guard) = team::guard(current) {
+                            let _ = team::save(current);
+                        }
                     }
                     let live = team_controls().lock().unwrap().contains_key(&current.id);
                     if !live
@@ -18325,7 +19996,9 @@ impl App {
                         )
                     {
                         current.recover();
-                        let _ = team::save(current);
+                        if let Ok(_guard) = team::guard(current) {
+                            let _ = team::save(current);
+                        }
                     }
                     let interrupted = current.status == team::RunStatus::Paused
                         && (current.last_error.contains("interrupted")
@@ -18353,6 +20026,31 @@ impl App {
                         }
                     }
                 }
+                let activity = run
+                    .as_ref()
+                    .map(|current| {
+                        crate::team_db::recent_activity(
+                            &team::dir(&self.project),
+                            &current.id,
+                            80,
+                        )
+                        .unwrap_or_default()
+                    })
+                    .unwrap_or_default();
+                let screenshots: Vec<Value> = run
+                    .as_ref()
+                    .map(|current| {
+                        team_ui_screenshots(current)
+                            .iter()
+                            .map(|path| {
+                                json!({
+                                    "path": path.display().to_string(),
+                                    "exists": path.is_file(),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let runs: Vec<Value> = team::list(&self.project)
                     .iter()
                     .map(|run| {
@@ -18368,9 +20066,331 @@ impl App {
                 Ok(Reply {
                     data: json!({
                         "run": run.as_ref().map(team_run_json),
+                        "activity": activity,
+                        "screenshots": screenshots,
                         "runs": runs,
                         "chat_id": self.chat_id,
                         "team": self.team,
+                    }),
+                    events: Vec::new(),
+                })
+            }
+
+            "team_timeline" => {
+                let id = args
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let Some(run) = id
+                    .and_then(|id| team::load(&self.project, id))
+                    .or_else(|| team::for_chat(&self.project, &self.chat_id))
+                    .or_else(|| {
+                        team::active(&self.project)
+                            .into_iter()
+                            .max_by_key(|run| run.updated)
+                    })
+                else {
+                    return Err("no team run for the timeline".into());
+                };
+                let events = crate::team_db::recent_activity(
+                    &team::dir(&self.project),
+                    &run.id,
+                    2000,
+                )?;
+                Ok(Reply {
+                    data: json!({
+                        "run": run.id,
+                        "events": events,
+                    }),
+                    events: Vec::new(),
+                })
+            }
+
+            "team_task_detail" => {
+                let id = args
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let task_id = args
+                    .get("task")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or("team_task_detail needs a task id")?;
+                let Some(run) = id
+                    .and_then(|id| team::load(&self.project, id))
+                    .or_else(|| team::for_chat(&self.project, &self.chat_id))
+                    .or_else(|| {
+                        team::active(&self.project)
+                            .into_iter()
+                            .max_by_key(|run| run.updated)
+                    })
+                else {
+                    return Err("no team run for this task".into());
+                };
+                let Some(task) = run.task(task_id).cloned() else {
+                    return Err(format!("task {task_id} is not in run {}", run.id));
+                };
+                let prompt = team_task_args(&run, &task)
+                    .get("prompt")
+                    .and_then(|value| value.as_str())
+                    .map(|value| head_chars(value, 20_000))
+                    .unwrap_or_default();
+                let _ = team::list(&self.project);
+                let dir = team::dir(&self.project);
+                let events = crate::team_db::task_events(&dir, &run.id, &task.id, 500)?;
+                let artifacts: Vec<crate::team_db::ArtifactRow> =
+                    crate::team_db::workbench(&dir, &run.id)?
+                        .artifacts
+                        .into_iter()
+                        .filter(|row| row.task_id.as_deref() == Some(task.id.as_str()))
+                        .collect();
+                let screenshots: Vec<Value> = team_ui_screenshots(&run)
+                    .iter()
+                    .map(|path| {
+                        json!({
+                            "path": path.display().to_string(),
+                            "exists": path.is_file(),
+                        })
+                    })
+                    .collect();
+                let diff = team_task_diff(&run, &task);
+                let task_json = serde_json::to_value(&task).map_err(|e| e.to_string())?;
+                let evidence = task.evidence.clone();
+                Ok(Reply {
+                    data: json!({
+                        "run": team_run_json(&run),
+                        "task": task_json,
+                        "prompt": prompt,
+                        "events": events,
+                        "artifacts": artifacts,
+                        "evidence": evidence,
+                        "diff": diff,
+                        "gate": truncate_for_model(&run.gate, 8000),
+                        "review": truncate_for_model(&run.review, 8000),
+                        "screenshots": screenshots,
+                    }),
+                    events: Vec::new(),
+                })
+            }
+
+            "team_file_diff" => {
+                let id = args
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let path = args
+                    .get("path")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or("team_file_diff needs a path")?;
+                let Some(run) = id
+                    .and_then(|id| team::load(&self.project, id))
+                    .or_else(|| team::for_chat(&self.project, &self.chat_id))
+                else {
+                    return Err("no team run for this file".into());
+                };
+                let rel = Path::new(path);
+                if rel.is_absolute()
+                    || rel.components().any(|part| {
+                        matches!(
+                            part,
+                            std::path::Component::ParentDir
+                                | std::path::Component::RootDir
+                                | std::path::Component::Prefix(_)
+                        )
+                    })
+                {
+                    return Err("the file must be relative to the workspace".into());
+                }
+                let root = Path::new(&run.workspace);
+                let out = git_output(
+                    root,
+                    &[
+                        "diff",
+                        "--no-color",
+                        "--unified=2",
+                        "HEAD",
+                        "--",
+                        path,
+                    ],
+                )
+                .map_err(|e| format!("git diff unavailable: {e}"))?;
+                let diff = if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout).to_string();
+                    if text.trim().is_empty() {
+                        "(no diff for this file yet)".into()
+                    } else {
+                        head_chars(text.trim(), 16_000)
+                    }
+                } else {
+                    format!(
+                        "git diff failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    )
+                };
+                Ok(Reply {
+                    data: json!({ "path": path, "diff": diff }),
+                    events: Vec::new(),
+                })
+            }
+
+            "team_workbench" => {
+                let id = args
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let Some(run) = id
+                    .and_then(|id| team::load(&self.project, id))
+                    .or_else(|| team::for_chat(&self.project, &self.chat_id))
+                    .or_else(|| {
+                        team::active(&self.project)
+                            .into_iter()
+                            .max_by_key(|run| run.updated)
+                    })
+                    .or_else(|| {
+                        if self.team {
+                            team::list(&self.project)
+                                .into_iter()
+                                .max_by_key(|run| run.updated)
+                        } else {
+                            None
+                        }
+                    })
+                else {
+                    return Err("no team run for the workbench".into());
+                };
+                // A pre-team.db project imports its JSON runs on the first
+                // list; do it here too so a workbench click cannot race that.
+                let _ = team::list(&self.project);
+                let bundle = crate::team_db::workbench(&team::dir(&self.project), &run.id)?;
+                let mut value = serde_json::to_value(bundle).map_err(|e| e.to_string())?;
+                let changed = team_changed_summary(&run, Path::new(&run.workspace));
+                let screenshots: Vec<Value> = team_ui_screenshots(&run)
+                    .iter()
+                    .map(|path| {
+                        json!({
+                            "path": path.display().to_string(),
+                            "exists": path.is_file(),
+                        })
+                    })
+                    .collect();
+                value["run"] = team_run_json(&run);
+                value["diff"] = json!(changed);
+                value["screenshots"] = json!(screenshots);
+                Ok(Reply {
+                    data: value,
+                    events: Vec::new(),
+                })
+            }
+
+            "team_workbench_export" => {
+                let id = args
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let Some(run) = id
+                    .and_then(|id| team::load(&self.project, id))
+                    .or_else(|| team::for_chat(&self.project, &self.chat_id))
+                    .or_else(|| {
+                        team::active(&self.project)
+                            .into_iter()
+                            .max_by_key(|run| run.updated)
+                    })
+                else {
+                    return Err("no team run to export".into());
+                };
+                let _ = team::list(&self.project);
+                let path = crate::team_db::export_bundle(&team::dir(&self.project), &run.id)?;
+                Ok(Reply {
+                    data: json!({
+                        "path": path.display().to_string(),
+                        "run": run.id,
+                    }),
+                    events: Vec::new(),
+                })
+            }
+
+            "team_open" => {
+                let path = args
+                    .get("path")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or("open needs a path")?;
+                let path = PathBuf::from(path);
+                let canonical = fs::canonicalize(&path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                let teams = fs::canonicalize(team::dir(&self.project))
+                    .unwrap_or_else(|_| team::dir(&self.project));
+                let mut workspace_roots: Vec<PathBuf> = team::list(&self.project)
+                    .iter()
+                    .filter_map(|run| fs::canonicalize(&run.workspace).ok())
+                    .collect();
+                let current = self.settings.workspace.trim();
+                if !current.is_empty() {
+                    if let Ok(root) = fs::canonicalize(current) {
+                        workspace_roots.push(root);
+                    }
+                }
+                let allowed = canonical.starts_with(&teams)
+                    || workspace_roots
+                        .iter()
+                        .any(|root| canonical.starts_with(root));
+                if !allowed {
+                    return Err("that file is outside this team's evidence or workspace".into());
+                }
+                open_in_default_app(&canonical)?;
+                Ok(Reply {
+                    data: json!({ "path": canonical.display().to_string() }),
+                    events: Vec::new(),
+                })
+            }
+
+            "team_screenshot" => {
+                let path = args
+                    .get("path")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or("team_screenshot needs a path")?;
+                let path = PathBuf::from(path);
+                let canonical = fs::canonicalize(&path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                let teams = fs::canonicalize(team::dir(&self.project))
+                    .unwrap_or_else(|_| team::dir(&self.project));
+                let mut roots: Vec<PathBuf> = team::list(&self.project)
+                    .iter()
+                    .filter_map(|run| fs::canonicalize(&run.workspace).ok())
+                    .collect();
+                let current = self.settings.workspace.trim();
+                if !current.is_empty() {
+                    if let Ok(root) = fs::canonicalize(current) {
+                        roots.push(root);
+                    }
+                }
+                let allowed = canonical.starts_with(&teams)
+                    || roots.iter().any(|root| canonical.starts_with(root));
+                if !allowed {
+                    return Err("that image is outside this team's workspace".into());
+                }
+                let bytes = fs::read(&canonical)
+                    .map_err(|e| format!("{}: {e}", canonical.display()))?;
+                if bytes.len() > 6_000_000 {
+                    return Err("the screenshot is larger than 6 MB".into());
+                }
+                use base64::Engine as _;
+                Ok(Reply {
+                    data: json!({
+                        "path": canonical.display().to_string(),
+                        "mime": image_mime(&canonical.to_string_lossy()).unwrap_or("image/png"),
+                        "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
                     }),
                     events: Vec::new(),
                 })
@@ -18393,6 +20413,7 @@ impl App {
                 else {
                     return Err("no team run to pause".into());
                 };
+                let _guard = team::guard(&run)?;
                 if let Some(control) = team_controls().lock().unwrap().get(&run.id).cloned() {
                     control.state.store(TEAM_PAUSE, Ordering::Relaxed);
                 }
@@ -18414,14 +20435,19 @@ impl App {
                     .and_then(|id| team::load(&self.project, id))
                     .or_else(|| team::for_chat(&self.project, &self.chat_id))
                     .or_else(|| {
-                        team::active(&self.project)
+                        team::resumable(&self.project)
                             .into_iter()
                             .max_by_key(|run| run.updated)
                     })
                 else {
                     return Err("no team run to resume".into());
                 };
+                let guard = team::guard(&run)?;
                 run.recover();
+                // A blocked run is resumed by explicit human action; give
+                // harness-side failures (no patch, context, budget) one fresh
+                // attempt. Integrity and patch-conflict blocks stay blocked.
+                let _ = run.reset_retryable_blocked(1);
                 run.status = team::RunStatus::Running;
                 run.last_error.clear();
                 let (writer_secs, writer_tokens) = self.settings.team_writer_budget();
@@ -18432,6 +20458,7 @@ impl App {
                 run.read_tokens = read_tokens;
                 team::save(&run)?;
                 let live = team_controls().lock().unwrap().contains_key(&run.id);
+                drop(guard);
                 if live {
                     if let Some(control) = team_controls().lock().unwrap().get(&run.id).cloned() {
                         control.state.store(TEAM_RUN, Ordering::Relaxed);
@@ -18476,6 +20503,7 @@ impl App {
                 else {
                     return Err("no team run to stop".into());
                 };
+                let _guard = team::guard(&run)?;
                 if let Some(control) = team_controls().lock().unwrap().get(&run.id).cloned() {
                     control.state.store(TEAM_STOP, Ordering::Relaxed);
                     control.cancel.store(true, Ordering::Relaxed);
@@ -18499,6 +20527,11 @@ impl App {
                 if text.is_empty() {
                     return Err("team_steer needs text".into());
                 }
+                let task = args
+                    .get("task")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
                 let Some(mut run) = team::for_chat(&self.project, &self.chat_id).or_else(|| {
                     team::active(&self.project)
                         .into_iter()
@@ -18506,7 +20539,15 @@ impl App {
                 }) else {
                     return Err("no team run to steer".into());
                 };
-                run.push_steering(&text);
+                let _guard = team::guard(&run)?;
+                if let Some(task_id) = task {
+                    if run.task(task_id).is_none() {
+                        return Err(format!("task {task_id} is not in this run"));
+                    }
+                    run.push_task_steering(task_id, &text);
+                } else {
+                    run.push_steering(&text);
+                }
                 team::save(&run)?;
                 Ok(Reply {
                     data: json!({ "run": team_run_json(&run) }),
@@ -18529,6 +20570,7 @@ impl App {
                 let Some(mut run) = id.and_then(|id| team::load(&self.project, id)) else {
                     return Err("no team run for this conflict".into());
                 };
+                let guard = team::guard(&run)?;
                 let Some(task) = run
                     .tasks
                     .iter()
@@ -18580,6 +20622,7 @@ impl App {
                 }
                 team_capture_base_commit(&mut run);
                 team::save(&run)?;
+                drop(guard);
                 let mut ctx = self.team_context(proxy.clone())?;
                 ctx.chat = run.chat.clone();
                 let mut parallel = run.max_parallel.max(1);
@@ -18608,6 +20651,7 @@ impl App {
                 let Some(mut run) = id.and_then(|id| team::load(&self.project, id)) else {
                     return Err("no team run for this conflict".into());
                 };
+                let guard = team::guard(&run)?;
                 let Some(task) = run
                     .tasks
                     .iter()
@@ -18642,6 +20686,7 @@ impl App {
                 }
                 team_capture_base_commit(&mut run);
                 team::save(&run)?;
+                drop(guard);
                 let mut ctx = self.team_context(proxy.clone())?;
                 ctx.chat = run.chat.clone();
                 let mut parallel = run.max_parallel.max(1);
@@ -18670,6 +20715,7 @@ impl App {
                 let Some(mut run) = id.and_then(|id| team::load(&self.project, id)) else {
                     return Err("no team run for this conflict".into());
                 };
+                let _guard = team::guard(&run)?;
                 let Some(task) = run
                     .tasks
                     .iter()
@@ -19533,7 +21579,7 @@ impl App {
             0.0
         };
         let stats_line = format!(
-            "in {} Ã‚Â· out {} Ã‚Â· {:.1} tok/s Ã‚Â· first {:.2}s Ã‚Â· {} / {} ({:.0}%)",
+            "in {} · out {} · {:.1} tok/s · first {:.2}s · {} / {} ({:.0}%)",
             o.stats.approx_prompt_tokens,
             o.total_out,
             o.stats.tok_per_s(),
@@ -19854,7 +21900,7 @@ impl App {
                             format!("ready :{port}")
                         };
                         self.detail = format!(
-                        "{} Ã‚Â· {} Ã‚Â· ctx {} Ã‚Â· {} Ã‚Â· profile {}",
+                        "{} · {} · ctx {} · {} · profile {}",
                         self.engine,
                         self.s_model,
                         self.ctx_max,
@@ -20047,18 +22093,18 @@ mod quality_tests {
     #[test]
     fn visual_evidence_updates_the_verdict_and_is_inserted() {
         let pass = "quality_report: PASS\n- secrets: pass\n\nUse docs_search with scope quality-core or quality-web-design.";
-        let merged = merge_visual_evidence(pass, "pass Ã¢â‚¬â€ 0 console errors; desktop: x");
+        let merged = merge_visual_evidence(pass, "pass — 0 console errors; desktop: x");
         assert!(merged.starts_with("quality_report: PASS"), "{merged}");
         assert!(merged.contains("- visual: pass"), "{merged}");
         assert!(merged.contains("Use docs_search"), "{merged}");
 
-        let unknown = merge_visual_evidence(pass, "unknown Ã¢â‚¬â€ open the web app");
+        let unknown = merge_visual_evidence(pass, "unknown — open the web app");
         assert!(unknown.starts_with("quality_report: INCOMPLETE"), "{unknown}");
 
-        let failed = merge_visual_evidence(pass, "fail Ã¢â‚¬â€ 2 console errors");
+        let failed = merge_visual_evidence(pass, "fail — 2 console errors");
         assert!(failed.starts_with("quality_report: FAIL"), "{failed}");
 
-        assert_eq!(merge_visual_evidence(pass, "n/a Ã¢â‚¬â€ no web UI"), pass);
+        assert_eq!(merge_visual_evidence(pass, "n/a — no web UI"), pass);
     }
 
     #[test]
@@ -20167,10 +22213,10 @@ mod quality_tests {
             ..QualityConfig::default()
         };
         let out = run_quality_report(&ws, &quality);
-        assert!(out.contains("lint: pass Ã¢â‚¬â€ exit 0; LINT_OK"), "{out}");
-        assert!(out.contains("tests: fail Ã¢â‚¬â€ exit 3"), "{out}");
+        assert!(out.contains("lint: pass — exit 0; LINT_OK"), "{out}");
+        assert!(out.contains("tests: fail — exit 3"), "{out}");
         assert!(
-            out.contains("dependency_audit: pass Ã¢â‚¬â€ exit 0; AUDIT_OK"),
+            out.contains("dependency_audit: pass — exit 0; AUDIT_OK"),
             "{out}"
         );
         assert!(out.starts_with("quality_report: FAIL"), "{out}");
@@ -20255,8 +22301,8 @@ mod quality_tests {
         };
         let out = run_quality_report(&ws, &quality);
         assert!(out.starts_with("quality_report: PASS"), "{out}");
-        assert!(out.contains("tests: pass Ã¢â‚¬â€ exit 0; TEST_PASS"), "{out}");
-        assert!(out.contains("accessibility: pass Ã¢â‚¬â€ 0 axe violations"), "{out}");
+        assert!(out.contains("tests: pass — exit 0; TEST_PASS"), "{out}");
+        assert!(out.contains("accessibility: pass — 0 axe violations"), "{out}");
         assert!(tool_ok("quality_report", &out));
         let _ = fs::remove_dir_all(&base);
     }
@@ -21621,6 +23667,184 @@ mod context_tests {
     }
 
     #[test]
+    fn detect_build_command_prefers_a_solution() {
+        let root = std::env::temp_dir().join(format!("llm-build-detect-sln-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("windows").join("App")).unwrap();
+        fs::write(root.join("App.sln"), "").unwrap();
+        fs::write(
+            root.join("windows").join("App").join("App.csproj"),
+            "<Project><PropertyGroup><OutputType>WinExe</OutputType></PropertyGroup></Project>",
+        )
+        .unwrap();
+        let command = detect_build_command(&root).unwrap();
+        assert!(command.contains("App.sln"), "{command}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detect_build_command_prefers_the_wpf_app() {
+        let root = std::env::temp_dir().join(format!("llm-build-detect-app-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("windows").join("App")).unwrap();
+        fs::create_dir_all(root.join("windows").join("Core")).unwrap();
+        fs::write(
+            root.join("windows").join("App").join("App.csproj"),
+            "<Project><PropertyGroup><OutputType>WinExe</OutputType></PropertyGroup></Project>",
+        )
+        .unwrap();
+        fs::write(
+            root.join("windows").join("Core").join("Core.csproj"),
+            "<Project><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>",
+        )
+        .unwrap();
+        let command = detect_build_command(&root).unwrap();
+        assert!(command.contains("App.csproj"), "{command}");
+        assert!(!command.contains("Core.csproj"), "{command}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detect_build_command_is_none_for_an_empty_tree() {
+        let root = std::env::temp_dir().join(format!("llm-build-detect-none-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        assert!(detect_build_command(&root).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detect_smoke_command_finds_the_project_script() {
+        let root = std::env::temp_dir().join(format!("llm-smoke-detect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("windows").join("tools")).unwrap();
+        fs::write(root.join("windows").join("tools").join("ui-smoke.ps1"), "").unwrap();
+        let command = detect_smoke_command(&root).unwrap();
+        assert!(command.contains("ui-smoke.ps1"), "{command}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn degenerate_reports_are_caught_before_they_pass() {
+        let looped = "The correct enum is JsonIncludeCondition? No. ".repeat(8);
+        assert!(team_degenerate_report(&looped).is_some());
+        let clean = "Changed Engine.cs and AppReceiver.cs.\nBuild: succeeded, 0 errors.\nTests: 9/9 passed.";
+        assert!(team_degenerate_report(clean).is_none());
+    }
+
+    #[test]
+    fn a_visual_pass_needs_a_line_per_screenshot() {
+        let shots = vec![
+            PathBuf::from("docs/screenshots/ui-empty.png"),
+            PathBuf::from("docs/screenshots/ui-downloading.png"),
+        ];
+        let report = "VISUAL ui-empty.png: dark empty list with a clear Add URL button.\n\
+                      VISUAL ui-downloading.png: one row with a progress bar, speed and ETA.";
+        assert!(team_visual_lines(report, &shots));
+        let partial = "VISUAL ui-empty.png: dark empty list with a clear Add URL button.";
+        assert!(!team_visual_lines(partial, &shots));
+        assert!(!team_visual_lines("looks good", &shots));
+    }
+
+    #[test]
+    fn a_claimed_symbol_must_exist() {
+        let root = std::env::temp_dir().join(format!("llm-claim-check-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src").join("App.cs"), "class App { void Run() {} }").unwrap();
+        let run = team::TeamRun::new("p", "c", "goal", "project", root.to_str().unwrap());
+        let task = team::TeamTask {
+            id: "t1".into(),
+            title: "write".into(),
+            phase: team::Phase::Implement,
+            agent: "general".into(),
+            prompt: String::new(),
+            depends_on: vec![],
+            files: vec![],
+            acceptance: vec![],
+            max_secs: 0,
+            max_tokens: 0,
+            status: team::TaskStatus::Done,
+            attempts: 1,
+            owner: "implementer".into(),
+            report: String::new(),
+            evidence: vec![],
+            started: 0,
+            finished: 0,
+        };
+        assert!(team_unverified_claims(&run, &task, "Added `Run` in `src/App.cs`.").is_none());
+        assert!(
+            team_unverified_claims(&run, &task, "Added `JsonIncludeCondition` to `src/App.cs`.")
+                .is_some()
+        );
+        assert!(team_unverified_claims(&run, &task, "Created `src/Missing.cs`.").is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incomplete_reports_are_not_done() {
+        assert!(team_incomplete_report("").is_some());
+        assert!(team_incomplete_report(
+            "TASK BUDGET REACHED: time budget 2400s reached\n\n\
+             No report text was produced before the budget was reached."
+        )
+        .is_some());
+        assert!(team_incomplete_report(
+            "Read windows/VERIFICATION.md:12; 23 tests pass."
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn research_reports_need_a_file_line_citation() {
+        let run = team::TeamRun::new("p", "c", "goal", "project", "C:\\work");
+        let mut task = run.task("plan").unwrap().clone();
+        task.id = "t2".into();
+        task.owner = "architect".into();
+        assert!(team_research_evidence(&task, "I read the docs; the settings look fine.").is_some());
+        assert!(team_research_evidence(&task, "windows/VERIFICATION.md:12 says 23 tests pass.").is_none());
+        assert!(team_research_evidence(&task, "C:\\work\\file.cs:42 has the check.").is_none());
+        assert!(team_research_evidence(&task, "see http://example.com:80 for details").is_some());
+        // The plan and replan reports are JSON task graphs, not research prose.
+        task.id = "plan".into();
+        task.owner = "planner".into();
+        assert!(team_research_evidence(&task, "{\"tasks\":[]}").is_none());
+    }
+
+    #[test]
+    fn a_vision_attestation_is_bound_to_the_screenshot_bytes() {
+        let root = std::env::temp_dir().join(format!("llm-vision-gate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let shots = root.join("docs").join("screenshots");
+        fs::create_dir_all(&shots).unwrap();
+        let shot = shots.join("ui-empty.png");
+        fs::write(&shot, b"fake png bytes for the vision gate").unwrap();
+        let hash = hex::encode(Sha256::digest(fs::read(&shot).unwrap()));
+        let short = &hash[..16];
+        fs::write(
+            shots.join("VISION-REVIEW.md"),
+            format!(
+                "VERDICT: PASS\nVISUAL ui-empty.png (sha256 {short}): dark empty state.\n"
+            ),
+        )
+        .unwrap();
+        let run = team::TeamRun::new("p", "c", "goal", "review", root.to_str().unwrap());
+        assert!(team_vision_attestation(&run, std::slice::from_ref(&shot)).is_ok());
+        fs::write(&shot, b"different bytes after the review").unwrap();
+        assert!(team_vision_attestation(&run, std::slice::from_ref(&shot)).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subagents_compact_before_the_slot_is_full() {
+        // 70% of a 51,200-token slot is 35,840.
+        assert!(subagent_compaction_due(35_840, 51_200));
+        assert!(subagent_compaction_due(52_054, 51_200));
+        assert!(!subagent_compaction_due(35_839, 51_200));
+        assert!(!subagent_compaction_due(35_840, 0));
+    }
+
+    #[test]
     fn mid_turn_split_never_starts_on_a_tool_result() {
         let mut msgs = vec![Msg::user("task")];
         for i in 0..4 {
@@ -22196,7 +24420,7 @@ mod guard_tests {
     #[test]
     fn reasoning_guard_trims_multibyte_text_without_panicking() {
         let mut guard = ReasoningGuard::new();
-        let text = "Ã¢â€ â€™".repeat(7000);
+        let text = "Ã¢â€ ’".repeat(7000);
         let _ = guard.push(&text);
     }
 
@@ -22504,7 +24728,11 @@ mod compaction_context_tests {
 
 #[cfg(test)]
 mod code_viewer_tests {
-    use super::{image_mime, workspace_git_diff, workspace_git_status};
+    use super::{
+        image_mime, trace_redact, trace_tool_target, trace_write_path, workspace_git_diff,
+        workspace_git_status,
+    };
+    use serde_json::json;
     use std::fs;
     use std::path::Path;
     use std::process::Command;
@@ -22533,6 +24761,19 @@ mod code_viewer_tests {
         assert_eq!(image_mime("a.webp"), Some("image/webp"));
         assert_eq!(image_mime("a.txt"), None);
         assert_eq!(image_mime("noext"), None);
+    }
+
+    #[test]
+    fn trace_tool_targets_paths_and_writes() {
+        let write = json!({ "path": "src/auth.rs", "content": "abc" });
+        assert_eq!(trace_tool_target("write", &write), "src/auth.rs");
+        assert_eq!(trace_write_path("write", &write).as_deref(), Some("src/auth.rs"));
+        let read = json!({ "path": "src/auth.rs" });
+        assert_eq!(trace_write_path("read", &read), None);
+        let shell = json!({ "command": "dotnet build" });
+        assert_eq!(trace_tool_target("shell", &shell), "dotnet build");
+        assert!(trace_redact("aws = \"AKIA1234567890ABCDEF\"\nkeep me").contains("[redacted secret]"));
+        assert!(trace_redact("aws = \"AKIA1234567890ABCDEF\"\nkeep me").contains("keep me"));
     }
 
     #[test]

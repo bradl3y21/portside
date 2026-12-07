@@ -204,6 +204,14 @@ subagent IDs, and `/agents` / `/agent` select a primary agent. Ordered agent
 `permissions` arrays are enforced for edit/write, shell and MCP; read/web/skill
 and subagent rules remain. See `docs/COMMANDS-AGENTS.md`.
 
+**Composer modes** are in place (2026-12-07). The normal-chat composer carries
+a Build/Plan picker that also lists project primary agents. `Shift+Tab` cycles
+the enabled entries; Plan requires code mode and is read-only, and choosing
+Build or a primary agent clears Plan. The picker is chrome only: it calls the
+existing `set_plan` / `set_agent` paths, so no agent body is added to the
+prompt. The interaction follows the common shape of OpenCode (primary agents),
+Claude Code (plan as a read-only mode) and Codex (visible mode state).
+
 ## Next
 
 Finish the config surface:

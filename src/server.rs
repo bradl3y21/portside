@@ -361,17 +361,33 @@ pub struct HealthInfo {
 /// unreadable — callers fall back to `health()`'s bare 200 check.
 pub fn health_info(port: u16) -> Option<HealthInfo> {
     let url = format!("http://127.0.0.1:{port}/health");
-    let body = match ureq::AgentBuilder::new()
+    let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_millis(400))
         .timeout_read(Duration::from_millis(1500))
-        .build()
-        .get(&url)
-        .call()
-    {
+        .build();
+    let body = match agent.get(&url).call() {
         Ok(r) if r.status() == 200 => r.into_string().ok()?,
         _ => return None,
     };
-    serde_json::from_str(&body).ok()
+    let mut info: HealthInfo = serde_json::from_str(&body).ok()?;
+    if info.images.is_none() {
+        // llama.cpp's /health only reports status. /props reports whether a
+        // projector is loaded, which is what the vision flag actually means.
+        let props = format!("http://127.0.0.1:{port}/props");
+        if let Ok(response) = agent.get(&props).call() {
+            if let Ok(text) = response.into_string() {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if let Some(vision) = value
+                        .pointer("/modalities/vision")
+                        .and_then(|value| value.as_bool())
+                    {
+                        info.images = Some(vision);
+                    }
+                }
+            }
+        }
+    }
+    Some(info)
 }
 
 fn slots_from_json(value: &serde_json::Value) -> Option<u32> {
@@ -466,9 +482,30 @@ pub fn context_size(port: u16) -> Option<u32> {
     None
 }
 
+/// Directories beside the executable and its ancestors. Edge0 lives beside the
+/// repository (`..\edge0`), but the GUI may be launched from `target\release`,
+/// from an installed folder, or from a shortcut with any working directory.
+/// Discovery must not depend on the process CWD.
+fn exe_ancestors() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let Ok(exe) = std::env::current_exe() else {
+        return roots;
+    };
+    let mut current = exe.parent().map(Path::to_path_buf);
+    for _ in 0..5 {
+        let Some(dir) = current else {
+            break;
+        };
+        roots.push(dir.clone());
+        current = dir.parent().map(Path::to_path_buf);
+    }
+    roots
+}
+
 /// Locate the Edge0 front end. Overridable with LLM_EDGE0_INFER_EXE, then the
-/// known build path; the engine binary (strata) is resolved from model.json at
-/// launch, so only this front end needs to be found here.
+/// known build path beside the executable or the repository; the engine binary
+/// (strata) is resolved from model.json at launch, so only this front end needs
+/// to be found here.
 pub fn find_edge0_infer() -> Option<PathBuf> {
     for key in ["PORTSIDE_EDGE0_INFER_EXE", "LLM_EDGE0_INFER_EXE"] {
         if let Ok(p) = std::env::var(key) {
@@ -481,6 +518,23 @@ pub fn find_edge0_infer() -> Option<PathBuf> {
     let mut candidates = vec![PathBuf::from(
         r"..\edge0\edge0-infer\build\windows\bin\edge0-infer.exe",
     )];
+    for root in exe_ancestors() {
+        candidates.push(
+            root.join("edge0")
+                .join("edge0-infer")
+                .join("build")
+                .join("windows")
+                .join("bin")
+                .join("edge0-infer.exe"),
+        );
+        candidates.push(
+            root.join("edge0-infer")
+                .join("build")
+                .join("windows")
+                .join("bin")
+                .join("edge0-infer.exe"),
+        );
+    }
     if let Ok(home) = std::env::var("USERPROFILE") {
         candidates.push(
             Path::new(&home)
@@ -517,12 +571,21 @@ pub fn find_edge0_infer() -> Option<PathBuf> {
 /// This is the daily-driver path; `edge0-infer` rejects image blocks.
 pub fn find_edge0_strata() -> Option<(PathBuf, PathBuf)> {
     let mut roots = Vec::new();
+    if let Ok(root) = std::env::var("LLM_EDGE0_STRATA") {
+        roots.push(PathBuf::from(root));
+    }
     if let Ok(base) = std::env::var("LOCALAPPDATA") {
         let portside = Path::new(&base).join("Portside");
         roots.push(portside.join("engines").join("edge0-strata").join("edge0-strata"));
         roots.push(portside.join("engines").join("edge0-strata"));
         roots.push(portside.join("edge0-strata").join("edge0-strata"));
         roots.push(portside.join("edge0-strata"));
+    }
+    for root in exe_ancestors() {
+        roots.push(root.join("edge0").join("edge0-strata"));
+        roots.push(root.join("edge0").join("edge0-strata").join("edge0-strata"));
+        roots.push(root.join("edge0-strata"));
+        roots.push(root.join("edge0-strata").join("edge0-strata"));
     }
     roots.push(PathBuf::from(r"..\edge0\edge0-strata"));
     roots.push(PathBuf::from(r"..\edge0\edge0-strata\edge0-strata"));
@@ -678,6 +741,40 @@ fn launch_edge0_vision(
     Ok((child, job))
 }
 
+/// Split MoE experts between GPU and CPU. A model that fits keeps every expert
+/// on the GPU. When it does not, place as many expert layers as the free VRAM
+/// allows after attention, KV and a working cache, and leave the rest on CPU.
+/// This is what turns Qwen4 Q4 from 20 tok/s (all experts on CPU) into ~42
+/// tok/s (a third of the expert layers on the GPU) without changing weights.
+fn plan_expert_offload(
+    free_mib: u32,
+    model_mib: u32,
+    expert_mib: u32,
+    block_count: u32,
+    ctx: u32,
+    cache_want: u32,
+) -> (u32, u32) {
+    if block_count == 0 || expert_mib == 0 {
+        return (0, 0);
+    }
+    if free_mib > model_mib.saturating_add(1536) {
+        return (0, 0);
+    }
+    let per_layer = (expert_mib / block_count).max(1);
+    let non_expert = model_mib.saturating_sub(expert_mib);
+    // Qwen4's hybrid attention keeps only every fourth layer's KV; 1 MiB per
+    // 128 tokens is a safe upper bound at q8_0 for the models this client runs.
+    let kv_mib = (ctx / 128).min(4096);
+    let room = free_mib.saturating_sub(1200 + 900 + kv_mib + non_expert);
+    // Prefer fixed expert layers over a huge hot cache: the benchmarks put
+    // 13 layers + 3 GiB and 8 layers + 4 GiB within 0.2 tok/s of each other.
+    let cache = cache_want.min(4096).min(room);
+    let budget = room.saturating_sub(cache);
+    let gpu_layers = (budget / per_layer).min(block_count);
+    let n_cpu_moe = block_count - gpu_layers;
+    (n_cpu_moe, if n_cpu_moe == 0 { 0 } else { cache })
+}
+
 /// Build a profile from a GGUF plus user overrides, then launch it.
 pub fn launch(
     model: &Path,
@@ -698,37 +795,30 @@ pub fn launch(
 
     let free = free_vram_mib();
     let rail: u32 = 1200; // leave this much to the desktop; below ~800 decode collapses
-    // MoE experts: keep them on the GPU when the whole model still fits in the
-    // free VRAM once KV and buffers are allowed for; whatever is left over is
-    // the desktop's headroom. The old rule always handed every expert layer to
-    // the CPU for a MoE model, which cost ~25% decode and a third of prefill on
-    // the 35B at 100k. A 1536 MiB allowance covers the KV at 100k plus the
-    // compute buffers this build allocates.
+    // MoE experts: keep every layer on the GPU when the whole model fits. If it
+    // does not, split the expert layers so the attention, KV and a working hot
+    // cache still fit; all-CPU experts cost ~2x decode on a 16 GB card.
     let model_mib = std::fs::metadata(model)
         .map(|m| (m.len() / (1024 * 1024)) as u32)
         .unwrap_or(u32::MAX);
-    let expert_gpu = free
-        .map(|f| f > model_mib.saturating_add(1536))
-        .unwrap_or(false);
-    let n_cpu_moe = if n_expert > 0 && !expert_gpu {
-        g.block_count().unwrap_or(0) as u32
-    } else {
-        0
-    };
-    // The MoE cache only caches experts that live in host memory. Passing it
-    // when every expert is on the GPU makes the server print "MoE cache is
-    // disabled" and wastes a misleading argument.
-    let cache = if n_cpu_moe == 0 {
-        0
-    } else {
-        match cache_override {
-            Some(c) => c,
-            None => match free {
-                Some(f) if f > rail => f - rail,
-                Some(_) => 0,
-                None => 4096,
-            },
-        }
+    let block_count = g.block_count().unwrap_or(0) as u32;
+    let expert_mib = g
+        .expert_summary()
+        .map(|(_, _, total)| (total / (1024 * 1024)) as u32)
+        .unwrap_or(0);
+    let (n_cpu_moe, cache) = match free {
+        Some(free_mib) if n_expert > 0 && expert_mib > 0 => plan_expert_offload(
+            free_mib,
+            model_mib,
+            expert_mib,
+            block_count,
+            ctx,
+            cache_override.unwrap_or(4096),
+        ),
+        Some(_) if n_expert > 0 => (block_count, cache_override.unwrap_or(4096)),
+        Some(_) => (0, 0),
+        None if n_expert > 0 => (block_count, cache_override.unwrap_or(4096)),
+        None => (0, 0),
     };
 
     let mut extra = extra;
@@ -995,7 +1085,20 @@ pub fn launch_edge0(
     // The daily driver is server.py with model-vision.json: it supports images
     // and matches the launcher's CUDA/watchdog environment. edge0-infer is the
     // fallback for packs without that config (text only).
-    if pack.join("model-vision.json").is_file() {
+    // Edge0 has two front ends. edge0-infer is the fast text path (the source
+    // session measured 36.5, and the 40.4/41.3 table), while server.py +
+    // strata-vision is the image path and is ~15% slower even with vision off.
+    // Portside must therefore default to edge0-infer. The vision server is only
+    // selected when LLM_EDGE0_VISION=1 (or the caller uses the vision script).
+    let want_vision = std::env::var("LLM_EDGE0_VISION")
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false);
+    if want_vision && pack.join("model-vision.json").is_file() {
         if let Some((py, srv)) = find_edge0_strata() {
             println!("edge0     {}", pack.display());
             println!("engine    strata vision port {port}");
@@ -1389,5 +1492,27 @@ mod log_tests {
         assert!(old <= 64 * 1024, "rotated log grew to {old}");
         assert!(cur > 0 && old > 0, "both files should hold data");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expert_split_keeps_a_fitting_model_on_the_gpu() {
+        assert_eq!(
+            plan_expert_offload(16_000, 12_000, 9_000, 40, 32_768, 6_144),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn expert_split_offloads_only_what_does_not_fit() {
+        let (n_cpu, cache) = plan_expert_offload(13_919, 22_568, 19_744, 41, 102_400, 6_144);
+        assert!(n_cpu > 0 && n_cpu < 41, "n_cpu={n_cpu}");
+        assert!(cache > 0 && cache <= 4096, "cache={cache}");
+    }
+
+    #[test]
+    fn expert_split_falls_back_to_all_cpu_when_vram_is_tiny() {
+        let (n_cpu, cache) = plan_expert_offload(3_000, 22_568, 19_744, 41, 32_768, 6_144);
+        assert_eq!(n_cpu, 41);
+        assert!(cache < 6_144, "cache={cache}");
     }
 }

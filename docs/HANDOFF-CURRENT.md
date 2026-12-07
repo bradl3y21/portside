@@ -68,6 +68,40 @@ Q3_K, ~40.8 GB weights). The engine streams experts from disk.
 - No model is running at handoff. GPU ~1.6 / 16.3 GB.
 - Tiel is not running. Use Edge0 through Portside.
 
+### Edge0 speed — read before changing any launch flag
+
+Authoritative: the local `EDGE0-40TOKS-WITH-VISION.md` notes.
+Portside-specific regression and checks: `docs/EDGE0-SPEED-OPERATIONS.md`.
+
+- **Portside defaults to the text path:** `edge0-infer` (`start_edge0.ps1`),
+  health `images:false`, model `edge0_145b`, service `strata`. Warm official
+  probe: **37.1/37.2 tok/s** (source: 36.5).
+- The **vision** path (`server.py` + `strata-vision`, `model-vision.json`,
+  health `images:true`) is **required for the UI review** and measured
+  **35.2–37.9 tok/s** warm on 2026-12-06 (source best pair **40.4/41.3**).
+  The 31.8 figure was one low run, not the path's ceiling. The regression was
+  `launch_edge0` preferring `model-vision.json` for every launch; that is
+  reverted. `LLM_EDGE0_VISION=1` opts into the vision server.
+- **The 40.4/41.3 table is the vision server's best warm pair, not a text
+  reference.** It is not reproduced every run: the same config measured
+  35.2–37.9 warm here. The lever is **drafts offered** (source 549/454; ours
+  349–490), not aggregate acceptance (source 70–72%; ours 73–88%). Do not chase
+  acceptance, cut context, change pcie 0.85, or force deeper drafts
+  (`--spec 5` and `--spec-min-p 0.4` measured 36.5 and were reverted).
+- Do **not** apply the text `e_*` settings (`expert-cache 3200`,
+  `kv-resident 32768`, `vram-reserve 700`, conversation cache) to
+  `model-vision.json`; they left 0 MiB VRAM and 19.7 tok/s.
+- Only `moe-tier-mixed\tools\probe_edge0.ps1`'s warm 900-token probe is
+  comparable. First run is cold; ad-hoc prompts are not comparable.
+- Both `STRATA_VERIFY_TIMEOUT_S=120` and `STRATA_WATCHDOG_S=300` are required
+  for the vision server (the app sets them).
+- **Vision review of the UI is mandatory:** the final review must run with
+  `images:true` and read the nine real screenshots, writing one `VISUAL:` line
+  per image. A text-only or hash-only PASS is not a visual PASS.
+- Start Portside with `llm-client web`, not the bare exe. Do not start it while
+  a headless team run is active — app startup pauses the run. Long-lived
+  servers/teams must be detached, not run in a background shell.
+
 ## The Quiet Reach / The Return
 
 Root: `%USERPROFILE%\Documents\raea\portside\projects\the-return`.

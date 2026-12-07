@@ -5,7 +5,7 @@
 ; private GitHub repositories by install.ps1 after the wizard.
 
 #define AppName "Portside"
-#define AppVersion "0.18.0"
+#define AppVersion "0.19.0"
 #define AppPublisher "Portside contributors"
 
 [Setup]

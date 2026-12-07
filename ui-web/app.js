@@ -743,9 +743,67 @@
   const teamTasks = $("#team-tasks");
   const teamTaskList = $("#team-task-list");
   const teamTaskCount = $("#team-task-count");
+  const teamCenter = $("#team-center");
+  const teamCenterEmblem = $("#team-center-emblem");
+  const teamStage = $("#team-stage");
+  const teamStageToggle = $("#team-stage-toggle");
+  const teamStageSummary = $("#team-stage-summary");
+  const teamStageStrip = $("#team-stage-strip");
+  const teamStageCards = $("#team-stage-cards");
+  const teamStageEvents = $("#team-stage-events");
+  const teamStageTrace = $("#team-stage-trace");
+  const teamHeatmap = $("#team-heatmap");
+  const teamHeatCount = $("#team-heat-count");
+  const teamShotSection = $("#team-shot-section");
+  const teamScreenshotWall = $("#team-screenshot-wall");
+  const teamShotCount = $("#team-shot-count");
+  const teamGateConsole = $("#team-gate-console-details");
+  const teamGateConsoleBody = $("#team-gate-console");
+  const teamFileDiff = $("#team-file-diff");
+  const teamFileDiffTitle = $("#team-file-diff-title");
+  const teamFileDiffBody = $("#team-file-diff-body");
+  const teamReplay = $("#team-replay");
+  const teamReplayPlay = $("#team-replay-play");
+  const teamReplayRange = $("#team-replay-range");
+  const teamReplayTime = $("#team-replay-time");
+  const teamReplayDetail = $("#team-replay-detail");
+  const teamDrawer = $("#team-drawer");
+  const teamDrawerTitle = $("#team-drawer-title");
+  const teamDrawerPrompt = $("#team-drawer-prompt");
+  const teamDrawerReport = $("#team-drawer-report");
+  const teamDrawerTools = $("#team-drawer-tools");
+  const teamDrawerDiff = $("#team-drawer-diff");
+  const teamDrawerGate = $("#team-drawer-gate");
+  const teamDrawerEvidence = $("#team-drawer-evidence");
+  const teamDrawerShots = $("#team-drawer-shots");
+  const teamWorkbench = $("#team-workbench");
+  const teamWbMetrics = $("#team-wb-metrics");
+  const teamWbEvents = $("#team-wb-events");
+  const teamWbArtifacts = $("#team-wb-artifacts");
+  const teamWbVerdicts = $("#team-wb-verdicts");
+  const teamWbCosts = $("#team-wb-costs");
+  const teamWbGates = $("#team-wb-gates");
+  const teamWbDiff = $("#team-wb-diff");
+  const teamWbShots = $("#team-wb-screenshots");
   let teamMemberId = "";
   let teamSignature = "";
   let teamRefreshTimer = 0;
+  let teamActivity = [];
+  let teamScreenshots = [];
+  let teamStageHidden = false;
+  let teamStageTraceOpen = false;
+  let teamDrawerTask = "";
+  let teamTimeline = [];
+  let teamTimelineRun = "";
+  let teamReplayIndex = -1;
+  let teamReplayTimer = 0;
+  let teamScreenshotSignature = "";
+  const teamScreenshotCache = new Map();
+  const teamShotPending = new Set();
+  let teamWorkbenchOpen = false;
+  let teamWorkbenchData = null;
+  let teamWbReplayTimer = 0;
+  let teamWbCursor = -1;
 
   const TEAM_EMBLEM = [
     "%::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::=#@",
@@ -882,6 +940,682 @@
     return (state.team || []).find((member) => member.id === id) || null;
   }
 
+  function shortDuration(secs) {
+    const value = Math.max(0, Math.round(secs || 0));
+    if (value < 60) return `${value}s`;
+    if (value < 3600) return `${Math.floor(value / 60)}m ${value % 60}s`;
+    return `${Math.floor(value / 3600)}h ${Math.floor((value % 3600) / 60)}m`;
+  }
+
+  function teamMemberForTask(task, used) {
+    const members = (state.team || []).filter(
+      (member) => member.description === `team: ${task.owner}`
+    );
+    members.sort((a, b) => (b.started || 0) - (a.started || 0));
+    const pick =
+      members.find(
+        (member) => member.status === "running" && !(used && used.has(member.id))
+      ) ||
+      members.find((member) => !(used && used.has(member.id))) ||
+      members[0] ||
+      null;
+    if (pick && used) used.add(pick.id);
+    return pick;
+  }
+
+  function truthy(value) {
+    return value === true || value === 1 || value === "1";
+  }
+
+  function stageEventFor(taskId) {
+    for (let i = teamActivity.length - 1; i >= 0; i -= 1) {
+      if (teamActivity[i].task_id === taskId) return teamActivity[i];
+    }
+    return null;
+  }
+
+  function stageEventPayload(event) {
+    if (!event) return {};
+    try {
+      return JSON.parse(event.payload || "{}");
+    } catch {
+      return {};
+    }
+  }
+
+  function stageEventSummary(event) {
+    const p = stageEventPayload(event);
+    if (event.kind === "task_started") {
+      return `started ${p.owner || "agent"}${p.title ? ` · ${p.title}` : ""}`;
+    }
+    if (event.kind === "task_finished") {
+      return `${p.status || "finished"}${p.failure ? ` · ${p.failure}` : ""}${
+        p.report ? ` · ${wbShort(p.report, 100)}` : ""
+      }`;
+    }
+    if (event.kind === "gate") {
+      return `${p.passed ? "PASS" : "FAIL"} · ${p.source || "gate"}${
+        p.command ? ` · ${p.command}` : ""
+      }${p.output ? ` · ${wbShort(p.output.split("\n")[0], 90)}` : ""}`;
+    }
+    if (event.kind === "verdict") {
+      return `${String(p.verdict || "").toUpperCase()} · ${p.reviewer || "reviewer"}${
+        p.findings ? ` · ${wbShort(p.findings, 100)}` : ""
+      }`;
+    }
+    if (event.kind === "artifact") {
+      const name = String(p.path || "").split(/[\\/]/).pop() || "artifact";
+      return `${p.kind || "artifact"} · ${name}`;
+    }
+    if (event.kind === "cost") {
+      return `${p.role || "agent"} · in ${p.input_tokens || 0} / out ${
+        p.output_tokens || 0
+      } tok`;
+    }
+    if (event.kind === "agent_round") {
+      return `round ${p.round || "?"} · ${p.prompt_tokens || 0}+${
+        p.completion_tokens || 0
+      } tok · ${p.tool_calls || 0} tool(s) · ${p.elapsed_secs || 0}s`;
+    }
+    if (event.kind === "tool_call") {
+      return `${p.tool || "tool"} ${p.target || ""}${p.ok ? "" : " · FAILED"} · ${
+        p.ms || 0
+      }ms`;
+    }
+    if (event.kind === "file_write") {
+      return `${p.path || "file"} · ${p.bytes || 0} B${p.test ? " · test" : ""}`;
+    }
+    if (event.kind === "run_finished") {
+      return `run finished: ${p.status || "?"}${p.last_error ? ` · ${wbShort(p.last_error, 90)}` : ""}`;
+    }
+    return `${event.actor || "harness"}${event.model ? ` · ${event.model}` : ""}`;
+  }
+
+  function stageTaskStatus(run, task) {
+    if (task.status !== "running") return task.status || "pending";
+    if (run.status === "paused") return "paused";
+    if (["stopped", "blocked", "failed", "done"].includes(run.status)) {
+      return "interrupted";
+    }
+    return "running";
+  }
+
+  function isTestFile(path) {
+    return /(^|[\\/])tests?[\\/]|(^|[\\/])test_[^\\/]*\.|_test\.(py|rs|go)$|\.(test|spec)\.(js|ts|jsx|tsx)$/i.test(
+      path || ""
+    );
+  }
+
+  function stageBit(label, value) {
+    const bit = document.createElement("span");
+    const b = document.createElement("b");
+    b.textContent = label;
+    bit.append(b, document.createTextNode(` ${value}`));
+    return bit;
+  }
+
+  function stageHeatEntries() {
+    const files = new Map();
+    const touch = (path, kind, bytes) => {
+      if (!path) return;
+      const key = path.replace(/\\/g, "/");
+      const entry =
+        files.get(key) || { path: key, writes: 0, reads: 0, bytes: 0, owned: false };
+      if (kind === "write") {
+        entry.writes += 1;
+        entry.bytes += bytes || 0;
+      } else if (kind === "read") {
+        entry.reads += 1;
+      } else if (kind === "owned") {
+        entry.owned = true;
+      }
+      files.set(key, entry);
+    };
+    for (const task of (state.teamRun && state.teamRun.tasks) || []) {
+      for (const file of task.files || []) touch(file, "owned", 0);
+    }
+    for (const event of teamActivity) {
+      if (event.kind === "file_write") {
+        const p = stageEventPayload(event);
+        touch(p.path, "write", p.bytes);
+      } else if (event.kind === "tool_call") {
+        const p = stageEventPayload(event);
+        if (["read", "read_file", "repo_map", "docs_read"].includes(p.tool) && p.target) {
+          touch(p.target, "read", 0);
+        }
+      }
+    }
+    return Array.from(files.values()).sort(
+      (a, b) =>
+        b.writes - a.writes ||
+        b.bytes - a.bytes ||
+        Number(b.owned) - Number(a.owned) ||
+        a.path.localeCompare(b.path)
+    );
+  }
+
+  function openTeamFileDiff(path) {
+    if (!teamFileDiff) return;
+    teamFileDiff.hidden = false;
+    teamFileDiff.open = true;
+    if (teamFileDiffTitle) teamFileDiffTitle.textContent = `Diff · ${path}`;
+    if (teamFileDiffBody) teamFileDiffBody.textContent = "loading…";
+    const id = state.teamRun ? state.teamRun.id : undefined;
+    ipc("team_file_diff", id ? { id, path } : { path })
+      .then((data) => {
+        if (teamFileDiffBody) teamFileDiffBody.textContent = data.diff || "(no diff)";
+      })
+      .catch((e) => {
+        if (teamFileDiffBody) teamFileDiffBody.textContent = String(e);
+      });
+  }
+
+  function renderStageHeatmap() {
+    if (!teamHeatmap) return;
+    teamHeatmap.replaceChildren();
+    const entries = stageHeatEntries();
+    if (teamHeatCount) teamHeatCount.textContent = `${entries.length} file(s)`;
+    if (!entries.length) {
+      const empty = document.createElement("span");
+      empty.className = "team-heat-file";
+      empty.textContent = "no file activity yet";
+      teamHeatmap.append(empty);
+      return;
+    }
+    for (const entry of entries) {
+      const test = isTestFile(entry.path);
+      const kind = test
+        ? "test"
+        : entry.writes
+          ? "write"
+          : entry.reads
+            ? "read"
+            : "owned";
+      const chip = document.createElement("button");
+      chip.className = "team-heat-file";
+      chip.dataset.kind = kind;
+      chip.textContent = `${entry.path}${entry.bytes ? ` · ${entry.bytes} B` : ""}`;
+      chip.title = `${entry.path}\nreads ${entry.reads} · writes ${entry.writes} · ${entry.bytes} B${
+        test ? "\ntest file" : ""
+      }`;
+      chip.addEventListener("click", () => openTeamFileDiff(entry.path));
+      teamHeatmap.append(chip);
+    }
+  }
+
+  function renderStageScreenshots() {
+    if (!teamScreenshotWall) return;
+    const shots = (teamScreenshots || []).filter((shot) => shot.exists);
+    if (teamShotSection) teamShotSection.hidden = !shots.length;
+    if (!shots.length) {
+      teamScreenshotWall.replaceChildren();
+      return;
+    }
+    if (teamShotCount) teamShotCount.textContent = `${shots.length} capture(s)`;
+    const signature = shots.map((shot) => shot.path).join("|");
+    if (signature !== teamScreenshotSignature) {
+      teamScreenshotSignature = signature;
+    }
+    teamScreenshotWall.replaceChildren();
+    for (const shot of shots) {
+      const cached = teamScreenshotCache.get(shot.path);
+      const button = document.createElement("button");
+      button.title = shot.path;
+      button.addEventListener("click", () =>
+        ipc("team_open", { path: shot.path }).catch(showError)
+      );
+      if (cached) {
+        const img = document.createElement("img");
+        img.src = cached;
+        img.alt = String(shot.path || "").split(/[\\/]/).pop() || "screenshot";
+        button.append(img);
+      } else {
+        const empty = document.createElement("span");
+        empty.className = "shot-empty";
+        empty.textContent = "loading…";
+        button.append(empty);
+        if (!teamShotPending.has(shot.path)) {
+          teamShotPending.add(shot.path);
+          ipc("team_screenshot", { path: shot.path })
+            .then((data) => {
+              teamScreenshotCache.set(
+                shot.path,
+                `data:${data.mime || "image/png"};base64,${data.data || ""}`
+              );
+              teamShotPending.delete(shot.path);
+              renderTeamStage();
+            })
+            .catch(() => {
+              teamShotPending.delete(shot.path);
+            });
+        }
+      }
+      teamScreenshotWall.append(button);
+    }
+  }
+
+  function renderStageGateConsole() {
+    if (!teamGateConsole || !teamGateConsoleBody) return;
+    const gateEvent = [...teamActivity]
+      .reverse()
+      .find((event) => event.kind === "gate");
+    const payload = gateEvent ? stageEventPayload(gateEvent) : null;
+    const run = state.teamRun || {};
+    const text = payload
+      ? `${payload.passed ? "PASS" : "FAIL"} · ${payload.source || "gate"} · ${
+          payload.command || "(no command)"
+        }\n\n${payload.output || ""}`
+      : run.gate || "";
+    teamGateConsole.hidden = !text;
+    if (!text) return;
+    teamGateConsoleBody.textContent = text;
+    const summary = teamGateConsole.querySelector("summary");
+    if (summary) {
+      summary.textContent = payload
+        ? `Gate · ${payload.passed ? "PASS" : "FAIL"} · ${payload.source || "gate"}`
+        : "Gate";
+    }
+  }
+
+  function stageTimelineSource() {
+    if (!teamTimeline.length) return teamActivity;
+    const known = new Set(teamTimeline.map((event) => event.id));
+    let added = false;
+    for (const event of teamActivity) {
+      if (!known.has(event.id)) {
+        teamTimeline.push(event);
+        known.add(event.id);
+        added = true;
+      }
+    }
+    if (added) teamTimeline.sort((a, b) => (a.id || 0) - (b.id || 0));
+    return teamTimeline;
+  }
+
+  function renderReplay() {
+    if (!teamReplay) return;
+    const source = stageTimelineSource();
+    const show = teamStageTraceOpen && source.length > 0;
+    teamReplay.hidden = !show;
+    if (!show) {
+      if (teamReplayTimer) {
+        clearInterval(teamReplayTimer);
+        teamReplayTimer = 0;
+      }
+      return;
+    }
+    if (teamReplayRange) {
+      teamReplayRange.max = String(Math.max(0, source.length - 1));
+      const index = teamReplayIndex >= 0 ? Math.min(teamReplayIndex, source.length - 1) : 0;
+      teamReplayRange.value = String(index);
+    }
+    if (teamReplayTime) {
+      const event = source[teamReplayIndex >= 0 ? teamReplayIndex : 0];
+      teamReplayTime.textContent = event?.ts
+        ? new Date(event.ts * 1000).toLocaleTimeString()
+        : `${source.length} event(s)`;
+    }
+    if (teamReplayDetail) {
+      const event = source[teamReplayIndex];
+      if (event) {
+        let body = "";
+        try {
+          body = JSON.stringify(JSON.parse(event.payload || "{}"), null, 2);
+        } catch {
+          body = event.payload || "";
+        }
+        teamReplayDetail.textContent = `${event.kind || "event"}${
+          event.task_id ? ` · ${event.task_id}` : ""
+        } · ${new Date((event.ts || 0) * 1000).toLocaleTimeString()}\n${body}`;
+      } else {
+        teamReplayDetail.textContent = "press play or drag the scrubber";
+      }
+    }
+    document.querySelectorAll(".team-stage-event[data-event-index]").forEach((row) => {
+      row.classList.toggle(
+        "is-current",
+        Number(row.dataset.eventIndex) === teamReplayIndex
+      );
+    });
+    if (teamReplayPlay) teamReplayPlay.textContent = teamReplayTimer ? "pause" : "play";
+  }
+
+  function loadTeamTimeline() {
+    const id = state.teamRun ? state.teamRun.id : undefined;
+    if (!id) return;
+    if (teamTimeline.length && teamTimelineRun === id) {
+      renderReplay();
+      return;
+    }
+    ipc("team_timeline", { id })
+      .then((data) => {
+        if (state.teamRun && state.teamRun.id !== data.run) return;
+        teamTimeline = data.events || [];
+        teamTimelineRun = data.run || id;
+        renderTeamStage();
+      })
+      .catch(() => {});
+  }
+
+  function setReplayIndex(index) {
+    const source = stageTimelineSource();
+    if (!source.length) return;
+    teamReplayIndex = Math.max(0, Math.min(source.length - 1, index));
+    renderReplay();
+  }
+
+  function toggleReplay() {
+    if (teamReplayTimer) {
+      clearInterval(teamReplayTimer);
+      teamReplayTimer = 0;
+      renderReplay();
+      return;
+    }
+    if (!teamTimeline.length) loadTeamTimeline();
+    const source = stageTimelineSource();
+    if (teamReplayIndex < 0 || teamReplayIndex >= source.length - 1) {
+      teamReplayIndex = 0;
+    }
+    teamReplayTimer = setInterval(() => {
+      const now = stageTimelineSource();
+      if (!now.length || teamReplayIndex >= now.length - 1) {
+        clearInterval(teamReplayTimer);
+        teamReplayTimer = 0;
+        renderReplay();
+        return;
+      }
+      teamReplayIndex += 1;
+      renderReplay();
+    }, 800);
+    renderReplay();
+  }
+
+  function renderTeamStage() {
+    if (!teamStage) return;
+    const run = state.teamRun;
+    const tasks = (run && run.tasks) || [];
+    const show = !!run && tasks.length > 0 && !teamStageHidden;
+    teamStage.hidden = !show;
+    if (teamCenter) teamCenter.classList.toggle("has-stage", show);
+    if (!show) {
+      if (teamDrawerTask) closeTeamTaskDrawer();
+      return;
+    }
+    if (teamCenterEmblem && !teamCenterEmblem.textContent) {
+      teamCenterEmblem.textContent = TEAM_EMBLEM;
+    }
+    const now = Math.floor(Date.now() / 1000);
+    const done = tasks.filter(
+      (task) => task.status === "done" || task.status === "skipped"
+    ).length;
+    const running = tasks.filter(
+      (task) => stageTaskStatus(run, task) === "running"
+    ).length;
+    const blocked = tasks.filter((task) => {
+      const status = stageTaskStatus(run, task);
+      return status === "blocked" || status === "failed";
+    }).length;
+    const interrupted = tasks.filter(
+      (task) => stageTaskStatus(run, task) === "interrupted"
+    ).length;
+    const members = state.team || [];
+    const tokens = members.reduce(
+      (sum, member) =>
+        sum + (member.prompt_tokens || 0) + (member.completion_tokens || 0),
+      0
+    );
+    if (teamStageSummary) {
+      teamStageSummary.textContent = `${run.status || "unknown"} · ${done}/${tasks.length} done · ${running} running${
+        blocked ? ` · ${blocked} blocked` : ""
+      }${interrupted ? ` · ${interrupted} interrupted` : ""} · ${tokens} tok · ${shortDuration(
+        now - (run.created || now)
+      )}`;
+    }
+    if (teamStageStrip) {
+      teamStageStrip.replaceChildren();
+      teamStageStrip.append(
+        stageBit("slots", run.max_parallel || 1),
+        stageBit("elapsed", shortDuration(now - (run.created || now)))
+      );
+      if (run.isolate_writers) teamStageStrip.append(stageBit("writers", "worktrees"));
+      if (run.plan_with_edge0) teamStageStrip.append(stageBit("planner", "Edge0"));
+      if (run.long_run) teamStageStrip.append(stageBit("budget", "long run"));
+      const gate = run.gate_pending
+        ? "pending"
+        : run.gate
+          ? (run.gate.split("\n")[0] || "").trim()
+          : "none";
+      teamStageStrip.append(stageBit("gate", gate));
+      if (run.last_error && run.status === "blocked") {
+        teamStageStrip.append(stageBit("blocked", wbShort(run.last_error, 120)));
+      }
+    }
+    if (teamStageCards) {
+      teamStageCards.replaceChildren();
+      const rank = (status) =>
+        status === "running"
+          ? 0
+          : status === "pending" || status === "ready"
+            ? 1
+            : status === "blocked" ||
+                status === "failed" ||
+                status === "paused" ||
+                status === "interrupted"
+              ? 2
+              : 3;
+      const ordered = tasks.slice().sort((a, b) => {
+        const byRank = rank(stageTaskStatus(run, a)) - rank(stageTaskStatus(run, b));
+        if (byRank !== 0) return byRank;
+        return (b.started || 0) - (a.started || 0);
+      });
+      const usedMembers = new Set();
+      for (const task of ordered) {
+        const status = stageTaskStatus(run, task);
+        const member = teamMemberForTask(task, usedMembers);
+        const event = stageEventFor(task.id);
+        const active = status === "running";
+        const started = task.started || (active ? now : 0);
+        const finished = task.finished || (active ? now : started);
+        const elapsed = Math.max(0, finished - started);
+        const budgetSecs = task.budget_secs || 0;
+        const memberTokens =
+          (member ? (member.prompt_tokens || 0) + (member.completion_tokens || 0) : 0);
+        const budgetTokens = task.budget_tokens || 0;
+        const timePct = budgetSecs ? Math.min(100, (elapsed / budgetSecs) * 100) : 0;
+        const tokenPct = budgetTokens
+          ? Math.min(100, (memberTokens / budgetTokens) * 100)
+          : 0;
+        const card = document.createElement("div");
+        card.className = "team-stage-card";
+        card.dataset.status = status;
+        card.title = `${task.id} · ${task.title}${task.failure ? ` · ${task.failure}` : ""}`;
+
+        const top = document.createElement("div");
+        top.className = "team-stage-top";
+        const chip = document.createElement("span");
+        chip.className = "team-stage-chip";
+        chip.textContent = status;
+        const title = document.createElement("span");
+        title.className = "team-stage-title";
+        title.textContent = `${task.phase || "task"} · ${task.title || task.id}`;
+        top.append(chip, title);
+
+        const who = document.createElement("div");
+        who.className = "team-stage-who";
+        who.textContent = `${task.owner || "agent"} · ${member?.agent || task.agent || "agent"}${
+          member?.model ? ` · ${member.model}` : ""
+        }${task.attempts ? ` · try ${task.attempts}` : ""}`;
+
+        const action = document.createElement("div");
+        action.className = "team-stage-action";
+        if (active) {
+          const rounds = member?.rounds || 0;
+          const payload = event ? stageEventPayload(event) : {};
+          if (event?.kind === "tool_call") {
+            action.textContent = `${payload.tool || "tool"} ${wbShort(
+              payload.target || "",
+              60
+            )} · ${shortDuration(elapsed)}`;
+          } else if (event?.kind === "file_write") {
+            action.textContent = `wrote ${wbShort(payload.path || "", 60)} · ${shortDuration(
+              elapsed
+            )}`;
+          } else if (event?.kind === "agent_round") {
+            action.textContent = `round ${payload.round || rounds || "?"} · ${
+              memberTokens || (payload.prompt_tokens || 0) + (payload.completion_tokens || 0)
+            } tok · ${shortDuration(elapsed)}`;
+          } else {
+            action.textContent = `${rounds ? `round ${rounds}` : "model turn"} · ${shortDuration(
+              elapsed
+            )}${memberTokens ? ` · ${memberTokens} tok` : ""}`;
+          }
+          action.dataset.state = "active";
+        } else if (status === "paused") {
+          action.textContent = "paused while this task was running";
+        } else if (status === "interrupted") {
+          action.textContent = "interrupted by run stop";
+        } else if (status === "pending" || status === "ready") {
+          const deps = (task.depends_on || []).filter(Boolean);
+          action.textContent = deps.length ? `waiting on ${deps.join(", ")}` : "queued";
+        } else if (status === "blocked" || status === "failed") {
+          action.textContent = `failure: ${task.failure || status}`;
+          action.dataset.state = "error";
+        } else {
+          action.textContent = `finished in ${shortDuration(elapsed)}`;
+        }
+
+        const last = document.createElement("div");
+        last.className = "team-stage-last";
+        const reportLine = String((member && member.report) || task.report || "")
+          .trim()
+          .split("\n")[0];
+        last.textContent = reportLine
+          ? wbShort(reportLine, 130)
+          : event
+            ? wbShort(stageEventSummary(event), 130)
+            : task.files?.length
+              ? `owns ${task.files.join(", ")}`
+              : "no activity yet";
+
+        const bar = document.createElement("div");
+        bar.className = "team-stage-bar";
+        const fill = document.createElement("span");
+        fill.style.width = `${Math.max(timePct, tokenPct)}%`;
+        bar.append(fill);
+
+        const files = document.createElement("div");
+        files.className = "team-stage-files";
+        for (const file of (task.files || []).slice(0, 4)) {
+          const tag = document.createElement("span");
+          tag.className = "team-stage-file";
+          tag.dataset.test = isTestFile(file) ? "1" : "0";
+          tag.textContent = file;
+          tag.title = file;
+          files.append(tag);
+        }
+
+        card.append(top, who, action, last, bar, files);
+        const notes = (run.task_steering || []).filter((note) => note.task === task.id);
+        if (notes.length) {
+          const count = document.createElement("div");
+          count.className = "team-stage-steer-count";
+          count.textContent = `${notes.length} targeted steer note(s) pending`;
+          card.append(count);
+        }
+        if (!["done", "skipped"].includes(status)) {
+          const steer = document.createElement("div");
+          steer.className = "team-stage-steer";
+          const input = document.createElement("input");
+          input.type = "text";
+          input.placeholder = "steer this agent…";
+          input.setAttribute("aria-label", `Steer ${task.owner}`);
+          const send = document.createElement("button");
+          send.className = "ghost";
+          send.textContent = "steer";
+          const submit = () => {
+            const text = input.value.trim();
+            if (!text) return;
+            send.disabled = true;
+            ipc("team_steer", { task: task.id, text })
+              .then(() => {
+                input.value = "";
+                setStatus("targeted steer queued", `${task.id} · ${task.title}`);
+                refreshTeam();
+              })
+              .catch(showError)
+              .finally(() => {
+                send.disabled = false;
+              });
+          };
+          send.addEventListener("click", (event) => {
+            event.stopPropagation();
+            submit();
+          });
+          input.addEventListener("click", (event) => event.stopPropagation());
+          input.addEventListener("keydown", (event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              event.stopPropagation();
+              submit();
+            }
+          });
+          steer.append(input, send);
+          card.append(steer);
+        }
+        card.addEventListener("click", () => {
+          openTeamTaskDrawer(task.id);
+          if (member) {
+            selectTeamMember(member.id);
+          } else {
+            setStatus("task focus", `${task.id} · ${task.title}`);
+          }
+        });
+        teamStageCards.append(card);
+      }
+    }
+    if (teamStageEvents) {
+      teamStageEvents.hidden = !teamStageTraceOpen;
+      if (teamStageTraceOpen) {
+        teamStageEvents.replaceChildren();
+        const source = stageTimelineSource();
+        const start = Math.max(0, source.length - 300);
+        const recent = source.slice(start);
+        if (!recent.length) {
+          const empty = document.createElement("div");
+          empty.className = "team-stage-event";
+          empty.textContent = "no typed activity yet; task events start with the next save";
+          teamStageEvents.append(empty);
+        }
+        recent.forEach((event, index) => {
+          const row = document.createElement("div");
+          row.className = "team-stage-event";
+          row.dataset.eventIndex = String(start + index);
+          const when = document.createElement("span");
+          when.textContent = event.ts
+            ? new Date(event.ts * 1000).toLocaleTimeString()
+            : "";
+          const kind = document.createElement("span");
+          kind.className = "ev-kind";
+          kind.textContent = event.kind || "event";
+          const body = document.createElement("span");
+          body.className = "ev-body";
+          body.textContent = stageEventSummary(event);
+          body.title = event.payload || "";
+          row.append(when, kind, body);
+          row.addEventListener("click", () => setReplayIndex(start + index));
+          teamStageEvents.append(row);
+        });
+      }
+    }
+    renderStageHeatmap();
+    renderStageScreenshots();
+    renderStageGateConsole();
+    if (teamStageTrace) {
+      teamStageTrace.textContent = teamStageTraceOpen ? "hide trace" : "trace";
+    }
+    renderReplay();
+  }
+
   const teamPage = document.querySelector('.page[data-page="team"]');
 
   function teamPageVisible() {
@@ -947,11 +1681,13 @@
   }
 
   function renderTeamRun() {
+    renderTeamStage();
     const run = state.teamRun;
     if (teamRun) teamRun.hidden = !run;
     if (teamTasks) teamTasks.hidden = !run || !(run.tasks || []).length;
     if (teamTaskList) teamTaskList.replaceChildren();
     if (!run) {
+      if (teamWorkbenchOpen) closeTeamWorkbench();
       if (teamSummary) teamSummary.hidden = true;
       if (teamRunStatus) teamRunStatus.textContent = "no run";
       if (teamTaskCount) teamTaskCount.textContent = "";
@@ -1003,9 +1739,11 @@
       }${run.running ? ` · ${run.running} running` : ""}`;
     }
     const tasks = run.tasks || [];
-    const current =
-      tasks.find((task) => task.status === "running") ||
-      tasks.find((task) => task.status === "pending");
+    const runActive = ["running", "planning", "paused"].includes(run.status);
+    const current = runActive
+      ? tasks.find((task) => task.status === "running") ||
+        tasks.find((task) => task.status === "pending")
+      : null;
     if (teamRunTask) {
       teamRunTask.textContent = current
         ? `current: ${current.phase} · ${current.owner} · ${current.title}`
@@ -1026,6 +1764,10 @@
       }
       if (run.last_error && run.status === "blocked") bits.push(run.last_error);
       teamRunGate.textContent = bits.filter(Boolean).join(" · ");
+    }
+    if (teamStageToggle) {
+      teamStageToggle.disabled = !run || !tasks.length;
+      teamStageToggle.textContent = teamStageHidden ? "stage" : "chat";
     }
     if (teamPause) teamPause.disabled = !run.can_pause;
     if (teamResume) teamResume.disabled = !run.can_resume;
@@ -1072,10 +1814,421 @@
     window.__ps.codeTeamChanged?.();
   }
 
+  function wbWhen(ts) {
+    if (!ts) return "";
+    try {
+      return new Date(ts * 1000).toLocaleTimeString();
+    } catch {
+      return "";
+    }
+  }
+
+  function wbShort(text, limit = 160) {
+    const clean = String(text || "").replace(/\s+/g, " ").trim();
+    return clean.length > limit ? `${clean.slice(0, limit)}…` : clean;
+  }
+
+  function wbButton(className, text, onClick) {
+    const row = document.createElement("button");
+    row.className = className;
+    row.textContent = text;
+    if (onClick) row.addEventListener("click", onClick);
+    return row;
+  }
+
+  function renderTeamWorkbench() {
+    if (!teamWorkbench) return;
+    teamWorkbench.hidden = !teamWorkbenchOpen;
+    if (!teamWorkbenchOpen) return;
+    const data = teamWorkbenchData;
+    if (!data) {
+      if (teamWbMetrics) teamWbMetrics.textContent = "loading…";
+      return;
+    }
+    const events = data.events || [];
+    const artifacts = data.artifacts || [];
+    const verdicts = data.verdicts || [];
+    const costs = data.costs || [];
+    const evals = data.evals || [];
+    const tokens = costs.reduce(
+      (sum, cost) => sum + (cost.input_tokens || 0) + (cost.output_tokens || 0),
+      0
+    );
+    if (teamWbMetrics) {
+      teamWbMetrics.textContent = `${events.length} events · ${artifacts.length} artifact(s) · ${verdicts.length} verdict(s) · ${tokens} tok · ${evals.length} eval(s)`;
+    }
+    if (teamWbEvents) {
+      teamWbEvents.replaceChildren();
+      if (!events.length) {
+        teamWbEvents.append(wbButton("team-wb-row", "no events yet; the next save starts the log"));
+      }
+      events.forEach((event, index) => {
+        const row = document.createElement("div");
+        row.className = "team-wb-row";
+        row.dataset.index = String(index);
+        const head = document.createElement("div");
+        const kind = document.createElement("span");
+        kind.className = "wb-kind";
+        kind.textContent = event.kind || "event";
+        head.append(kind);
+        const bits = [
+          event.task_id ? ` · ${event.task_id}` : "",
+          event.actor ? ` · ${event.actor}` : "",
+          event.model ? ` · ${event.model}` : "",
+          event.ts ? ` · ${wbWhen(event.ts)}` : "",
+        ];
+        head.append(document.createTextNode(bits.join("")));
+        const payload = document.createElement("div");
+        payload.className = "wb-meta";
+        payload.textContent = wbShort(event.payload, 220);
+        row.append(head, payload);
+        row.addEventListener("click", () => {
+          const pre = row.querySelector("pre");
+          if (pre) {
+            pre.remove();
+            return;
+          }
+          const detail = document.createElement("pre");
+          try {
+            detail.textContent = JSON.stringify(JSON.parse(event.payload), null, 2);
+          } catch {
+            detail.textContent = event.payload || "";
+          }
+          row.append(detail);
+        });
+        teamWbEvents.append(row);
+      });
+    }
+    if (teamWbArtifacts) {
+      teamWbArtifacts.replaceChildren();
+      if (!artifacts.length) {
+        teamWbArtifacts.append(wbButton("team-wb-row", "no artifacts yet"));
+      }
+      for (const artifact of artifacts) {
+        const name = String(artifact.path || "").split(/[\\/]/).pop() || artifact.path;
+        const row = wbButton(
+          "team-wb-row",
+          `${artifact.kind} · ${name} · ${Math.round((artifact.bytes || 0) / 1024)} KiB · ${String(
+            artifact.sha256 || ""
+          ).slice(0, 12)}`,
+          () => ipc("team_open", { path: artifact.path }).catch(showError)
+        );
+        row.title = artifact.path || "";
+        teamWbArtifacts.append(row);
+      }
+    }
+    if (teamWbVerdicts) {
+      teamWbVerdicts.replaceChildren();
+      if (!verdicts.length) {
+        teamWbVerdicts.append(wbButton("team-wb-row", "no verdict yet"));
+      }
+      for (const verdict of verdicts) {
+        const row = document.createElement("div");
+        row.className = "team-wb-row";
+        const head = document.createElement("div");
+        head.textContent = `${String(verdict.verdict || "").toUpperCase()} · ${
+          verdict.reviewer || "reviewer"
+        }${verdict.model ? ` · ${verdict.model}` : ""}${verdict.ts ? ` · ${wbWhen(verdict.ts)}` : ""}`;
+        const body = document.createElement("div");
+        body.className = "wb-meta";
+        body.textContent = wbShort(verdict.findings, 240);
+        row.append(head, body);
+        teamWbVerdicts.append(row);
+      }
+    }
+    if (teamWbCosts) {
+      teamWbCosts.replaceChildren();
+      if (!costs.length) {
+        teamWbCosts.append(wbButton("team-wb-row", "no cost rows yet"));
+      }
+      for (const cost of costs) {
+        const row = document.createElement("div");
+        row.className = "team-wb-row";
+        row.textContent = `${cost.task_id || "run"} · ${cost.role || "member"} · ${
+          cost.model || "model"
+        } · in ${cost.input_tokens || 0} / out ${cost.output_tokens || 0} · $${
+          Number(cost.usd || 0).toFixed(4)
+        }`;
+        teamWbCosts.append(row);
+      }
+    }
+    if (teamWbGates) {
+      teamWbGates.replaceChildren();
+      const gates = events.filter((event) => event.kind === "gate");
+      if (!gates.length) {
+        teamWbGates.append(wbButton("team-wb-row", "no gate has run yet"));
+      }
+      for (const gate of gates) {
+        let payload = {};
+        try {
+          payload = JSON.parse(gate.payload || "{}");
+        } catch {}
+        const row = document.createElement("div");
+        row.className = "team-wb-row";
+        const head = document.createElement("div");
+        head.textContent = `${payload.passed ? "PASS" : "FAIL"} · ${
+          payload.source || "gate"
+        } · ${payload.command || "(no command)"}`;
+        const body = document.createElement("div");
+        body.className = "wb-meta";
+        body.textContent = wbShort(payload.output || gate.payload, 220);
+        row.append(head, body);
+        teamWbGates.append(row);
+      }
+    }
+    if (teamWbDiff) {
+      teamWbDiff.textContent = data.diff || "(no diff recorded)";
+    }
+    if (teamWbShots) {
+      teamWbShots.replaceChildren();
+      for (const shot of data.screenshots || []) {
+        const name = String(shot.path || "").split(/[\\/]/).pop() || shot.path;
+        teamWbShots.append(
+          wbButton(`ghost${shot.exists ? "" : " danger"}`, name, () =>
+            ipc("team_open", { path: shot.path }).catch(showError)
+          )
+        );
+      }
+    }
+  }
+
+  function loadTeamWorkbench() {
+    const id = state.teamRun ? state.teamRun.id : undefined;
+    return ipc("team_workbench", id ? { id } : {})
+      .then((data) => {
+        teamWorkbenchData = data;
+        renderTeamWorkbench();
+      })
+      .catch((e) => {
+        if (teamWbMetrics) teamWbMetrics.textContent = String(e);
+      });
+  }
+
+  function openTeamWorkbench() {
+    teamWorkbenchOpen = true;
+    renderTeamWorkbench();
+    loadTeamWorkbench();
+  }
+
+  function closeTeamWorkbench() {
+    teamWorkbenchOpen = false;
+    teamWorkbenchData = null;
+    if (teamWbReplayTimer) {
+      clearInterval(teamWbReplayTimer);
+      teamWbReplayTimer = 0;
+    }
+    teamWbCursor = -1;
+    renderTeamWorkbench();
+  }
+
+  function replayTeamWorkbench() {
+    if (!teamWorkbenchOpen) openTeamWorkbench();
+    if (!teamWbEvents) return;
+    if (teamWbReplayTimer) {
+      clearInterval(teamWbReplayTimer);
+      teamWbReplayTimer = 0;
+    }
+    const rows = Array.from(teamWbEvents.children);
+    if (!rows.length) return;
+    teamWbCursor = -1;
+    teamWbReplayTimer = setInterval(() => {
+      rows.forEach((row) => row.classList.remove("is-current"));
+      teamWbCursor += 1;
+      if (teamWbCursor >= rows.length) {
+        clearInterval(teamWbReplayTimer);
+        teamWbReplayTimer = 0;
+        teamWbCursor = -1;
+        return;
+      }
+      const row = rows[teamWbCursor];
+      row.classList.add("is-current");
+      if (!row.querySelector("pre")) row.click();
+      row.scrollIntoView({ block: "nearest" });
+    }, 700);
+  }
+
+  function exportTeamWorkbench() {
+    const id = state.teamRun ? state.teamRun.id : undefined;
+    ipc("team_workbench_export", id ? { id } : {})
+      .then((data) => {
+        setStatus("workbench exported", data.path || "");
+        if (data.path) ipc("team_open", { path: data.path }).catch(() => {});
+      })
+      .catch(showError);
+  }
+
+  function closeTeamTaskDrawer() {
+    teamDrawerTask = "";
+    if (teamDrawer) teamDrawer.hidden = true;
+    for (const el of [teamDrawerPrompt, teamDrawerReport, teamDrawerTools, teamDrawerDiff, teamDrawerGate, teamDrawerEvidence, teamDrawerShots]) {
+      if (el) el.replaceChildren();
+    }
+    if (teamDrawerTitle) teamDrawerTitle.textContent = "";
+  }
+
+  function drawerEventRow(event) {
+    const p = stageEventPayload(event);
+    const row = document.createElement("div");
+    row.className = "team-drawer-tool";
+    const head = document.createElement("div");
+    head.className = "td-head";
+    const kind = document.createElement("span");
+    kind.className = "td-kind";
+    const target = document.createElement("span");
+    target.className = "td-target";
+    const outcome = document.createElement("span");
+    outcome.className = "td-ok";
+    let detail = "";
+    if (event.kind === "agent_round") {
+      kind.textContent = "round";
+      target.textContent = `round ${p.round || "?"}${p.model ? ` · ${p.model}` : ""}`;
+      outcome.textContent = `${p.prompt_tokens || 0}+${p.completion_tokens || 0} tok · ${
+        p.elapsed_secs || 0
+      }s`;
+      detail = JSON.stringify(p, null, 2);
+    } else if (event.kind === "tool_call") {
+      kind.textContent = "tool";
+      target.textContent = `${p.tool || "tool"} ${p.target || ""}`.trim();
+      outcome.textContent = `${p.ok ? "ok" : "fail"} · ${p.ms || 0}ms`;
+      outcome.dataset.ok = p.ok ? "1" : "0";
+      detail = p.result || "";
+    } else if (event.kind === "file_write") {
+      kind.textContent = "write";
+      target.textContent = p.path || "file";
+      outcome.textContent = `${p.bytes || 0} B${p.test ? " · test" : ""}`;
+      detail = JSON.stringify(p, null, 2);
+    } else {
+      kind.textContent = event.kind || "event";
+      target.textContent = stageEventSummary(event);
+      detail = event.payload || "";
+    }
+    if (event.ts) {
+      target.title = `${new Date(event.ts * 1000).toLocaleTimeString()} · ${target.textContent}`;
+    }
+    head.append(kind, target, outcome);
+    row.append(head);
+    if (detail) {
+      row.addEventListener("click", () => {
+        const open = row.querySelector("pre");
+        if (open) {
+          open.remove();
+          return;
+        }
+        const pre = document.createElement("pre");
+        pre.textContent = detail;
+        row.append(pre);
+      });
+    }
+    return row;
+  }
+
+  function renderTeamTaskDrawer(data) {
+    if (!teamDrawer || !data) return;
+    const task = data.task || {};
+    if (teamDrawerTitle) {
+      teamDrawerTitle.textContent = `${task.id || ""} · ${task.phase || "task"} · ${
+        task.title || ""
+      } · ${task.status || ""}`;
+    }
+    if (teamDrawerPrompt) {
+      teamDrawerPrompt.textContent = data.prompt || task.prompt || "(no prompt recorded)";
+    }
+    if (teamDrawerReport) {
+      teamDrawerReport.textContent = task.report || task.evidence?.join("\n") || "(no report yet)";
+    }
+    if (teamDrawerTools) {
+      teamDrawerTools.replaceChildren();
+      const events = (data.events || []).filter((event) =>
+        ["agent_round", "tool_call", "file_write"].includes(event.kind)
+      );
+      if (!events.length) {
+        const empty = document.createElement("div");
+        empty.className = "team-drawer-tool";
+        empty.textContent =
+          "no tool events yet; new runs record rounds and tool calls, imported runs do not";
+        teamDrawerTools.append(empty);
+      }
+      for (const event of events) teamDrawerTools.append(drawerEventRow(event));
+    }
+    if (teamDrawerDiff) {
+      teamDrawerDiff.textContent = data.diff || "(no diff recorded)";
+    }
+    if (teamDrawerGate) {
+      teamDrawerGate.textContent = data.gate || "(no gate configured)";
+    }
+    if (teamDrawerEvidence) {
+      teamDrawerEvidence.replaceChildren();
+      for (const entry of data.evidence || []) {
+        const row = document.createElement("div");
+        row.className = "team-drawer-tool";
+        row.textContent = entry;
+        teamDrawerEvidence.append(row);
+      }
+      for (const artifact of data.artifacts || []) {
+        const name = String(artifact.path || "").split(/[\\/]/).pop() || artifact.path;
+        teamDrawerEvidence.append(
+          wbButton(
+            "ghost",
+            `${artifact.kind || "artifact"} · ${name} · ${Math.round(
+              (artifact.bytes || 0) / 1024
+            )} KiB`,
+            () => ipc("team_open", { path: artifact.path }).catch(showError)
+          )
+        );
+      }
+      if (!teamDrawerEvidence.children.length) {
+        const empty = document.createElement("div");
+        empty.className = "team-drawer-tool";
+        empty.textContent = "no evidence bundle yet";
+        teamDrawerEvidence.append(empty);
+      }
+    }
+    if (teamDrawerShots) {
+      teamDrawerShots.replaceChildren();
+      for (const shot of data.screenshots || []) {
+        const name = String(shot.path || "").split(/[\\/]/).pop() || shot.path;
+        teamDrawerShots.append(
+          wbButton(`ghost${shot.exists ? "" : " danger"}`, name, () =>
+            ipc("team_open", { path: shot.path }).catch(showError)
+          )
+        );
+      }
+      if (!teamDrawerShots.children.length) {
+        const empty = document.createElement("div");
+        empty.className = "team-drawer-tool";
+        empty.textContent = "no screenshots";
+        teamDrawerShots.append(empty);
+      }
+    }
+  }
+
+  function openTeamTaskDrawer(taskId) {
+    if (!teamDrawer || !taskId) return;
+    teamDrawerTask = taskId;
+    teamDrawer.hidden = false;
+    if (teamDrawerTitle) teamDrawerTitle.textContent = `${taskId} · loading…`;
+    const id = state.teamRun ? state.teamRun.id : undefined;
+    ipc("team_task_detail", id ? { id, task: taskId } : { task: taskId })
+      .then((data) => {
+        if (teamDrawerTask !== taskId) return;
+        renderTeamTaskDrawer(data);
+      })
+      .catch((e) => {
+        if (teamDrawerTitle) teamDrawerTitle.textContent = `${taskId} · ${String(e)}`;
+      });
+  }
+
   function refreshTeamRun() {
     return ipc("team_status")
       .then((data) => {
         state.teamRun = data.run || null;
+        teamActivity = Array.isArray(data.activity) ? data.activity : [];
+        teamScreenshots = Array.isArray(data.screenshots) ? data.screenshots : [];
+        if (state.teamRun && teamTimelineRun !== state.teamRun.id) {
+          teamTimeline = [];
+          teamTimelineRun = state.teamRun.id;
+          teamReplayIndex = -1;
+        }
         if (data.team || data.run) state.teamChat = true;
         renderTeamRun();
         renderTeamChrome();
@@ -1103,6 +2256,9 @@
     ipc("team_start", { goal, preset, isolate, edge_plan: edgePlan, long_run: longRun, debate })
       .then((d) => {
         state.teamRun = d.run || null;
+        teamStageHidden = false;
+        teamStageTraceOpen = false;
+        closeTeamWorkbench();
         state.teamChat = true;
         state.entries = d.entries || [];
         if (d.chat_id) state.chatId = d.chat_id;
@@ -1151,6 +2307,7 @@
   function refreshTeam() {
     if (!teamPageVisible()) return;
     refreshTeamRun();
+    if (teamWorkbenchOpen) loadTeamWorkbench();
     ipc("subagents")
       .then((data) => {
         const members = data.children || [];
@@ -1165,6 +2322,7 @@
           renderTeam();
           renderTeamBoard();
         }
+        renderTeamStage();
         renderTeamChrome();
       })
       .catch(() => {});
@@ -1278,6 +2436,34 @@
   }
 
   $("#team-refresh")?.addEventListener("click", refreshTeam);
+  $("#team-stage-trace")?.addEventListener("click", () => {
+    teamStageTraceOpen = !teamStageTraceOpen;
+    if (teamStageTraceOpen) {
+      teamReplayIndex = -1;
+      loadTeamTimeline();
+    }
+    renderTeamStage();
+  });
+  $("#team-stage-toggle")?.addEventListener("click", () => {
+    teamStageHidden = !teamStageHidden;
+    renderTeamRun();
+  });
+  $("#team-drawer-close")?.addEventListener("click", closeTeamTaskDrawer);
+  teamReplayRange?.addEventListener("input", () => {
+    setReplayIndex(Number(teamReplayRange.value || 0));
+  });
+  teamReplayPlay?.addEventListener("click", toggleReplay);
+  $("#team-workbench-toggle")?.addEventListener("click", () => {
+    if (teamWorkbenchOpen) {
+      closeTeamWorkbench();
+    } else {
+      openTeamWorkbench();
+    }
+  });
+  $("#team-wb-close")?.addEventListener("click", closeTeamWorkbench);
+  $("#team-wb-refresh")?.addEventListener("click", loadTeamWorkbench);
+  $("#team-wb-replay")?.addEventListener("click", replayTeamWorkbench);
+  $("#team-wb-export")?.addEventListener("click", exportTeamWorkbench);
   $("#team-cancel")?.addEventListener("click", () => {
     if (!teamMemberId) return;
     ipc("subagent_cancel", { id: teamMemberId })
@@ -1317,6 +2503,9 @@
         state.entries = d.entries || [];
         state.teamRun = null;
         state.teamChat = false;
+        teamStageHidden = false;
+        teamStageTraceOpen = false;
+        closeTeamWorkbench();
         draft.value = "";
         setPending(null);
         setGenerating(false);
@@ -4328,6 +5517,209 @@
     paintFileActive();
   }
 
+  // ------------------------------------------------ modes + primary agents
+  // Build/Plan are a mode on top of the current primary agent, matching the
+  // common shape of OpenCode, Claude Code and Codex without adding any text to
+  // the model prompt. Agent bodies stay server-side and load only when used.
+  function primaryAgentEntries() {
+    return (Array.isArray(state.customAgents) ? state.customAgents : []).filter(
+      (agent) =>
+        agent &&
+        agent.id &&
+        !agent.hidden &&
+        (agent.mode === "primary" || agent.mode === "all")
+    );
+  }
+
+  function agentEntries() {
+    const entries = [
+      {
+        id: "build",
+        label: "Build",
+        kind: "build",
+        detail: "edit files and run tools",
+      },
+      {
+        id: "plan",
+        label: "Plan",
+        kind: "plan",
+        detail: state.code ? "read-only planning" : "requires code mode",
+        disabled: !state.code,
+        title: state.code ? "Inspect and plan without writing" : "Enable code mode first",
+      },
+    ];
+    for (const agent of primaryAgentEntries()) {
+      const detail = agent.description || "primary agent";
+      entries.push({
+        id: agent.id,
+        label: agent.id,
+        kind: "agent",
+        detail,
+        disabled: !state.code,
+        title: [
+          agent.description || "",
+          agent.model ? `model: ${agent.model}` : "",
+          agent.permission_mode ? `permissions: ${agent.permission_mode}` : "",
+          state.code ? "" : "Enable code mode first",
+        ]
+          .filter(Boolean)
+          .join("\n"),
+      });
+    }
+    return entries;
+  }
+
+  function activeAgentId() {
+    if (state.plan) return "plan";
+    return state.currentAgent || "build";
+  }
+
+  function renderAgentPicker() {
+    const button = $("#agent-picker");
+    const menu = $("#agent-menu");
+    if (!button || !menu) return;
+    const entries = agentEntries();
+    const activeId = activeAgentId();
+    const active = entries.find((entry) => entry.id === activeId);
+    const label = $("#agent-picker-label");
+    if (label) {
+      label.textContent =
+        state.plan && state.currentAgent && state.currentAgent !== "build"
+          ? `Plan · ${state.currentAgent}`
+          : active
+            ? active.label
+            : state.currentAgent || "Build";
+    }
+    button.classList.toggle("is-plan", !!state.plan);
+    button.classList.toggle(
+      "is-agent",
+      !state.plan && !!state.currentAgent && state.currentAgent !== "build"
+    );
+    button.setAttribute("aria-expanded", menu.hidden ? "false" : "true");
+    button.title = state.plan
+      ? "Plan mode: read-only. Shift+Tab switches mode."
+      : "Switch mode or primary agent (Shift+Tab)";
+
+    menu.replaceChildren();
+    const groups = [
+      {
+        title: "mode",
+        items: entries.filter((entry) => entry.kind === "build" || entry.kind === "plan"),
+      },
+      {
+        title: "agents",
+        items: entries.filter((entry) => entry.kind === "agent"),
+      },
+    ];
+    for (const group of groups) {
+      if (!group.items.length) continue;
+      const head = document.createElement("div");
+      head.className = "agent-menu-head";
+      head.textContent = group.title;
+      menu.append(head);
+      for (const entry of group.items) {
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className =
+          "agent-item" +
+          (entry.id === activeId ? " is-active" : "") +
+          (entry.kind === "plan" ? " is-plan" : "");
+        item.disabled = !!entry.disabled;
+        item.setAttribute("role", "option");
+        item.setAttribute("aria-selected", entry.id === activeId ? "true" : "false");
+        if (entry.title) item.title = entry.title;
+        const name = document.createElement("span");
+        name.className = "agent-item-label";
+        name.textContent = entry.label;
+        const detail = document.createElement("span");
+        detail.className = "agent-item-detail";
+        detail.textContent = entry.detail;
+        item.append(name, detail);
+        item.addEventListener("click", () => chooseAgentEntry(entry));
+        menu.append(item);
+      }
+    }
+  }
+
+  function closeAgentMenu() {
+    const menu = $("#agent-menu");
+    if (!menu) return;
+    menu.hidden = true;
+    $("#agent-picker")?.setAttribute("aria-expanded", "false");
+  }
+
+  function toggleAgentMenu() {
+    const menu = $("#agent-menu");
+    if (!menu) return;
+    if (!menu.hidden) {
+      closeAgentMenu();
+      return;
+    }
+    renderAgentPicker();
+    menu.hidden = false;
+    $("#agent-picker")?.setAttribute("aria-expanded", "true");
+  }
+
+  async function chooseAgentEntry(entry) {
+    if (!entry) return;
+    closeAgentMenu();
+    if (entry.disabled) {
+      flashComposerHint(
+        entry.kind === "plan"
+          ? "Enable code mode to use Plan."
+          : "Enable code mode to switch agents."
+      );
+      return;
+    }
+    if (entry.id === activeAgentId()) return;
+    try {
+      if (entry.kind === "plan") {
+        const d = await ipc("set_plan", { on: true });
+        state.plan = !!d.plan;
+        setStatus("planning phase", "read-only inspection");
+      } else {
+        if (state.plan) {
+          const d = await ipc("set_plan", { on: false });
+          state.plan = !!d.plan;
+        }
+        if (entry.kind === "build") {
+          if (state.currentAgent !== "build") {
+            const d = await ipc("set_agent", { id: "build" });
+            state.currentAgent = d.current_agent || "build";
+            setStatus(d.status, d.detail);
+          } else {
+            setStatus("editing phase", "");
+          }
+        } else {
+          const d = await ipc("set_agent", { id: entry.id });
+          state.currentAgent = d.current_agent || entry.id;
+          setStatus(d.status, d.detail);
+        }
+      }
+      renderAgentPicker();
+      updateHint();
+    } catch (e) {
+      showError(e);
+      renderAgentPicker();
+    }
+  }
+
+  function cycleAgent() {
+    if (!state.code) {
+      flashComposerHint("Enable code mode to switch between Build, Plan and agents.");
+      return;
+    }
+    const entries = agentEntries().filter((entry) => !entry.disabled);
+    if (entries.length < 2) {
+      flashComposerHint("Only Build is available in this project.");
+      return;
+    }
+    const activeId = activeAgentId();
+    const index = entries.findIndex((entry) => entry.id === activeId);
+    const next = entries[(index + 1) % entries.length] || entries[0];
+    chooseAgentEntry(next);
+  }
+
   function flashComposerHint(text) {
     $("#hint").textContent = text;
   }
@@ -4363,6 +5755,7 @@
         .then((d) => {
           state.plan = !!d.plan;
           setStatus(state.plan ? "planning phase" : "editing phase", state.plan ? "read-only inspection" : "");
+          renderAgentPicker();
           updateHint();
         })
         .catch(showError);
@@ -4391,6 +5784,7 @@
         .then((d) => {
           state.currentAgent = d.current_agent || "build";
           setStatus(d.status, d.detail);
+          renderAgentPicker();
           updateHint();
         })
         .catch(showError);
@@ -4485,12 +5879,11 @@
       hint = state.modelName;
     } else if (state.plan && state.code) {
       const repo = String(state.workspace || "").split(/[\\/]/).filter(Boolean).pop() || "workspace";
-      hint = `plan | ${repo} | read-only | / commands`;
+      hint = `plan | ${repo} | read-only | shift+tab mode | / commands`;
     } else if (state.code) {
       const repo = String(state.workspace || "").split(/[\\/]/).filter(Boolean).pop() || "workspace";
       const think = state.think ? "think on" : "think off";
-      const agent = state.currentAgent && state.currentAgent !== "build" ? ` | agent ${state.currentAgent}` : "";
-      hint = `code | ${repo} | ${think}${agent} | research | @file pins a file | / commands`;
+      hint = `code | ${repo} | ${think} | shift+tab mode | / commands`;
     } else {
       hint = state.vision
         ? "Ask anything, drop an image, or type / for commands."
@@ -4513,6 +5906,11 @@
   });
 
   draft.addEventListener("keydown", (e) => {
+    if (e.key === "Tab" && e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      cycleAgent();
+      return;
+    }
     if (fileOpen) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
@@ -4720,6 +6118,19 @@
     ipc("clear_image").then(() => setPending(null)).catch(showError);
   });
 
+  $("#agent-picker").addEventListener("click", (event) => {
+    event.stopPropagation();
+    toggleAgentMenu();
+  });
+
+  addEventListener("click", (event) => {
+    const menu = $("#agent-menu");
+    const picker = $("#agent-picker");
+    if (!menu || menu.hidden) return;
+    if (menu.contains(event.target) || picker?.contains(event.target)) return;
+    closeAgentMenu();
+  });
+
   $("#web").addEventListener("click", (e) => {
     state.web = !state.web;
     e.currentTarget.classList.toggle("is-on", state.web);
@@ -4767,6 +6178,7 @@
         state.workspaceLoaded = false;
         window.__ps.codeWorkspaceReset?.();
         if (state.code) loadWorkspaceFiles();
+        renderAgentPicker();
         updateHint();
         if (!state.code) setStatus("code mode off", "");
         else setStatus("code mode on", `workspace: ${state.workspace}`);
@@ -5684,6 +7096,7 @@
     state.web = !!d.web;
     state.mcp = !!(d.permissions && d.permissions.mcp === "allow");
     state.code = !!(d.settings && d.settings.code);
+    state.plan = !!d.plan && state.code;
     state.think = !!(d.settings && d.settings.code_think);
     state.workspace = d.workspace || (d.settings && d.settings.workspace) || "";
     state.project = d.project || "";
@@ -5717,6 +7130,7 @@
     renderTranscript(d.entries);
     renderTeamChat();
     renderTeamChrome();
+    renderAgentPicker();
     updateHint();
     const initial = location.hash.replace(/^#/, "");
     activate(state.teamChat ? "team" : labels[initial] ? initial : "chat");
@@ -5741,6 +7155,10 @@
 
   // F5 reloads from disk in debug builds, so a CSS/JS edit is F5, not a build.
   addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("#agent-menu").hidden) {
+      closeAgentMenu();
+      return;
+    }
     if (e.key === "Escape" && !$("#workspace-modal").hidden) {
       closeWorkspaceModal();
       return;

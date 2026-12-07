@@ -5,9 +5,9 @@
 snapshot is `C:\Users\magnu\Documents\Default Project\portside-public`. It does
 not cover The Quiet Reach, Blender, or any game asset work.
 
-Updated 2026-12-05 for **v0.18.0**: the Code tab viewer/editor, changes and
-diff review, live team ownership, mobile adapter fixes, and the closed
-context-engine hidden gaps.
+Updated 2026-12-07 for **v0.19.0**: Team Mission Control, the SQLite team store
+and completion gates, composer Plan/Build modes, and the long-run reliability
+fixes.
 
 Portside is a local Windows client for local models: one small Rust binary and
 the WebView2 runtime Windows already has. It is a coding console with reviewable
@@ -16,17 +16,41 @@ tools, not an IDE.
 ## Current release
 
 - Public repo: `https://github.com/bradl3y21/portside`
-- Latest release: **v0.18.0** —
-  `https://github.com/bradl3y21/portside/releases/tag/v0.18.0`
-- Installer: `dist\PortsideSetup.exe`, **5,547,762 bytes**,
-  SHA-256 `05BEB87804A6866F2BD780A6B89119C35382B990F2A31A736D3665677AE838E9`
-- Public commit: `7bee4c1`; public tag: `v0.18.0`.
-- `cargo test`: **346 passed, 5 ignored, 0 failed**.
-- Binary: **15,291,904 bytes (14.58 MiB)** of a **30 MB** budget.
+- Latest release: **v0.19.0** —
+  `https://github.com/bradl3y21/portside/releases/tag/v0.19.0`
+- Installer: `dist\PortsideSetup.exe`, **6,148,776 bytes**,
+  SHA-256 `2A579FD943A40C9948AA971EC315F022F87F9487A1AB28993A6D3C73BA5850A5`
+- Public commit: `PENDING`; public tag: `v0.19.0`.
+- `cargo test`: **388 passed, 6 ignored, 0 failed**.
+- Binary: **16,896,000 bytes (16.11 MiB)** of a **30 MB** budget.
 - Context engine: public **31/31**, hidden **16/16**, locked tests unchanged
   (fixture commit `473c980`). See `docs/DURABILITY.md`.
-- Team eval: routes rerun **PASS**; port still **FAIL** on the whitespace-only
-  hidden case (baseline also fails). See `docs/TEAM-EVAL.md`.
+- Team eval: **32 cases, pass@1 100%, fake-done 0%**, evidence-complete 100%.
+  See `docs/TEAM-EVAL-BASELINE.md`.
+
+## What changed in v0.19.0
+
+- **Team Mission Control.** The Team tab now has a live stage over the emblem:
+  task cards with owner/model/attempt, live tokens, budgets and owned files; a
+  run strip; typed-event trace; a task drawer with rounds, tools, prompt,
+  report, diff, gate and evidence; a files heat map, screenshot wall, gate
+  console, replay scrubber and per-task steering.
+- **Team durability and gates.** `team.db` (SQLite) sits beside the JSON runs
+  and is preferred on load: runs, tasks, append-only events, artifacts,
+  verdicts, costs, evals and one writer lease. Incomplete reports, oversized
+  writer scopes, missing research citations and unrun gates can no longer pass.
+  Typed events, content-addressed artifacts, cost rows, guarded GUI mutations
+  and a 32-case harness eval baseline are recorded.
+- **Composer modes.** The normal-chat composer has a Build/Plan picker that
+  also lists project primary agents. `Shift+Tab` cycles them; Plan is
+  read-only and requires code mode; choosing Build or an agent clears Plan.
+  The picker is chrome only and adds nothing to the prompt.
+- **Reliability.** Subagents compact at 70% of the live slot; explicit Resume
+  retries harness-side blocks; a mechanical build and UI smoke gate runs before
+  a passing review; new chats stay in the open project; the last finished team
+  run only attaches to a team chat.
+- **Edge0 and CLI.** Edge0 overrides also apply to the vision launch template,
+  and `team-eval` runs the deterministic 32-case harness without a model.
 
 ## What changed in v0.18.0
 
@@ -68,6 +92,75 @@ tools, not an IDE.
   hidden cases; `port` still fails the same whitespace-only `int("  ")` case.
   The result is recorded in `tools/team_eval_routes_port.json` and
   `docs/TEAM-EVAL.md`; the hidden tests were not weakened.
+
+## Team reliability fixes (2026-12-05, after v0.18.0)
+
+- **Subagent compaction.** `run_subagent` now compacts its stored history when
+  the estimated prompt reaches **70% of the live per-slot context**, read from
+  the server's `/props`. A 227-message writer had reached 52,054 tokens against
+  a 51,200-token slot and failed with HTTP 400 after it had already written the
+  product; a child now summarizes older turns with the v3 fitter (tool groups
+  kept) instead of overflowing.
+- **A verifying retry is not a failed retry.** In a shared workspace, if the
+  previous attempt already wrote the owned files and the retry verifies them
+  without editing, the task is skipped as complete. `no_patch` still fails a
+  first attempt that changed nothing.
+- **Resume retries harness-side blocks.** An explicit Resume gives tasks
+  blocked by `no_patch`, context/`subagent_failed`, budget, tool-loop or
+  empty-report failures one fresh attempt, with a prompt note to verify rather
+  than rewrite. `test_integrity` and `patch_conflict` stay blocked.
+- **Resume finds a blocked run from any chat.** The fallback only considered
+  running/paused runs, so a blocked run was invisible unless its chat was open.
+  `team::resumable` now includes blocked runs.
+- **Mechanical build + UI smoke gate.** Before a passing review can complete a
+  run, the host detects a `.sln`, WPF `.csproj`, `Cargo.toml` or `package.json`
+  build and runs it, then runs `tools/ui-smoke.ps1` when the project provides
+  one. A failure becomes a synthetic `VERDICT: FAIL` with a fix task. This
+  closes a false PASS where the reviewer accepted a non-compiling WPF app, and
+  a runtime crash on Settings/Add URL. Four detection tests were added; the
+  client was rebuilt.
+- **New chat stays in the open project.** `new_chat` used to jump to the
+  default project, so "+ new team" in `portside-notes` silently switched back
+  to `Portside` and started the run in the wrong workspace. The default-project
+  switch is gone.
+- **The last finished team run only attaches to a team chat.** `team_status`
+  fell back to the newest run for any chat, so "+ new team" immediately
+  reattached the done run and hid the start form. The fallback now requires the
+  current chat to be a team chat.
+- `cargo test`: **350 passed, 5 ignored, 0 failed** (two new tests). Binary
+  **15,293,952 bytes**.
+
+## Qwen4-35B-A3B (installed, not the team model)
+
+- Installed at `%USERPROFILE%\models\Qwen4-35B-A3B-GGUF\UD-Q4_K_M\`: 22.04 GiB
+  main + 10.73 GiB n-gram table, SHA-256 verified against the HF LFS objects.
+  Native context is **1,048,576** tokens.
+- The MoE-Tier engine needed one tokenizer alias: `qwen4` now maps to the
+  existing `QWEN35` pre-tokenizer with `ignore_merges` (upstream parity) in
+  `moe-tier-mixed\vendor\llama.cpp\src\llama-vocab.cpp`; `llama.dll` was
+  rebuilt. The old engine is kept at `build-mixed\bin.bak-before-qwen4`.
+- Q4 does not fit a 16 GB RTX 5080: **19.3 GiB of the 22 GiB is expert
+  weights**. All-CPU experts decode at ~20 tok/s. `server::plan_expert_offload`
+  now splits expert layers between GPU and CPU, giving **~42.5 tok/s at 102k
+  context** with 8-13 expert layers on GPU. More cache was slower; MTP
+  speculative decoding helped all-CPU (20 -> 33) but hurt partial offload.
+- 80 tok/s is not reachable with Q4 on 16 GB; that needs a 24 GB card or a
+  smaller quant. Tiel remains the team model at 90-140 tok/s. Tiel and
+  Edge0-145B both have vision, so Qwen4's only remaining advantage is its
+  native 1M window; keep it for work beyond Edge's 128k context.
+- The UI's `·` / `—` mojibake was source double-encoding in `src/web/app.rs`
+  and `ui-web/chat-window.js`, repaired.
+- A **Qwen4-Coder** variant would change the calculus. The tokenizer alias and
+  `plan_expert_offload` already make a same-architecture GGUF a drop-in; a
+  smaller coder size that fits fully on the 5080 could combine coding quality
+  with Tiel-class speed. Watch the Qwen HF org for it.
+- **Quality-neutral speed idea, not started:** the engine supports
+  `--moe-pack PATH`, an index-mode expert pack for faster CPU expert reads.
+  It targets the offload bottleneck, not the VRAM wall, so it could add tok/s
+  without changing weights. The app already has a `pack` setting and passes
+  `--moe-pack`; `moe-tier-mixed\src\llama-moe-pack.cpp` holds the pack code.
+  It needs a pack built from the Qwen4 GGUF and an A/B against the 42.5 tok/s
+  partial-offload baseline.
 
 ## What changed in v0.17.0
 
@@ -862,6 +955,10 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
    32 mission turns. Compaction is still a single blocking call.
 4. **The Edge0 planning handoff needs an app-owned Tiel server.** External
    `serve` processes cannot be swapped; the checkbox then falls back to Tiel.
+5. **A team steer can be lost.** `team_steer` saves the run to disk, but the
+   runner holds its own `TeamRun` and overwrites it on the next task
+   transition. A steer sent mid-task may never appear in `run.steering`; deliver
+   it through the live control queue instead of the saved file.
    Settings now has the Edge0 plan default and an auto-start toggle, but the
    handoff still needs an app-owned server. Edge0's thinking pass is slow
    (minutes); the planner budget is 1800s and a failed load restores Tiel.
@@ -907,7 +1004,15 @@ importer) and `docs/RADICAL-HARNESS-IDEAS.md`. Leave both alone unless asked.
 1. **Physical Android device pass**; the fake-adb loop passes, but real
    rendering, logcat and performance still need hardware.
 2. **iOS via remote Mac/CI**; local iOS on Windows is not possible.
-3. **Later harness work**: a full tree-sitter symbol graph, per-child
+3. **Team activity view**: the centre pane should show per-agent cards (current
+   tool, file, round, elapsed, budget spend) and a structured activity timeline
+   instead of the idle emblem, with steering addressed per agent. See
+   `docs/TEAM-ACTIVITY-VIEW.md`; requested 2026-12-05, deliberately deferred.
+4. **Team project folders**: a run should create or choose its own project root
+   when the goal does not belong in the open workspace, instead of nesting in an
+   unrelated repo or reusing a random folder. See `docs/TEAM-PROJECT-FOLDER.md`;
+   requested 2026-12-05, deliberately deferred.
+5. **Later harness work**: a full tree-sitter symbol graph, per-child
    model/profile selection, mission scheduling that survives a closed app, and
    REA provider auto-configuration. These are larger follow-ups, not blockers
    for the current software list.

@@ -37,7 +37,7 @@
   }
 
   function setStatus(text, detail) {
-    status.textContent = detail ? `${text} Â· ${detail}` : text || "";
+    status.textContent = detail ? `${text} · ${detail}` : text || "";
     status.title = detail || "";
   }
 
@@ -89,7 +89,7 @@
     details.dataset.ok = tool.ok ? "true" : "false";
     const summary = document.createElement("summary");
     summary.textContent = tool.running
-      ? `${tool.name} runningâ€¦`
+      ? `${tool.name} running…`
       : `${tool.name} ${tool.ok ? "done" : "failed"}`;
     const pre = document.createElement("pre");
     let body = tool.args || "";
@@ -186,7 +186,7 @@
     if (found) {
       state.title = found.title;
       $("#chat-title").textContent = found.title;
-      document.title = `Portside Â· ${found.title}`;
+      document.title = `Portside · ${found.title}`;
     }
   }
 
@@ -334,7 +334,7 @@
     compaction(d) {
       if (!d) return;
       state.compacting = !!d.active;
-      if (d.active) setActivity(d.detail ? `compacting Â· ${d.detail}` : "compactingâ€¦");
+      if (d.active) setActivity(d.detail ? `compacting · ${d.detail}` : "compacting…");
       else setActivity("");
     },
 
@@ -350,7 +350,7 @@
     sources(d) {
       if (!d) return;
       const text = String(d.text || "").trim();
-      if (text) setActivity(text.split("\n").slice(0, 2).join(" Â· "));
+      if (text) setActivity(text.split("\n").slice(0, 2).join(" · "));
     },
 
     server(d) {

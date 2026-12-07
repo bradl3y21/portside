@@ -10,6 +10,7 @@ serde = { version = "1", features = ["derive"] }
 # preserve_order: the pack's model.json is rewritten on every launch, and without
 # this serde_json sorts the keys, so every user diff shows a whole-file change.
 serde_json = { version = "1", features = ["preserve_order"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"

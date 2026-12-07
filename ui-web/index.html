@@ -125,6 +125,12 @@
         <div class="spacer"></div>
 
         <div class="foot">
+          <button id="agent-picker" class="agent-picker" type="button"
+                  aria-haspopup="listbox" aria-expanded="false"
+                  title="Switch mode or primary agent (Shift+Tab)">
+            <span id="agent-picker-label">Build</span>
+            <span class="agent-caret" aria-hidden="true">▾</span>
+          </button>
           <span id="hint" class="hint">Ask anything, drop an image, or type / for commands.</span>
           <span id="turn-clock" class="turn-clock" hidden>0:00</span>
           <div class="spacer"></div>
@@ -134,6 +140,8 @@
           <button id="web" class="chip">web</button>
           <button id="send" class="accent" disabled>^</button>
         </div>
+        <div class="agent-menu" id="agent-menu" role="listbox"
+             aria-label="Mode and primary agents" hidden></div>
       </div>
       </div>
 
@@ -360,6 +368,8 @@
           <span class="meta" id="team-run-progress"></span>
         </div>
         <div class="team-run-actions">
+          <button class="ghost" id="team-stage-toggle" title="Switch between the live stage and the team chat">chat</button>
+          <button class="ghost" id="team-workbench-toggle" title="Timeline, evidence, verdicts and cost from team.db">workbench</button>
           <button class="ghost" id="team-pause" title="Pause after the current task">pause</button>
           <button class="ghost" id="team-resume" title="Resume the run">resume</button>
         </div>
@@ -373,6 +383,45 @@
           <span class="meta" id="team-summary-status"></span>
         </div>
         <pre id="team-summary-body"></pre>
+      </div>
+
+      <div class="team-workbench" id="team-workbench" hidden>
+        <div class="team-board-head">
+          <span class="section">-- workbench --</span>
+          <span class="meta" id="team-wb-metrics"></span>
+          <span class="panel-spacer"></span>
+          <button class="ghost" id="team-wb-replay" title="Replay the event timeline">replay</button>
+          <button class="ghost" id="team-wb-export" title="Export a portable JSON bundle">export</button>
+          <button class="ghost" id="team-wb-refresh" title="Reload from team.db">refresh</button>
+          <button class="ghost" id="team-wb-close" title="Close the workbench">close</button>
+        </div>
+        <div class="team-wb-grid">
+          <section>
+            <h4>Timeline</h4>
+            <div class="team-wb-list" id="team-wb-events"></div>
+          </section>
+          <section>
+            <h4>Evidence</h4>
+            <div class="team-wb-list" id="team-wb-artifacts"></div>
+          </section>
+          <section>
+            <h4>Verdicts</h4>
+            <div class="team-wb-list" id="team-wb-verdicts"></div>
+          </section>
+          <section>
+            <h4>Cost</h4>
+            <div class="team-wb-list" id="team-wb-costs"></div>
+          </section>
+          <section>
+            <h4>Verifier log</h4>
+            <div class="team-wb-list" id="team-wb-gates"></div>
+          </section>
+        </div>
+        <details class="team-wb-diff">
+          <summary>Diff</summary>
+          <pre id="team-wb-diff"></pre>
+        </details>
+        <div class="team-wb-shots" id="team-wb-screenshots"></div>
       </div>
 
       <div class="team-conflict" id="team-conflict" hidden>
@@ -417,7 +466,91 @@
 
       <div class="team-main">
         <div class="team-chat-col">
-          <div class="team-chat" id="team-chat"></div>
+          <div class="team-center" id="team-center">
+            <pre class="team-center-emblem" id="team-center-emblem" aria-hidden="true"></pre>
+            <div class="team-stage" id="team-stage" hidden>
+              <div class="team-stage-content">
+                <div class="team-stage-head">
+                  <span class="section">-- mission control --</span>
+                  <span class="meta" id="team-stage-summary"></span>
+                  <span class="panel-spacer"></span>
+                  <button class="ghost" id="team-stage-trace" title="Toggle the raw activity trace">trace</button>
+                </div>
+                <div class="team-stage-strip" id="team-stage-strip"></div>
+                <div class="team-stage-cards" id="team-stage-cards"></div>
+                <div class="team-stage-visual">
+                  <section>
+                    <div class="team-stage-subhead">
+                      <span>Files</span>
+                      <span class="meta" id="team-heat-count"></span>
+                    </div>
+                    <div class="team-heatmap" id="team-heatmap"></div>
+                  </section>
+                  <section class="team-shot-section" id="team-shot-section" hidden>
+                    <div class="team-stage-subhead">
+                      <span>Screenshots</span>
+                      <span class="meta" id="team-shot-count"></span>
+                    </div>
+                    <div class="team-shot-wall" id="team-screenshot-wall"></div>
+                  </section>
+                </div>
+                <details class="team-gate-console" id="team-gate-console-details" hidden>
+                  <summary>Gate</summary>
+                  <pre id="team-gate-console"></pre>
+                </details>
+                <details class="team-file-diff" id="team-file-diff" hidden>
+                  <summary id="team-file-diff-title">file diff</summary>
+                  <pre id="team-file-diff-body"></pre>
+                </details>
+                <div class="team-stage-events" id="team-stage-events" hidden></div>
+                <div class="team-replay" id="team-replay" hidden>
+                  <button class="ghost" id="team-replay-play" title="Play the recorded timeline">play</button>
+                  <input type="range" id="team-replay-range" min="0" max="0" value="0" aria-label="Replay timeline">
+                  <span class="meta" id="team-replay-time"></span>
+                  <pre id="team-replay-detail"></pre>
+                </div>
+              </div>
+            </div>
+            <div class="team-drawer" id="team-drawer" hidden>
+              <div class="team-board-head">
+                <span class="section">-- task detail --</span>
+                <span class="meta" id="team-drawer-title"></span>
+                <span class="panel-spacer"></span>
+                <button class="ghost" id="team-drawer-close" title="Close the task detail">close</button>
+              </div>
+              <div class="team-drawer-body">
+                <section>
+                  <h4>Tool calls</h4>
+                  <div class="team-drawer-tools" id="team-drawer-tools"></div>
+                </section>
+                <section>
+                  <h4>Report</h4>
+                  <pre id="team-drawer-report"></pre>
+                </section>
+                <section>
+                  <h4>Prompt</h4>
+                  <pre id="team-drawer-prompt"></pre>
+                </section>
+                <section>
+                  <h4>Diff</h4>
+                  <pre id="team-drawer-diff"></pre>
+                </section>
+                <section>
+                  <h4>Gate</h4>
+                  <pre id="team-drawer-gate"></pre>
+                </section>
+                <section>
+                  <h4>Evidence</h4>
+                  <div class="team-drawer-evidence" id="team-drawer-evidence"></div>
+                </section>
+                <section>
+                  <h4>Screenshots</h4>
+                  <div class="team-drawer-shots" id="team-drawer-shots"></div>
+                </section>
+              </div>
+            </div>
+            <div class="team-chat" id="team-chat"></div>
+          </div>
           <div class="team-composer">
             <textarea id="team-draft" rows="1" placeholder="Steer the team…" spellcheck="false"></textarea>
             <div class="team-composer-actions">
